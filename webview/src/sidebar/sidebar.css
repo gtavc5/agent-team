@@ -393,6 +393,7 @@
     border-radius: 50%;
     background: var(--accent-soft);
     color: var(--accent-action-text);
+    &[data-reason="Review"],
     &[data-reason="Missed"] {
       background: var(--warning-soft);
       color: var(--warning);

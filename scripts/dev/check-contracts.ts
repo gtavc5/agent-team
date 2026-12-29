@@ -58,6 +58,7 @@ const guides = [
   "docs/DEPLOY.md",
   "docs/NOTIFICATIONS.md",
   "docs/SUBAGENT_TRACE.md",
+  "docs/WORK_HANDOFFS.md",
   "service/src/usage/README.md",
   "service/tests/corpus/README.md",
   ...skills,

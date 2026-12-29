@@ -74,6 +74,7 @@ export interface LeadOutage {
   batch?: {
     id: string;
     reports: string[];
+    parts?: ReportPart[];
     manual: boolean;
     manualFollowUp?: boolean;
     progress?: boolean;
@@ -91,6 +92,36 @@ export interface QuoteSource {
   agent?: Pick<AgentInfo, "name" | "avatar">;
 }
 
+export interface WorkScope {
+  objectiveInstanceId?: string;
+  objectiveId?: string;
+  taskIds: string[];
+  issueIds: string[];
+  issueInstances?: Record<string, string>;
+}
+
+export interface ReportPart {
+  reportId: string;
+  workerWsId: string;
+  start: number;
+  end: number;
+}
+
+export interface WorkReferences {
+  inspectReportId?: string;
+  evidenceReportId?: string;
+}
+
+export interface Assignment extends WorkScope, WorkReferences {
+  // Only the bounded criteria actually supplied with the assignment.
+  criteria?: Array<{ task?: string; issue?: string; text: string }>;
+  noteVersions?: Record<string, string>;
+  baseline?: { agentId: string; fields: Record<string, string> };
+  assignmentId: string;
+  reviewedReportId?: string;
+  stopped?: true;
+}
+
 export interface Message extends Omit<WireMessage, "events" | "localCommand"> {
   events?: StreamEvent[];
   localCommand?: true;
@@ -99,6 +130,17 @@ export interface Message extends Omit<WireMessage, "events" | "localCommand"> {
   // Queued-message bookkeeping: the fully built prompt to dispatch (kept on the message so queues survive restarts).
   queuedEnvelope?: PromptEnvelope;
   dispatchAttempt?: DispatchAttempt;
+  assignment?: Assignment;
+  // Captured at confirmed delivery, before queuedFor is cleared. Admission
+  // order differs from delivery order for queued and steered messages.
+  workerInput?: {
+    agentId: string;
+    order: number;
+    scopeId: string;
+    needsReview?: true;
+    finished?: true;
+  };
+  reportBatch?: { id: string; parts: ReportPart[] };
 }
 
 export type AgentInfo = AgentBaseInfo;
@@ -359,6 +401,9 @@ export interface DispatchCallbacks {
   // Deferred persistence retry when an immediate save fails, so disk and
   // clients converge without another user action.
   onPersist?: () => void;
+  checkAssignmentEvidence?: (wsId: string, msg: Message) => void;
+  prepareAssignment?: (workspaceId: string, agentId: string, input: Message) => string;
+  onAssignmentSettled?: (workspaceId: string) => void;
   onReportDeliveryState?: (
     reportId: string,
     state: "enqueued" | "dispatching" | "sent_to_pi" | "outcome_unknown" | "error" | "settled",

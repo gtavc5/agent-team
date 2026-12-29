@@ -1,3 +1,5 @@
+import { reportText, type WorkProbe } from "./work-source";
+import type { WorkLink } from "../../../shared/workspace-types";
 import { zstdDecompressSync } from "node:zlib";
 import { compressText, decodeMessageBody } from "./history-db";
 import { formulaText, originalPosition } from "./history-formula";
@@ -1363,6 +1365,51 @@ export class HistoryIndex {
     return out;
   }
 
+  // Work has exact keys. Probe the canonical (session,id) index even during
+  // a cold FTS rebuild, including queued rows excluded from text search.
+  workSources(probes: WorkProbe[]): WorkLink["state"][] {
+    const get = this.openSource()?.prepare(
+      "select body from messages where session = ? and id = ?",
+    );
+    const seen = new Map<string, Message>();
+    return probes.map(({ messageId, leadId, workerId, receipt }) => {
+      const session = receipt ? leadId : workerId;
+      const key = session + "\n" + messageId;
+      try {
+        let m = seen.get(key);
+        if (!m) {
+          const row = get?.get(session, messageId);
+          if (!row) return "unavailable";
+          m = JSON.parse(decodeMessageBody(row.body as string | Uint8Array)) as Message;
+          seen.set(key, m);
+        }
+        if (m.id !== messageId || m.kind !== "user") return "unavailable";
+        if (receipt) {
+          if (reportText(m, leadId, workerId, receipt) === undefined) return "unavailable";
+        } else if (
+          m.assignment?.assignmentId !== messageId ||
+          m.from?.role !== "lead" ||
+          m.from.workspaceId !== leadId
+        )
+          return "unavailable";
+        switch (m.status) {
+          case "done":
+            return "delivered";
+          case "queued":
+          case "starting":
+          case "dispatching":
+            return "queued";
+          case "error":
+            return "rejected";
+          default:
+            return "unknown";
+        }
+      } catch {
+        return "unavailable";
+      }
+    });
+  }
+
   private openSource(): DatabaseSync | null {
     if (!this.source && fs.existsSync(this.historyFile)) {
       this.source = openPrivateDatabase(this.historyFile, { readOnly: true, timeout: 5000 });
@@ -1693,6 +1740,7 @@ export interface SqlRequest {
 }
 
 export type IndexRequest =
+  | { type: "work"; probes: WorkProbe[] }
   | { type: "search"; query: SearchQuery }
   | { type: "search_batch"; queries: SearchQuery[] }
   | { type: "read"; entry: number; from: number; count: number; fromChar?: number }
@@ -1701,6 +1749,7 @@ export type IndexRequest =
 
 // Catches up for up to `budgetMs` first, so what was just saved is found.
 export function answer(index: HistoryIndex, req: IndexRequest, budgetMs: number): unknown {
+  if (req.type === "work") return index.workSources(req.probes);
   index.sync(budgetMs);
   switch (req.type) {
     case "search":

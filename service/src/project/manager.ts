@@ -8,6 +8,7 @@ import { gitHead, repositoryRoot } from "../repo/git";
 import type { PanelToolset } from "../session/panel-tools";
 import { isLeadInput } from "../workspace/delivery-queue";
 import type { Workspace } from "../workspace/workspace";
+import { projectActivity, type WorkTarget } from "./activity";
 import { ProjectBoard } from "./board";
 import { ProjectCommitLock } from "./commit-lock";
 import { ProjectDispatch, START_SPACING_MS } from "./dispatch";
@@ -64,7 +65,9 @@ export class ProjectManager {
       host: this.host,
       stamp: (pid, sid) => this.stamp(pid, sid),
       captureWriter: (id, sid) => this.captureWriter(id, sid),
+      recallWork: (w, brief, exclude) => this.dispatch.context.recall(w, brief, exclude),
       onObjectivesChanged: (id) => this.changed(id),
+      onIssuesChanged: (id) => this.reporting.refreshReviews(id),
     });
     this.dispatch = new ProjectDispatch({
       baseDir: this.baseDir,
@@ -72,6 +75,8 @@ export class ProjectManager {
       board: this.board,
       host: this.host,
       requireActive: (id) => this.requireActive(id),
+      journal: (id) => this.reporting.journal(id),
+      awaitsUser: (w) => this.awaitsUser(w),
       onQueuedMessage: (w) => this.reporting.showAwaiting(w),
       onStopWorker: (w) => {
         this.reporting.dropQueuedFromLead(w);
@@ -79,6 +84,16 @@ export class ProjectManager {
       },
     });
     this.reporting = new ProjectReporting({
+      onWorkChanged: (id) => {
+        try {
+          this.host.broadcast({
+            type: "project_updated",
+            project: this.projectInfo(this.store.require(id)),
+          });
+        } catch (error) {
+          console.error("[projects] work notification failed", error);
+        }
+      },
       store: this.store,
       commitLock: this.commitLock,
       board: this.board,
@@ -164,6 +179,18 @@ export class ProjectManager {
 
   list(): ProjectInfo[] {
     return this.listMetadata().map((p) => this.projectInfo(p));
+  }
+
+  activity(id: string, target: WorkTarget) {
+    this.store.require(id);
+    return projectActivity(
+      id,
+      target,
+      this.reporting.journal(id),
+      this.store,
+      this.board,
+      this.host,
+    );
   }
 
   issueSets(): Record<string, ModuleEntry[]> {
@@ -474,7 +501,10 @@ export class ProjectManager {
     }
     // No cancellation or externally visible tool change until every link is durable.
     for (const w of workers) {
-      if (!reports) this.clearLeadWork(w, reports === undefined);
+      if (!reports) {
+        w.pendingLeadReview = false;
+        this.clearLeadWork(w, reports === undefined);
+      }
       this.refreshPanelTools(w);
       this.host.workspaceChanged(w);
     }
@@ -577,8 +607,8 @@ export class ProjectManager {
     this.changed(link.projectId);
   }
 
-  toolsFor(workspace: Workspace): PanelToolset {
-    const set = withCollaborationContract(this.workspaceToolset(workspace));
+  toolsFor(workspace: Workspace, agentId?: string): PanelToolset {
+    const set = withCollaborationContract(this.workspaceToolset(workspace, agentId));
     const parentId = workspace.aside?.parentWorkspaceId ?? workspace.id;
     const projectId = (workspace.aside ? this.host.workspace(parentId) : workspace)?.projectLink
       ?.projectId;
@@ -607,7 +637,7 @@ export class ProjectManager {
     return set;
   }
 
-  private workspaceToolset(workspace: Workspace): PanelToolset {
+  private workspaceToolset(workspace: Workspace, agentId?: string): PanelToolset {
     if (workspace.aside) {
       const language = this.host.userLanguage?.();
       const parentId = workspace.aside.parentWorkspaceId;
@@ -643,7 +673,7 @@ export class ProjectManager {
         language,
       );
     }
-    const set = this.roleToolset(workspace);
+    const set = this.roleToolset(workspace, agentId);
     if (this.host.scheduleAction && this.host.agentScheduleEnabled?.()) {
       set.tools.push(
         scheduleMessageTool((action, args) => {
@@ -662,7 +692,7 @@ export class ProjectManager {
     return withProjectLocalInstructions(set, () => this.store.localInstructions(link.projectId));
   }
 
-  private roleToolset(workspace: Workspace): PanelToolset {
+  private roleToolset(workspace: Workspace, agentId?: string): PanelToolset {
     const link = workspace.projectLink;
     const project = link && this.store.get(link.projectId);
     const language = this.host.userLanguage?.();
@@ -671,7 +701,7 @@ export class ProjectManager {
     const notes = this.store.notesDir(project.id);
     if (link.role !== "lead") {
       return workerToolset(
-        this.panelApi(workspace),
+        this.panelApi(workspace, agentId),
         workspace.id,
         project,
         notes,
@@ -698,8 +728,7 @@ export class ProjectManager {
   }
 
   private refreshPanelTools(w: Workspace): void {
-    const tools = this.toolsFor(w);
-    for (const a of w.agents.values()) a.session.setPanelTools?.(tools);
+    for (const a of w.agents.values()) a.session.setPanelTools?.(this.toolsFor(w, a.info.id));
     if (!w.aside && this.host.asidesOf) {
       for (const aside of this.host.asidesOf(w.id)) this.refreshPanelTools(aside);
     }
@@ -731,6 +760,54 @@ export class ProjectManager {
 
   takeStartSlot(earliest = 0): number {
     return this.dispatch.takeStartSlot(earliest);
+  }
+
+  checkAssignmentEvidence(wsId: string, input: import("../workspace/types").Message) {
+    const w = this.host.workspace(wsId);
+    const a = input.assignment;
+    const link = w?.projectLink;
+    if (
+      !a ||
+      !w ||
+      w.aside ||
+      link?.role !== "worker" ||
+      link.unreported ||
+      a.stopped ||
+      input.from?.role !== "lead" ||
+      input.from.workspaceId !== this.leadOf(link.projectId)?.id
+    )
+      throw new Error("Assignment unavailable");
+    for (const ref of [a.inspectReportId, a.evidenceReportId, a.reviewedReportId])
+      if (ref) this.dispatch.context.resolve(link.projectId, ref);
+  }
+
+  prepareAssignment(wsId: string, agentId: string, input: import("../workspace/types").Message) {
+    const w = this.host.workspace(wsId);
+    if (
+      !w ||
+      !w.projectLink ||
+      !input.assignment ||
+      input.from?.role !== "lead" ||
+      input.assignment.assignmentId !== input.id ||
+      input.from.workspaceId !== this.leadOf(w.projectLink.projectId)?.id
+    )
+      throw new Error("Assignment source unavailable");
+    return this.dispatch.context.prompt(w, agentId, input.assignment, input.content);
+  }
+
+  assignmentSettled(wsId: string): void {
+    const worker = this.host.workspace(wsId);
+    const id = worker?.projectLink?.projectId;
+    if (!id || !worker) return;
+    void this.commitLock
+      .run(id, () => {
+        const project = this.store.get(id);
+        if (project?.status === "active" && this.leadOnline(project)) {
+          this.reporting.reconcileWork(id, worker.id);
+          this.reporting.refreshReviews(id);
+        }
+      })
+      .catch((error) => console.error("[projects] assignment settlement", error));
   }
 
   mirrorReportDelivery(
@@ -788,6 +865,7 @@ export class ProjectManager {
   private changed(id: string): void {
     const project = this.store.get(id);
     if (!project) return;
+    this.reporting.refreshReviews(id);
     this.host.broadcast({
       type: "project_updated",
       project: this.projectInfo(project),
@@ -795,7 +873,11 @@ export class ProjectManager {
   }
 
   private projectInfo(project: Project): ProjectInfo {
-    return { ...project, objectives: this.board.board(project.id).list() };
+    return {
+      ...project,
+      workRevision: this.reporting.workRevision(project.id),
+      objectives: this.board.board(project.id).list(),
+    };
   }
 
   private requireActive(id: string): Project {
@@ -833,7 +915,7 @@ export class ProjectManager {
     return target.id;
   }
 
-  private panelApi(worker?: Workspace): PanelApi {
+  private panelApi(worker?: Workspace, agentId?: string): PanelApi {
     const boardMutation =
       <A extends unknown[], T>(mutate: (id: string, ...args: A) => T | Promise<T>) =>
       (id: string, ...args: A): Promise<T> => {
@@ -859,7 +941,14 @@ export class ProjectManager {
         },
         issuesFor: (id) => this.board.issues(id),
       }),
-      startSession: boardMutation((id, args) => this.dispatch.startSession(id, args)),
+      startSession: boardMutation((id, args, callId) =>
+        this.dispatch.startSession(id, args, callId),
+      ),
+      manageWork: boardMutation((id, sid, args, callId) => {
+        const result = this.dispatch.manageWork(id, sid, args, callId);
+        this.reporting.refreshReviews(id);
+        return result;
+      }),
       messageSession: (pid, sid, text) => this.dispatch.messageSession(pid, sid, text),
       stopSession: (pid, sid) => this.dispatch.stopSession(pid, sid),
       archiveSession: (pid, sid) => this.dispatch.archiveSession(pid, sid),
@@ -870,6 +959,10 @@ export class ProjectManager {
           this.boardReadProject(id, project, restrictToProject),
           objectiveId,
         ),
+      readReport: (wsId, reportId, offset) => {
+        if (!worker || wsId !== worker.id) throw new Error("Report access unavailable");
+        return this.dispatch.context.page(worker, reportId, offset);
+      },
       currentTask: (wsId, oid) => this.board.currentTask(wsId, oid),
       writeObjective: boardMutation((id, patch, sid) => this.board.writeObjective(id, patch, sid)),
       addItems: boardMutation((id, oid, tasks, decisions) =>
@@ -893,7 +986,7 @@ export class ProjectManager {
         writeNote(this.notesDir(id), slug, content, expected),
       ),
       workerReport: (wsId, text, final, finish, callId) =>
-        this.reporting.workerReport(wsId, text, final, finish, callId),
+        this.reporting.workerReport(wsId, text, final, finish, callId, agentId),
       checkReporting: (wsId) => this.reporting.checkReporting(this.host.workspace(wsId)),
     };
   }

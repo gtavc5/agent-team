@@ -221,6 +221,7 @@ function sameAgentsPanelSessions(a: Workspace[], b: Workspace[]): boolean {
           w.projectLink === other.projectLink &&
           w.pendingDecision === other.pendingDecision &&
           w.needsReview === other.needsReview &&
+          w.pendingLeadReview === other.pendingLeadReview &&
           w.lastMessageAt === other.lastMessageAt &&
           w.createdAt === other.createdAt &&
           (w.agents === other.agents ||

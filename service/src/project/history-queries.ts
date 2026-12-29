@@ -192,11 +192,16 @@ export function projectQueries(deps: ProjectQueryDeps): QueryTools {
         const cut = last && (last.status === "error" || isInterruptedMessage(last));
         const state = `${sessionState(w)}${cut ? ", its last turn did not finish" : ""}`;
         const dialog = w.hasPendingDialogs ? "; pending dialog waiting for the user" : "";
+        const userReview =
+          w.isQuiet && w.projectedAttention.needsReview ? "; waiting for user review" : "";
+        const leadReview = w.pendingLeadReview ? "; pending Lead review" : "";
         const tasks = workBySession.get(w.id);
         const linked = tasks?.length ? ` — tasks: ${tasks.join(", ")}` : "";
         const excerpt = last ? ` — last reply: ${oneLine(last.content, 160)}` : "";
         const own = w.projectLink?.unreported ? " (the user's own: does not report to you)" : "";
-        out.push(`- ${w.id} "${w.name}"${own} in ${w.cwd} — ${state}${dialog}${linked}${excerpt}`);
+        out.push(
+          `- ${w.id} "${w.name}"${own} in ${w.cwd} — ${state}${dialog}${linked}${excerpt}${userReview}${leadReview}`,
+        );
       }
       if (archived)
         out.push(

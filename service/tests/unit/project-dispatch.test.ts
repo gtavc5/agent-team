@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { SETTLE_MS, START_SPACING_MS } from "../../src/project/manager";
 import { endSessionTurn, failSessionTurn, messageWorker } from "./helpers/project-scenarios";
+import { deferred } from "./helpers/async";
 import { setupWorkerProject } from "./helpers/project-worker";
 import { setupProjects, useRecoveryClock } from "./projectHarness";
 
@@ -60,7 +61,7 @@ it("blocks a pending dialog but accepts a Lead message while the unfinished task
 it.each(["direct message", "backend slash command", "Stop"])(
   "suppresses old panel notices after user %s, but accepts Lead operations and resumes notices",
   async (action) => {
-    const { worker, lead, call, endTurn, session, restart, manager } =
+    const { worker, lead, call, endTurn, session, restart, manager, host } =
       await setupWorkerProject(task);
     const backend = session(worker);
     if (action !== "Stop") {
@@ -92,9 +93,12 @@ it.each(["direct message", "backend slash command", "Stop"])(
 
     const args = { session_id: worker.id };
     expect(await call(lead, "stop_session", args)).toBe('Stopped "worker".');
-    expect(await call(lead, "manage_session", { ...args, action: "archive" })).toBe(
-      'Archived "worker".',
-    );
+    const archive = call(lead, "manage_session", { ...args, action: "archive" });
+    if (action === "Stop") expect(await archive).toBe('Archived "worker".');
+    else {
+      await expect(archive).rejects.toThrow(/waiting for the user/);
+      expect(host.archiveWorkspace(restored)).toBe(true);
+    }
     expect(restored.isArchived).toBe(true);
 
     const message = messageWorker(call, lead, restored);
@@ -326,4 +330,674 @@ it("canonicalizes legacy ACP models in project dispatch, preserves effort preced
     model: opus,
   });
   expect(h.workers().at(-1)?.resolveAgent()?.session.getState().config.effort).toBe("high");
+});
+
+const objective_id = "core/parser";
+async function workBoard() {
+  const h = setupProjects();
+  const { lead, project } = h.create("handoff");
+  const run = (name: string, args: Record<string, unknown>, id?: string) =>
+    h
+      .session(lead)
+      .panelTools!.tools.find((t) => t.name === name)!
+      .handler(args, undefined, id);
+  await run("write_objective", { objective_id, title: "Parser", goal: "Ship" });
+  await run("write_item", { action: "add", objective_id, tasks: ["scan", "parse", "test"] });
+  const start = (args: Record<string, unknown>, id?: string) =>
+    run("start_session", { ...task, cwd: "wt", ...args }, id);
+  const manage = (args: Record<string, unknown>, id?: string) =>
+    run("manage_session", { session_id: h.workers()[0].id, ...args }, id);
+  const tasks = () => h.objectives()[0].tasks;
+  const states = () => tasks().map((t) => t.state);
+  return { ...h, lead, project, run, start, manage, tasks, states };
+}
+
+it("binds three tasks once and isolates partial verdicts from a revision and a reused label", async () => {
+  const h = await workBoard();
+  const args = { objective_id, task_ids: ["t1", "t2", "t3"] };
+  await h.start(args, "launch");
+  await h.start(args, "launch");
+  expect(h.workers()).toHaveLength(1);
+  const [w] = h.workers();
+  const input = w.messages.find((m) => m.assignment)!;
+  expect(h.tasks().map((t) => t.assignmentId)).toEqual(Array(3).fill(input.id));
+  await h.call(w, "finish_task", { summary: "Parser ready" });
+  const report_id = h.tasks()[0].reportId!;
+  expect(h.session(h.lead).sent[0]).toContain(report_id);
+  const accept = { action: "accept", task_ids: ["t1", "t2"] };
+  await h.manage(accept, "accept-1");
+  expect(h.states()).toEqual(["done", "done", "review"]);
+  expect(h.session(w).sent).toHaveLength(1);
+  await expect(
+    h.manage({ action: "rework", report_id, task_ids: ["t2", "t3"], message: "test fails" }),
+  ).rejects.toThrow(/conflicting/);
+  const rework = { action: "rework", message: "test fails on empty input" };
+  await h.manage(rework, "revise");
+  expect(h.states()).toEqual(["done", "done", "doing"]);
+  const next = w.messages.find((m) => m.id === h.tasks()[2].assignmentId)!;
+  expect(next.assignment).toMatchObject({ reviewedReportId: report_id, taskIds: ["t3"] });
+  expect(next.status).toBe("queued");
+  h.endTurn(w);
+  h.endTurn(h.lead);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(h.session(w).sent.at(-1)).toContain(rework.message);
+  await h.call(w, "finish_task", { summary: "Fixed" });
+  const second = h.tasks()[2].reportId!;
+  expect(second).not.toBe(report_id);
+  expect(await h.manage(rework, "revise")).toContain(report_id);
+  await expect(h.manage({ action: "accept", report_id })).rejects.toThrow(/stale/);
+  expect(h.states()).toEqual(["done", "done", "review"]);
+  await h.run("write_item", { action: "update", objective_id, item_id: "t3", remove: true });
+  await h.run("write_item", { action: "add", objective_id, tasks: ["replacement"] });
+  await h.manage({ action: "message", objective_id, task_id: "t3", message: "replacement" });
+  h.endTurn(w);
+  await vi.advanceTimersByTimeAsync(0);
+  await h.call(w, "finish_task", { summary: "new delivery" });
+  await expect(h.manage({ action: "accept", report_id: second })).rejects.toThrow(/stale/);
+  expect(h.tasks()[2]).toMatchObject({ text: "replacement", state: "review" });
+});
+
+it("keeps a supplement bound until delivery and a later question independent of other doing work", async () => {
+  const h = await workBoard();
+  await h.start({ objective_id, task_id: "t1" });
+  const [w] = h.workers();
+  const finish = (summary: string) => h.call(w, "finish_task", { summary });
+  await finish("first");
+  await h.manage({ action: "accept" });
+  await h.manage({ action: "message", objective_id, task_ids: ["t2"], message: "second" });
+  await h.manage({ action: "message", message: "also handle comments" });
+  h.endTurn(w);
+  await vi.advanceTimersByTimeAsync(0);
+  h.endTurn(w);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(w.lastDelivered()[0].input.content).toBe("also handle comments");
+  await h.call(w, "report_progress", { text: "grammar unclear" });
+  expect(w.lastDelivered()[0].answered).toBe(false);
+  await finish("second");
+  expect(h.states()).toEqual(["done", "review", "todo"]);
+  await h.call(w, "write_item", {
+    action: "update",
+    objective_id,
+    item_id: "t3",
+    task_state: "doing",
+  });
+  await h.manage({ action: "message", message: "what compiler?" });
+  h.endTurn(w);
+  await vi.advanceTimersByTimeAsync(0);
+  await finish("clang");
+  expect(w.lastDelivered()[0]).toMatchObject({
+    answered: true,
+    input: { content: "what compiler?" },
+  });
+  expect(h.states()).toEqual(["done", "review", "doing"]);
+});
+
+it("validates whole selections before dispatch or report, and reviews issues without closing them", async () => {
+  const h = await workBoard();
+  await h.run("write_issue_group", { module: "parser", title: "Parser" });
+  await h.run("write_issues", { issues: [{ id: "bug", module: "parser", text: "empty input" }] });
+  await expect(h.start({ task_ids: ["t1"], issue_ids: ["bug"] })).rejects.toThrow(/objective_id/);
+  await expect(h.start({ objective_id, task_ids: ["t1", "t9"] })).rejects.toThrow(/t9/);
+  await expect(
+    h.start({ objective_id, task_ids: ["t1"], issue_ids: ["bug", "missing"] }),
+  ).rejects.toThrow(/missing/);
+  expect(h.workers()).toHaveLength(0);
+  await h.start({ objective_id, task_ids: ["t1", "t2"], issue_ids: ["bug"] });
+  const [w] = h.workers();
+  const finish = (args: Record<string, unknown>) =>
+    h.call(w, "finish_task", { summary: "ready", ...args });
+  await expect(finish({ task_ids: ["t1", "t3"] })).rejects.toThrow(/assignment_id/);
+  await expect(finish({ issue_ids: ["missing"] })).rejects.toThrow(/assignment_id/);
+  expect(h.lead.messages.filter((m) => m.reportKind)).toHaveLength(0);
+  await finish({ task_ids: ["t1"] });
+  expect(h.states()).toEqual(["review", "doing", "todo"]);
+  await finish({});
+  await expect(h.manage({ action: "accept" })).rejects.toThrow(/report_id/);
+  await h.manage({ action: "accept", report_id: h.tasks()[1].reportId, issue_ids: ["bug"] });
+  expect(h.states()).toEqual(["review", "review", "todo"]);
+  expect(await h.run("list_issues", {})).toContain("empty input");
+  await expect(
+    h.manage({ action: "accept", report_id: h.tasks()[1].reportId, issue_ids: ["bug"] }),
+  ).rejects.toThrow(/conflicting/);
+});
+
+it("requires a choice between delivered assignments and reports work removed mid-turn", async () => {
+  const h = await workBoard();
+  await h.start({ objective_id, task_id: "t1" });
+  const [w] = h.workers();
+  await h.manage({ action: "message", objective_id, task_id: "t2", message: "more" });
+  h.endTurn(w);
+  await vi.advanceTimersByTimeAsync(0);
+  await expect(h.call(w, "finish_task", { summary: "both?" })).rejects.toThrow(/t1.*t2/);
+  await h.run("write_item", { action: "update", objective_id, item_id: "t1", remove: true });
+  expect(await h.call(w, "finish_task", { summary: "gone", task_ids: ["t1"] })).toMatch(
+    /Skipped.*t1/,
+  );
+  await h.run("delete_objective", { objective_id });
+  expect(await h.call(w, "finish_task", { summary: "also gone" })).toMatch(/Skipped.*t2/);
+  expect(h.lead.messages.filter((m) => m.reportKind).map((m) => m.content)).toEqual([
+    "gone",
+    "also gone",
+  ]);
+});
+
+it("returns cancelled queued rework to review and never requeues its retry", async () => {
+  const h = await workBoard();
+  await h.start({ objective_id, task_id: "t1" });
+  const [w] = h.workers();
+  await h.call(w, "finish_task", { summary: "first" });
+  const report_id = h.tasks()[0].reportId;
+  const revise = { action: "rework", report_id, message: "missing criterion" };
+  await h.manage(revise, "return");
+  expect(w.cancelQueued(h.tasks()[0].assignmentId!)).toBe(true);
+  await h.manager.drainInbox(h.project.id, false);
+  expect(h.tasks()[0]).toMatchObject({ state: "review", reportId: report_id });
+  expect(await h.manage(revise, "return")).toContain("cancelled");
+  expect(w.hasQueuedInput).toBe(false);
+  await h.manage({ action: "accept", report_id });
+  expect(h.tasks()[0].state).toBe("done");
+});
+
+it("does not deliver stopped work through a later ordinary follow-up", async () => {
+  const h = await workBoard();
+  await h.start({ objective_id, task_id: "t1" });
+  const [w] = h.workers();
+  await h.run("stop_session", { session_id: w.id });
+  h.endTurn(w);
+  await h.manage({ action: "message", message: "what compiler?" });
+  await vi.advanceTimersByTimeAsync(START_SPACING_MS);
+  expect(w.lastDelivered()[0].input.content).toBe("what compiler?");
+  await h.call(w, "finish_task", { summary: "clang" });
+  expect(h.tasks()[0].state).toBe("doing");
+  await h.manage({ action: "message", objective_id, task_id: "t1", message: "Resume the parser" });
+  expect(w.hasQueuedInput).toBe(true);
+});
+
+it("rejects rework on a replaced issue even when the label is reused", async () => {
+  const h = await workBoard();
+  await h.run("write_issue_group", { module: "parser", title: "Parser" });
+  const create = (text: string) =>
+    h.run("write_issues", { issues: [{ id: "bug", module: "parser", text }] });
+  await create("first");
+  await h.start({ issue_ids: ["bug"] });
+  await h.call(h.workers()[0], "finish_task", { summary: "investigated" });
+  await h.run("close_issues", { ids: ["bug"], fixed_by: "obsolete" });
+  await create("replacement");
+  await expect(h.manage({ action: "rework", message: "recheck" })).rejects.toThrow(/stale/);
+});
+
+it("hands a claim to an independent reviewer and returns exact counterevidence only", async () => {
+  const h = await workBoard();
+  await h.start({ objective_id, task_id: "t1" });
+  const [author] = h.workers();
+  const claim = "  Handles all inputs.\nCriterion: reject an empty string.\n";
+  await h.call(author, "finish_task", { summary: claim });
+  const report_id = h.tasks()[0].reportId!;
+  h.endTurn(h.lead);
+  await author.sendMessage("private author discussion");
+  await h.start({ inspect_report_id: report_id, title: "reviewer", task: "Verify independently" });
+  await vi.advanceTimersByTimeAsync(START_SPACING_MS);
+  const reviewer = h.workers()[1];
+  const inspection = h.session(reviewer).sent[0];
+  expect(inspection).toContain(claim);
+  expect(inspection).toContain("t1 scan");
+  expect(inspection).not.toContain("private author discussion");
+  const counter = "Exception at sample 42\n\n  expected rejection.\n";
+  await h.call(reviewer, "finish_task", { summary: counter });
+  const evidence_report_id = h.lead.messages
+    .find((m) => m.content === counter)!
+    .id.slice("report-".length);
+  await expect(
+    h.manage({ action: "rework", report_id, message: "Check", evidence_report_id: "missing" }),
+  ).rejects.toThrow(/unavailable/);
+  expect(h.tasks()[0].state).toBe("review");
+  await h.manage(
+    { action: "rework", report_id, evidence_report_id, message: "Fix sample 42" },
+    "return-evidence",
+  );
+  h.endTurn(author);
+  await vi.advanceTimersByTimeAsync(0);
+  h.endTurn(author);
+  await vi.advanceTimersByTimeAsync(0);
+  const returned = h.session(author).sent.at(-1)!;
+  expect(returned).toContain(counter);
+  expect(returned).toContain("unverified");
+  expect(returned).not.toContain(claim);
+  expect(returned).not.toContain("Goal: Ship");
+  expect(
+    JSON.parse(await h.call(author, "current_task", { report_id: evidence_report_id })),
+  ).toMatchObject({ text: counter, next_offset: null });
+  await h.manage(
+    { action: "rework", report_id, evidence_report_id, message: "Fix sample 42" },
+    "return-evidence",
+  );
+  expect(
+    author.messages.filter((m) => m.assignment?.evidenceReportId === evidence_report_id),
+  ).toHaveLength(1);
+});
+
+it("pages only delivered evidence and rechecks project, source and isolated recipient access", async () => {
+  const h = await workBoard();
+  await h.start({ objective_id, task_id: "t1" });
+  const [author] = h.workers();
+  const summary = "a".repeat(4095) + "🦉" + "界".repeat(5300) + "tail";
+  await h.call(author, "finish_task", { summary });
+  const report_id = h.tasks()[0].reportId!;
+  const other = h.create("other");
+  await expect(
+    h.call(other.lead, "start_session", { ...task, cwd: "wt", inspect_report_id: report_id }),
+  ).rejects.toThrow(/unavailable/);
+  expect(h.workers()).toHaveLength(1);
+  await h.start({ isolated: true, inspect_report_id: report_id });
+  const target = h.workers()[1];
+  const read = h.session(target).panelTools!.tools.find((t) => t.name === "current_task")!;
+  await expect(read.handler({ report_id })).rejects.toThrow(/delivered/);
+  await vi.advanceTimersByTimeAsync(START_SPACING_MS);
+  const prompt = h.session(target).sent[0];
+  expect(prompt).toContain("Excerpt");
+  expect(prompt).toContain(report_id);
+  expect(prompt).not.toMatch(/tail|Goal: Ship/);
+  let text = "",
+    offset: number | null = 0;
+  do {
+    const page = JSON.parse(await read.handler({ report_id, offset })) as {
+      text: string;
+      next_offset: number | null;
+    };
+    expect(page.text).not.toMatch(/[\uD800-\uDFFF]/u);
+    text += page.text;
+    offset = page.next_offset;
+  } while (offset !== null);
+  expect(text).toBe(summary);
+  expect(h.manager.toolsFor(target).tools.map((t) => t.name)).not.toContain("read_session");
+  await expect(read.handler({ report_id: "other" })).rejects.toThrow(/delivered/);
+  const aside = h.host.createWorkspace("Aside", h.root, author.projectLink!);
+  aside.aside = {
+    parentWorkspaceId: target.id,
+    anchorMessageId: "m",
+    anchor: { messageId: "m", author: "You", content: "q" },
+    advisors: {},
+  };
+  expect(h.manager.toolsFor(aside).tools.map((t) => t.name)).not.toContain("current_task");
+  h.manager.setReporting(author.id, false);
+  await expect(read.handler({ report_id })).rejects.toThrow(/unavailable/);
+  h.manager.setReporting(target.id, false);
+  await expect(read.handler({ report_id })).rejects.toThrow(/access unavailable/);
+});
+
+it("keeps linked note versions and changes separate from unchanged background", async () => {
+  const h = await workBoard();
+  const note = (content: string, expected_version: string | null = null) =>
+    h.run("write_note", { slug: "plan", content, expected_version });
+  const old = (JSON.parse(await note("first draft")) as { version: string }).version;
+  await h.run("write_note", { slug: "unlinked", content: "private note", expected_version: null });
+  await h.run("write_objective", { objective_id, notes: "note:plan@" + old });
+  await h.run("write_item", { action: "add", objective_id, decisions: ["format?", "pending?"] });
+  await h.run("write_item", { action: "update", objective_id, item_id: "d1", outcome: "UTF-8" });
+  await h.run("write_issue_group", {
+    module: "parser",
+    title: "parser",
+    objective_ids: [objective_id],
+  });
+  await h.run("write_issues", { issues: [{ module: "parser", id: "bug", text: "empty stream" }] });
+  await h.start({ objective_id, task_id: "t1" });
+  const [w] = h.workers();
+  const first = h.session(w).sent[0];
+  expect(first).toContain("Goal: Ship");
+  expect(first).toContain("UTF-8");
+  expect(first).toContain("empty stream");
+  expect(first).toContain(old);
+  expect(first).not.toMatch(/private note|pending\?/);
+  await h.call(w, "finish_task", { summary: "claim" });
+  const current = (JSON.parse(await note("amended draft", old)) as { version: string }).version;
+  await h.run("write_objective", { objective_id, notes: "note:plan@" + current });
+  await h.manage({ action: "rework", message: "Adapt" });
+  h.endTurn(w);
+  await vi.advanceTimersByTimeAsync(0);
+  const delta = h.session(w).sent.at(-1)!;
+  expect(delta).toContain(current);
+  expect(delta).toContain("changed since referenced " + old);
+  expect(delta).toContain("amended draft");
+  expect(delta).not.toMatch(/UTF-8|Goal: Ship|empty stream|first draft/);
+  h.endTurn(w);
+  expect(w.clearContext(w.resolveAgent()!.info.id)).toBe(true);
+  expect(await h.call(w, "current_task")).toContain("claim");
+  await h.manage({ action: "message", objective_id, task_ids: ["t2"], message: "After clear" });
+  await vi.advanceTimersByTimeAsync(START_SPACING_MS);
+  expect(h.session(w).sent.at(-1)).toContain("Goal: Ship");
+});
+
+it.each(["compact", "outcome_unknown"])(
+  "rebuilds queued scope across %s without replay",
+  async (boundary) => {
+    const h = await workBoard();
+    await h.start({ objective_id, task_id: "t1" });
+    const [w] = h.workers();
+    await h.manage({ action: "message", objective_id, task_id: "t2", message: "next" });
+    if (boundary === "compact") {
+      h.session(w).emit("event", {
+        kind: "compact",
+        phase: "completed",
+        content: "Context compacted",
+        context: null,
+      });
+    } else {
+      w.messages.find((m) => m.id === h.tasks()[0].assignmentId)!.status = "outcome_unknown";
+    }
+    h.endTurn(w);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.session(w).sent).toHaveLength(2);
+    expect(h.session(w).sent[1]).toContain("Goal: Ship");
+  },
+);
+
+it("never delivers a replacement label to the original isolated assignee", async () => {
+  const h = await workBoard();
+  await h.start({ isolated: true });
+  const [w] = h.workers();
+  await h.manage({ action: "message", objective_id, task_id: "t3", message: "verify" });
+  await h.run("write_item", { action: "update", objective_id, item_id: "t3", remove: true });
+  await h.run("write_item", { action: "add", objective_id, tasks: ["replacement task"] });
+  h.endTurn(w);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(h.session(w).sent.join(" ")).not.toContain("replacement task");
+  expect(await h.call(w, "current_task")).not.toContain("replacement task");
+});
+
+it("preserves the reported task criterion even after its text changes", async () => {
+  const h = await workBoard();
+  await h.start({ objective_id, task_id: "t1" });
+  await h.call(h.workers()[0], "finish_task", { summary: "done" });
+  await h.run("write_item", {
+    action: "update",
+    objective_id,
+    item_id: "t1",
+    text: "changed criterion",
+  });
+  await h.start({});
+  const reviewer = h.workers()[1];
+  await h.manage({
+    action: "message",
+    session_id: reviewer.id,
+    message: "Inspect",
+    inspect_report_id: h.tasks()[0].reportId,
+  });
+  await vi.advanceTimersByTimeAsync(START_SPACING_MS);
+  h.endTurn(reviewer);
+  await vi.advanceTimersByTimeAsync(0);
+  const prompt = h.session(reviewer).sent.at(-1);
+  expect(prompt).toContain("t1 scan");
+  expect(prompt).not.toContain("changed criterion");
+});
+
+it("inspects the reported issue even without an objective or new task", async () => {
+  const h = await workBoard();
+  await h.run("write_issue_group", { module: "parser", title: "parser" });
+  await h.run("write_issues", { issues: [{ module: "parser", id: "bug", text: "empty stream" }] });
+  await h.start({ issue_ids: ["bug"] });
+  await h.call(h.workers()[0], "finish_task", { summary: "fixed" });
+  const id = h.lead.messages.find((m) => m.reportKind === "final")!.id.slice("report-".length);
+  await h.start({ inspect_report_id: id });
+  await vi.advanceTimersByTimeAsync(START_SPACING_MS);
+  expect(h.session(h.workers()[1]).sent[0]).toMatch(/bug.*empty stream/);
+});
+
+it("rechecks a queued inspection grant on an existing session before sending", async () => {
+  const h = await workBoard();
+  await h.start({ objective_id, task_id: "t1" });
+  const [author] = h.workers();
+  await h.call(author, "finish_task", { summary: "evidence" });
+  await h.start({ isolated: true });
+  await vi.advanceTimersByTimeAsync(START_SPACING_MS);
+  const reviewer = h.workers()[1];
+  const inspect = {
+    action: "message",
+    session_id: reviewer.id,
+    message: "Inspect",
+    inspect_report_id: h.tasks()[0].reportId,
+  };
+  await h.manage(inspect);
+  h.manager.setReporting(author.id, false);
+  h.endTurn(reviewer);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(h.session(reviewer).sent).toHaveLength(1);
+  expect(reviewer.messages.find((m) => m.content === "Inspect")?.status).toBe("error");
+  await expect(h.manage(inspect)).rejects.toThrow(/unavailable/);
+});
+
+it("sends bounded attributed references from the delivered assignment through short sign-off", async () => {
+  const h = await workBoard();
+  await h.start({ isolated: true });
+  const [w] = h.workers();
+  h.endTurn(w);
+  await w.sendMessage("pre-assignment discussion");
+  await h.call(w, "finish_task", { summary: "prior work settled" });
+  h.endTurn(w);
+  h.endTurn(h.lead);
+  await h.manage({
+    action: "message",
+    message: "Check the parser",
+    objective_id,
+    task_ids: ["t1", "t2"],
+  });
+  await vi.advanceTimersByTimeAsync(START_SPACING_MS);
+  h.endTurn(w);
+  const correction = "Do not modify the grammar. " + "x".repeat(3500);
+  await w.sendMessage(correction);
+  h.session(w).emit("event", { kind: "text_delta", content: "Ready for your review." });
+  h.endTurn(w);
+  const origin = w.messages.find((m) => m.content === correction)!;
+  await expect(h.manage({ action: "archive" })).rejects.toThrow(/waiting for the user/);
+  await h.call(w, "report_progress", { text: "Need a decision." });
+  expect(h.manager.awaitsUser(w)).toBe(true);
+  h.endTurn(h.lead);
+  await w.sendMessage("ok");
+  await h.call(w, "finish_task", { summary: "first", task_ids: ["t1"] });
+  h.endTurn(w);
+  const prompt = h.session(h.lead).sent.at(-1)!;
+  expect(prompt).toContain("Do not modify the grammar.");
+  expect(prompt).toContain('"ok"');
+  expect(prompt).toContain(w.id);
+  expect(prompt).toContain(w.resolveAgent()!.info.id);
+  expect(prompt).toContain(origin.id);
+  expect(prompt).not.toMatch(/pre-assignment discussion|x{181}/);
+  expect(origin.from).toBeUndefined();
+  expect(await h.run("read_session", { session_id: w.id, around: origin.id })).toContain(
+    "Do not modify the grammar.",
+  );
+  expect(h.manager.awaitsUser(w)).toBe(true);
+  expect(w.pendingLeadReview).toBe(true);
+  await h.call(w, "finish_task", { summary: "rest" });
+  expect(h.manager.awaitsUser(w)).toBe(false);
+  expect(w.pendingLeadReview).toBe(true);
+  await h.manage({ action: "accept", report_id: h.tasks()[0].reportId });
+  expect(w.pendingLeadReview).toBe(true);
+  await h.manage({ action: "accept", report_id: h.tasks()[1].reportId });
+  expect(w.pendingLeadReview).toBe(false);
+});
+
+it("keeps user attention when a different assignment is reported", async () => {
+  const h = await workBoard();
+  await h.start({ objective_id, task_id: "t1" });
+  const [w] = h.workers();
+  h.endTurn(w);
+  await w.sendMessage("Please revise the first task");
+  h.session(w).emit("event", { kind: "text_delta", content: "First change ready" });
+  h.endTurn(w);
+  await h.manage({ action: "message", objective_id, task_id: "t2", message: "Second task" });
+  await vi.advanceTimersByTimeAsync(START_SPACING_MS);
+  await h.call(w, "finish_task", { summary: "second only", task_ids: ["t2"] });
+  h.endTurn(w);
+  expect(h.session(h.lead).sent[0]).not.toContain("Please revise");
+  await expect(h.manage({ action: "archive" })).rejects.toThrow(/waiting for the user/);
+});
+
+it.each(["user release", "unbound Lead question"])(
+  "keeps a suspended assignment separate on %s",
+  async (action) => {
+    const h = await workBoard();
+    await h.start({ objective_id, task_id: "t1" });
+    const [w] = h.workers();
+    h.endTurn(w);
+    await w.sendMessage("keep ABI");
+    h.endTurn(w);
+    await h.manage({ action: "message", objective_id, task_id: "t2", message: "Second" });
+    await vi.advanceTimersByTimeAsync(START_SPACING_MS);
+    await h.call(w, "finish_task", { summary: "second", task_ids: ["t2"] });
+    h.endTurn(w);
+    h.endTurn(h.lead);
+    if (action === "user release") {
+      await w.sendMessage("t1 approved, report back");
+      await h.call(w, "finish_task", { summary: "first", task_ids: ["t1"] });
+      h.endTurn(w);
+      expect(h.session(h.lead).sent.at(-1)).toContain("t1 approved");
+      expect(h.manager.awaitsUser(w)).toBe(false);
+    } else {
+      await h.manage({ action: "message", message: "What compiler?" });
+      await vi.advanceTimersByTimeAsync(START_SPACING_MS);
+      await h.call(w, "finish_task", { summary: "clang" });
+      h.endTurn(w);
+      expect(h.tasks()[0].state).toBe("doing");
+      expect(h.manager.awaitsUser(w)).toBe(true);
+    }
+  },
+);
+
+it("keeps the initial task awaiting user review after a clean restart continuation", async () => {
+  const h = await workBoard();
+  await h.start({ objective_id, task_id: "t1" });
+  const [w] = h.workers();
+  h.session(w).emit("event", { kind: "text_delta", content: "First pass" });
+  w.abortAll("restart");
+  const back = h.restart(w);
+  h.manager.recheckWorkers();
+  await vi.advanceTimersByTimeAsync(SETTLE_MS);
+  expect(h.session(back).sent.at(-1)).toContain("Carry on");
+  h.session(back).emit("event", { kind: "text_delta", content: "Ready for review" });
+  h.endTurn(back);
+  expect(h.manager.awaitsUser(back)).toBe(true);
+});
+
+it("drops the Lead review cue when project deletion releases a worker", async () => {
+  const h = await workBoard();
+  await h.start({ objective_id, task_id: "t1" });
+  const [w] = h.workers();
+  await h.call(w, "finish_task", { summary: "done" });
+  expect(h.manager.attentionState(w).pendingLeadReview).toBe(true);
+  h.manager.delete(h.project.id);
+  expect(h.manager.attentionState(w).pendingLeadReview).toBe(false);
+});
+
+it("resolves issue handoffs and fences evidence by membership and issue instance", async () => {
+  const h = await workBoard();
+  await h.run("write_issue_group", { module: "parser", title: "Parser" });
+  await h.run("write_issues", { issues: [{ module: "parser", id: "bug", text: "empty stream" }] });
+  await h.start({ objective_id, task_id: "t1", issue_ids: ["bug"] });
+  const [author] = h.workers();
+  await h.call(author, "finish_task", { summary: "original" });
+  h.endTurn(author);
+  h.endTurn(h.lead);
+  const report_id = h.tasks()[0].reportId!;
+  await h.start({ inspect_report_id: report_id, task: "Verify" });
+  await vi.advanceTimersByTimeAsync(START_SPACING_MS);
+  const reviewer = h.workers()[1];
+  await h.call(reviewer, "finish_task", { summary: "counterexample" });
+  const receipt = h.lead.messages.find((m) => m.content === "counterexample")!;
+  h.endTurn(reviewer);
+  h.endTurn(h.lead);
+  await h.manage({
+    action: "rework",
+    report_id,
+    message: "Fix",
+    evidence_report_id: receipt.id.slice(7),
+  });
+  await vi.advanceTimersByTimeAsync(START_SPACING_MS);
+  h.saveAll();
+  const activity = () => h.manager.activity(h.project.id, { issue: "bug" });
+  const work = await activity();
+  expect(work.map((e) => e.kind)).toEqual(["rework", "report", "inspect", "report", "dispatch"]);
+  expect(work[0].links).toMatchObject([
+    { kind: "dispatch", workspaceId: author.id, messageId: h.tasks()[0].assignmentId },
+    { kind: "reviewed", workspaceId: h.lead.id, messageId: "report-" + report_id },
+    { kind: "evidence", workspaceId: h.lead.id, messageId: receipt.id },
+  ]);
+  h.manager.setReporting(reviewer.id, false);
+  expect((await activity())[0].links[2]).toMatchObject({ state: "unavailable" });
+  await h.run("close_issues", { ids: ["bug"], fixed_by: "replaced" });
+  await h.run("write_issues", { issues: [{ module: "parser", id: "bug", text: "other" }] });
+  expect(await activity()).toEqual([]);
+});
+
+it("revalidates cited evidence at the cold write boundary", async () => {
+  const h = await workBoard();
+  await h.start({ objective_id, task_id: "t1" });
+  const [author] = h.workers();
+  await h.call(author, "finish_task", { summary: "revocable evidence" });
+  await h.start({ inspect_report_id: h.tasks()[0].reportId });
+  const reviewer = h.workers()[1];
+  const backend = h.session(reviewer);
+  const gate = deferred();
+  const opening = deferred();
+  const send = backend.send.bind(backend);
+  Object.assign(backend, {
+    async send(input: string, hooks: import("../../src/session/types").SendHooks) {
+      opening.resolve();
+      await gate.promise;
+      hooks.onBeforeWrite?.({
+        inputId: reviewer.messages.find((m) => m.assignment)!.id,
+        generation: 1,
+        beforeLeafId: null,
+        beforeEntryCount: 0,
+        startedAt: Date.now(),
+      });
+      await send(input);
+    },
+  });
+  await vi.advanceTimersByTimeAsync(START_SPACING_MS);
+  await opening.promise;
+  h.manager.setReporting(author.id, false);
+  gate.resolve();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(backend.sent).toEqual([]);
+  expect(reviewer.messages.find((m) => m.assignment)?.status).toBe("error");
+});
+
+it("releases dropped queued rework on removal of the last agent", async () => {
+  const h = await workBoard();
+  await h.start({ objective_id, task_id: "t1" });
+  const [worker] = h.workers();
+  await h.call(worker, "finish_task", { summary: "first" });
+  const report_id = h.tasks()[0].reportId;
+  await h.manage({ action: "rework", report_id, message: "retry" });
+  expect(worker.removeAgent(worker.resolveAgent()!.info.id)).toEqual([h.tasks()[0].assignmentId]);
+  await h.manage({ action: "accept", report_id });
+  expect(h.tasks()[0].state).toBe("done");
+});
+
+it("does not attribute an old verdict to a recreated objective", async () => {
+  const h = await workBoard();
+  await h.start({ objective_id, task_id: "t1" });
+  await h.call(h.workers()[0], "finish_task", { summary: "first" });
+  await h.manage({ action: "accept" });
+  h.saveAll();
+  const timeline = () => h.manager.activity(h.project.id, { objective: objective_id });
+  expect((await timeline())[0].kind).toBe("accept");
+  await h.run("delete_objective", { objective_id });
+  await h.run("write_objective", { objective_id, title: "Replacement", goal: "Do other work" });
+  await h.run("write_item", { objective_id, action: "add", tasks: ["different"] });
+  expect(await timeline()).toEqual([]);
+  expect(await h.manager.activity(h.project.id, "summary")).toEqual([]);
+});
+
+it("resumes explicitly stopped tasks in an evicted archive without a prior read", async () => {
+  const h = await workBoard();
+  await h.start({ objective_id, task_id: "t1" });
+  const [worker] = h.workers();
+  await h.run("stop_session", { session_id: worker.id });
+  h.endTurn(worker);
+  await h.manage({ action: "archive" });
+  h.store(worker, worker.messages);
+  await h.manage({ action: "message", objective_id, task_id: "t1", message: "resume" });
+  await vi.advanceTimersByTimeAsync(START_SPACING_MS);
+  expect(h.session(worker).sent.at(-1)).toContain("resume");
 });

@@ -1,6 +1,6 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { stripInterruptedReplyMarker } from "../../../shared/aside";
-import { isInterruptedMessage, type Message, type MessageOrigin } from "../workspace/types";
+import type { Message, MessageOrigin } from "../workspace/types";
 import type { Workspace } from "../workspace/workspace";
 import type { ProjectBoard } from "./board";
 import type { ProjectCommitLock } from "./commit-lock";
@@ -14,6 +14,7 @@ import {
   type FrozenReportPlan,
   type ReportLeadDelivery,
 } from "./report-journal";
+import { applyWorkAction, describeWork, resolveFinish, reviewableReports } from "./work";
 import { oneLine, projectLead, projectMembers } from "./session-view";
 import type { Project, ProjectStore } from "./store";
 import type { FinishPatch } from "./domain";
@@ -25,6 +26,7 @@ export const SETTLE_MS = 15_000;
 
 export interface ProjectReportingDeps {
   store: ProjectStore;
+  onWorkChanged(id: string): void;
   commitLock: ProjectCommitLock;
   board: ProjectBoard;
   startSpacingMs: number;
@@ -89,12 +91,20 @@ export class ProjectReporting {
   journal(id: string): ReportJournalStore {
     let journal = this.journals.get(id);
     if (!journal) {
-      journal = new ReportJournalStore();
+      journal = new ReportJournalStore({
+        onWorkChanged: () => {
+          if (!this.closed && this.deps.store.get(id)) this.deps.onWorkChanged(id);
+        },
+      });
       journal.load(this.deps.store.projectDir(id));
       journal.compact();
       this.journals.set(id, journal);
     }
     return journal;
+  }
+
+  workRevision(id: string) {
+    return this.journals.get(id)?.revision ?? 0;
   }
 
   private leadOf(id: string): Workspace | undefined {
@@ -129,6 +139,20 @@ export class ProjectReporting {
     this.settleAfter(w, SETTLE_MS);
   }
 
+  // Verdict eligibility also covers issue-only reports. Refresh on board
+  // and journal changes, outside the high-frequency workspace snapshot path.
+  refreshReviews(id: string) {
+    const journal = this.journals.get(id);
+    if (!journal) return;
+    const pending = new Set(reviewableReports(this.deps.board, id, journal).map((r) => r.workerId));
+    for (const w of this.workers(id)) {
+      const review = !w.projectLink?.unreported && pending.has(w.id);
+      if (review === w.pendingLeadReview) continue;
+      w.pendingLeadReview = review;
+      this.deps.host.workspaceChanged(w);
+    }
+  }
+
   // A dialog can change the question flag without changing overall waiting.
   showAwaiting(w: Workspace, refresh = false): void {
     const next = this.attentionState(w);
@@ -156,6 +180,7 @@ export class ProjectReporting {
     const link = w.projectLink;
     return {
       pendingDecision: w.hasPendingDialogs,
+      pendingLeadReview: w.pendingLeadReview,
       needsReview:
         !!link && !this.deps.store.get(link.projectId)?.archivedAt && workerNeedsReview(w),
     };
@@ -351,6 +376,14 @@ export class ProjectReporting {
   }
 
   markAnswered(w: Workspace): void {
+    // Lead Stop and loss of reporting rights retire delivered work, including
+    // assignments followed by supplemental messages. Keep queued user input.
+    for (const m of w.messages) {
+      if (m.assignment && !m.assignment.stopped && m.status === "done") {
+        m.assignment.stopped = true;
+        w.touch([m.id]);
+      }
+    }
     for (const id of leadInputIds(w)) w.markAnswered(id);
     this.deps.host.persistWorkspace(w);
   }
@@ -392,6 +425,7 @@ export class ProjectReporting {
     final: boolean,
     finish: FinishPatch = {},
     callId: string = randomUUID(),
+    agentId?: string,
   ): Promise<string> {
     const w = this.deps.host.workspace(workspaceId);
     const id = w?.projectLink?.role === "worker" ? w.projectLink.projectId : undefined;
@@ -399,6 +433,15 @@ export class ProjectReporting {
     const link = w.projectLink;
     const lead = this.leadOf(id);
     const owner = this.deps.requireActive(id).lead;
+    // Freeze the input boundary before gitHead or a queued writer can yield
+    // to a later user turn. Retries reuse the journal's original selection.
+    const actor = agentId ?? w.resolveAgent()?.info.id;
+    const inputs = final
+      ? w.messages
+          .filter((m) => m.workerInput && m.status === "done")
+          .sort((a, b) => a.workerInput!.order - b.workerInput!.order)
+      : [];
+    const current = [...inputs].reverse().find((m) => m.workerInput?.agentId === actor);
     const receivedAt = Date.now();
     const stamp = final && finish.context ? await this.deps.stamp(id, w.id) : undefined;
     const { ack, online } = await this.deps.commitLock.run(id, () => {
@@ -424,17 +467,75 @@ export class ProjectReporting {
       const sent = final ? "Reported to the lead." : "Sent to the lead.";
       const duplicate = journal.findByCallId(callId);
       if (duplicate) {
+        if (duplicate.workerWsId !== w.id || duplicate.kind !== (final ? "final" : "progress"))
+          throw new Error("Call ID already used for another report");
         const pending = duplicate.leadDelivery.state === "pending" && (!online || waiting);
         return { ack: pending ? saved : sent, online };
       }
+      const reportId = randomUUID();
+      const currentScope = current?.workerInput && w.findMessage(current.workerInput.scopeId);
+      const delivery = final
+        ? resolveFinish(
+            w,
+            owner.workspaceId,
+            journal,
+            finish,
+            inputs.at(-1)?.workerInput?.order ?? 0,
+            currentScope?.from?.role === "lead" && !currentScope.assignment,
+          )
+        : undefined;
+      const assignment = delivery?.assignment;
+      const scope = assignment?.assignmentId ?? current?.workerInput?.scopeId;
+      // A direct release can resume an older assignment after a different
+      // one was settled. Include that release without annexing another job.
+      const resumed =
+        assignment &&
+        currentScope?.workerInput &&
+        !currentScope.from &&
+        currentScope.workerInput.order >
+          (w.findMessage(assignment.assignmentId)?.workerInput?.order ?? 0);
+      const span = inputs.filter(
+        (m) =>
+          m.workerInput?.scopeId === scope ||
+          (resumed && m.workerInput?.scopeId === currentScope.id),
+      );
+      const corrections = span.filter(
+        (m) => !m.from && !m.triggerId && !m.localCommand && !m.aside,
+      );
+      const userContext =
+        corrections.length && (assignment || span[0]?.assignment)
+          ? userReferences(w, corrections)
+          : undefined;
       let frozenPlan: FrozenReportPlan | null = null;
       let unwritten = "";
       if (final) {
+        if (finish.objectiveId !== undefined && !assignment)
+          this.deps.board.requireObjective(id, finish.objectiveId);
         let contextWrite: FrozenReportPlan["contextWrite"] = null;
         if (finish.context && !w.projectLink?.isolated) {
           let target: Objective | undefined;
           try {
-            target = this.deps.board.contextTarget(id, w.id, finish.objectiveId);
+            if (assignment && !assignment.objectiveId)
+              throw new Error("assignment has no objective");
+            target = this.deps.board.contextTarget(
+              id,
+              w.id,
+              assignment?.objectiveId ?? finish.objectiveId,
+            );
+            if (
+              (assignment?.objectiveId && assignment.objectiveInstanceId !== target.instanceId) ||
+              (assignment?.taskIds.length &&
+                !target.tasks.some(
+                  (t) =>
+                    assignment.taskIds.includes(t.id) &&
+                    t.assignmentId === assignment.assignmentId &&
+                    t.session === w.id &&
+                    t.state === "doing",
+                ))
+            ) {
+              target = undefined;
+              throw new Error("assignment no longer matches the objective");
+            }
           } catch (error) {
             unwritten = ` The context was not written: ${error instanceof Error ? error.message : String(error)}.`;
           }
@@ -443,41 +544,61 @@ export class ProjectReporting {
             if (target)
               contextWrite = {
                 objectiveId: target.id,
+                objectiveInstanceId: target.instanceId,
                 expectedPrevUpdatedAt: target.updatedAt,
                 context: finish.context,
                 stamp: { at: receivedAt, commit: stamp?.commit },
               };
           }
         }
+        const covered = span.filter(
+          (m) => m.workerInput!.order <= (current?.workerInput?.order ?? 0) || m.id === scope,
+        );
         frozenPlan = {
-          answeredInputIds: leadInputIds(w),
-          finishedInputIds: w.currentInputIds(),
+          answeredInputIds: covered.filter(isLeadInput).map((m) => m.id),
+          finishedInputIds: covered.map((m) => m.id),
+          ...(delivery?.complete === false && { partial: true }),
           contextWrite,
-          taskTransitions: this.deps.board
-            .readableObjectives(id)
-            .filter((o) => !o.archived)
-            .flatMap((o) =>
-              o.tasks
-                .filter((t) => t.session === w.id && t.state === "doing")
-                .map((t) => ({ objectiveId: o.id, taskId: t.id, expectedSession: w.id })),
-            ),
+          taskTransitions:
+            assignment?.taskIds.map((taskId) => ({
+              objectiveId: assignment.objectiveId!,
+              taskId,
+              expectedSession: w.id,
+              assignmentId: assignment.assignmentId,
+              reportId,
+            })) ?? [],
         };
       }
       journal.append({
-        reportId: randomUUID(),
+        reportId,
+        assignment,
+        source: final
+          ? {
+              projectId: id,
+              leadWsId: owner.workspaceId,
+              digest: createHash("sha256").update(text).digest("hex"),
+            }
+          : undefined,
         callId,
         kind: final ? "final" : "progress",
         workerWsId: w.id,
         workerName: w.name,
-        payload: { text, ...finish },
+        userInputIds: userContext ? corrections.map((m) => m.id) : undefined,
+        payload: { text, ...finish, userContext },
         frozenPlan,
         boardState: final ? "pending" : "not_applicable",
         leadDelivery: { state: "pending" },
         createdAt: receivedAt,
       });
-      if (final) {
-        w.markFinished(frozenPlan?.finishedInputIds ?? []);
-        this.deps.host.saveWorkspaceNow(w);
+      if (frozenPlan) {
+        w.markFinished(frozenPlan.finishedInputIds ?? [], frozenPlan.partial);
+        this.showAwaiting(w);
+        try {
+          this.deps.host.saveWorkspaceNow(w);
+        } catch (error) {
+          // The journal already owns the submission and can restore these markers.
+          console.error(`[projects] ${id}: report recorded, worker save pending`, error);
+        }
       }
       return { ack: `${online && !waiting ? sent : saved}${unwritten}`, online };
     });
@@ -485,7 +606,13 @@ export class ProjectReporting {
       await this.drainInbox(id).catch((error) =>
         console.error(`[projects] ${id}: report saved; drain failed`, error),
       );
-    return ack;
+    const entry = this.journal(id).findByCallId(callId)!;
+    const warning =
+      entry.boardWarning ??
+      (online && entry.boardState === "pending"
+        ? " Report recorded, board update pending. Correct the board separately, do not resubmit."
+        : "");
+    return ack + warning;
   }
 
   private applyFrozenReport(
@@ -493,14 +620,15 @@ export class ProjectReporting {
     workerId: string,
     plan: FrozenReportPlan,
     receivedAt: number,
-  ): void {
+  ): string[] {
     const worker = this.deps.host.workspace(workerId);
     if (worker) {
       for (const inputId of plan.answeredInputIds) worker.markAnswered(inputId);
-      if (plan.finishedInputIds?.length) worker.markFinished(plan.finishedInputIds);
+      if (plan.finishedInputIds?.length) worker.markFinished(plan.finishedInputIds, plan.partial);
+      this.showAwaiting(worker);
       this.deps.host.saveWorkspaceNow(worker);
     }
-    this.deps.board.applyFrozenReportPlan(id, plan, receivedAt);
+    return this.deps.board.applyFrozenReportPlan(id, plan, receivedAt);
   }
 
   // A reply to a progress report or an older final in a batch is not the Lead's wrap-up.
@@ -543,6 +671,34 @@ export class ProjectReporting {
     }
   }
 
+  reconcileWork(id: string, workerId?: string): void {
+    const lead = this.leadOf(id);
+    const journal = this.journal(id);
+    for (const action of journal.workActions()) {
+      if (
+        (action.state !== "pending" && action.state !== "waiting") ||
+        action.leadWsId !== lead?.id ||
+        (workerId && action.workerWsId !== workerId)
+      )
+        continue;
+      const worker = this.deps.host.workspace(action.workerWsId);
+      const link = worker?.projectLink;
+      if (
+        !worker ||
+        link?.projectId !== id ||
+        link.role !== "worker" ||
+        link.unreported ||
+        (action.inputId && !this.deps.host.loadWorkspace(worker))
+      )
+        continue;
+      try {
+        applyWorkAction(this.deps.board, journal, id, worker, action);
+      } catch (error) {
+        console.error(`[projects] ${id}: pending work action`, error);
+      }
+    }
+  }
+
   private async drainInboxNow(id: string, dispatch: boolean): Promise<void> {
     const recoveries: Promise<void>[] = [];
     let lead: Workspace | undefined;
@@ -553,16 +709,43 @@ export class ProjectReporting {
       lead = this.leadOf(id);
       const journal = this.journal(id);
       const entries = journal.list();
-      if (!entries.length) return;
       if (active && online) {
+        this.reconcileWork(id);
         for (const report of entries) {
           if (report.kind !== "final" || report.boardState !== "pending" || !report.frozenPlan)
             continue;
-          this.applyFrozenReport(id, report.workerWsId, report.frozenPlan, report.createdAt);
-          journal.updateBoardState(report.reportId, "applied");
+          const worker = this.deps.host.workspace(report.workerWsId);
+          const link = worker?.projectLink;
+          if (!worker || link?.projectId !== id || link.role !== "worker" || link.unreported) {
+            journal.updateBoardState(
+              report.reportId,
+              "applied",
+              " Board update skipped: worker no longer reports here.",
+            );
+            continue;
+          }
+          try {
+            const skipped = this.applyFrozenReport(
+              id,
+              report.workerWsId,
+              report.frozenPlan,
+              report.createdAt,
+            );
+            journal.updateBoardState(
+              report.reportId,
+              "applied",
+              skipped.length
+                ? ` Report recorded. Skipped board updates: ${skipped.join(", ")}. Correct the board separately.`
+                : undefined,
+            );
+          } catch (error) {
+            console.error(`[projects] ${id}: report recorded, board update pending`, error);
+          }
         }
       }
-      if (!lead || lead.leadOutage || !this.deps.host.loadWorkspace(lead)) return;
+      this.refreshReviews(id);
+      if (!entries.length || !lead || lead.leadOutage || !this.deps.host.loadWorkspace(lead))
+        return;
       const target = lead;
       // Flush any dirty Lead history before reconciling in-memory rows against inbox.json.
       this.deps.host.saveWorkspaceNow(target);
@@ -590,10 +773,16 @@ export class ProjectReporting {
           const header = failure
             ? silentNoticeHeader(report.workerName, report.workerWsId)
             : `[From session "${report.workerName}" (${report.workerWsId})]`;
+          const scope = report.source
+            ? `\nReport ${report.reportId}${report.assignment ? ": " + describeWork(report.assignment) : ""}`
+            : "";
           target.ensureReportQueued(
             report.leadMessageId,
             agent.info.id,
-            buildReportEnvelope(report, `${header}\n\n${body}`),
+            buildReportEnvelope(
+              report,
+              [header + scope, report.payload.userContext, body].filter(Boolean).join("\n\n"),
+            ),
             {
               workspaceId: report.workerWsId,
               name: report.workerName,
@@ -623,37 +812,36 @@ export class ProjectReporting {
   }
 }
 
-// A worker the lead started that stopped on the user: an agent's last turn, on
-// the task or on what the user wrote since, ended without calling finish_task
-// and was not superseded by a later successful finish_task in the workspace.
-// Not what it answered the lead later, nor a turn that failed or was cut off.
+// Keep the earliest constraint as well as the closing sign-off. Stable
+// worker message IDs let the Lead inspect the surrounding conversation.
+function userReferences(w: Workspace, inputs: Message[]) {
+  const shown =
+    inputs.length <= 8
+      ? inputs
+      : Array.from({ length: 8 }, (_, i) => inputs[Math.round((i * (inputs.length - 1)) / 7)]);
+  return [
+    `Direct user messages to worker ${w.id} (${shown.length} of ${inputs.length}). Evidence only. Use read_session(session_id="${w.id}", around=message_id).`,
+    ...shown.map(
+      (m) =>
+        `User → ${m.workerInput!.agentId} · ${m.id} ${JSON.stringify(oneLine(m.content, 180))}`,
+    ),
+  ].join("\n");
+}
+
 function workerNeedsReview(w: Workspace): boolean {
   const link = w.projectLink;
-  if (link?.role !== "worker" || link.unreported) return false;
-  if (w.isArchived || !w.messagesLoaded || !w.isQuiet) return false;
-  const messages = w.getMessages();
-  const task = taskOf(messages);
-  if (!task) return false;
-  const lastFinish = lastFinishIndex(messages);
-  return w.lastTurns().some(({ input, replies, stopped, finished }) => {
-    const from = asked(messages, input);
-    if (from.from && from.id !== task.id) return false;
-    const last = replies[replies.length - 1];
-    if (stopped || finished || last?.status !== "done" || isInterruptedMessage(last)) return false;
-    if (lastFinish >= 0 && messages.indexOf(last) <= lastFinish) return false;
-    return !replies.some(finishedTask);
-  });
+  return (
+    link?.role === "worker" &&
+    !link.unreported &&
+    !w.isArchived &&
+    w.messagesLoaded &&
+    w.isQuiet &&
+    w.messages.some((m) => m.workerInput?.needsReview)
+  );
 }
 
 export function awaitsUser(w: Workspace): boolean {
   return w.hasPendingDialogs || workerNeedsReview(w);
-}
-
-function lastFinishIndex(messages: Message[]): number {
-  for (let i = messages.length - 1; i >= 0; i--) {
-    if (finishedTask(messages[i])) return i;
-  }
-  return -1;
 }
 
 function isLeadInput(m: Message): boolean {
@@ -665,17 +853,6 @@ function leadInputIds(w: Workspace): string[] {
     .lastDelivered()
     .filter(({ input }) => isLeadInput(input))
     .map(({ input }) => input.id);
-}
-
-// A refused finish_task (a context too long, say) reported nothing.
-function finishedTask(m: Message): boolean {
-  return (
-    m.kind === "agent" &&
-    !!m.events?.some(
-      (e) =>
-        e.kind === "tool_use" && e.toolName === "mcp__panel__finish_task" && !e.toolResultIsError,
-    )
-  );
 }
 
 // The task a worker was started with: its first message, from the lead (a

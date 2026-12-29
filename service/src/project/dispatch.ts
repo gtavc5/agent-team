@@ -16,7 +16,11 @@ import {
   projectModelCatalog,
   projectModelDisabled,
 } from "../session/model-selection";
-import type { MessageOrigin } from "../workspace/types";
+import { randomUUID } from "node:crypto";
+import type { ReportJournalStore, WorkAction } from "./report-journal";
+import { WorkContext } from "./work-context";
+import { applyWorkAction, describeWork, planAssignment, planVerdict } from "./work";
+import type { Assignment, MessageOrigin } from "../workspace/types";
 import type { Workspace } from "../workspace/workspace";
 import type { ProjectBoard } from "./board";
 import type { ProjectHost } from "./host";
@@ -25,6 +29,7 @@ import type { Project, ProjectStore } from "./store";
 import {
   WORKER_REPORT_NOTICE,
   selectablePresetNames,
+  type ManageWork,
   type PanelCaller,
   type StartSessionArgs,
 } from "./domain";
@@ -43,8 +48,10 @@ export interface ProjectDispatchDeps {
   baseDir: string;
   store: ProjectStore;
   board: ProjectBoard;
+  journal(id: string): ReportJournalStore;
   host: ProjectHost;
   requireActive(id: string): Project;
+  awaitsUser(w: Workspace): boolean;
   onQueuedMessage(w: Workspace): void;
   onStopWorker(w: Workspace): void;
 }
@@ -62,7 +69,10 @@ export class ProjectDispatch {
   private readonly timers = new Map<ReturnType<typeof setTimeout>, ScheduledTimer>();
   private closed = false;
 
-  constructor(private readonly deps: ProjectDispatchDeps) {}
+  readonly context: WorkContext;
+  constructor(private readonly deps: ProjectDispatchDeps) {
+    this.context = new WorkContext(deps);
+  }
 
   get timerCount(): number {
     return this.timers.size;
@@ -219,24 +229,32 @@ export class ProjectDispatch {
     text: string,
     from: MessageOrigin,
     prompt: string,
+    assignment?: Assignment,
   ): "sent" | "queued" | "steered" {
     this.assertDispatchAllowed();
     if (target.agents.size === 0) throw new Error(`"${target.name}" has no agent`);
     if (!this.deps.host.restoreWorkspace(target))
       throw new Error(`"${target.name}" cannot be loaded`);
-    const outcome = target.deliver(text, from, prompt);
+    const outcome = target.deliver(text, from, prompt, assignment);
     this.deps.host.persistWorkspace(target);
     return outcome;
   }
 
-  private deliverFromLead(projectId: string, target: Workspace, text: string) {
+  private deliverFromLead(
+    projectId: string,
+    target: Workspace,
+    text: string,
+    assignment?: Assignment,
+    prompt?: string,
+  ) {
     const delay = this.spaceStart(target);
     const lead = projectLead(this.deps.host, this.deps.store.get(projectId));
     const outcome = this.deliver(
       target,
       text,
       { workspaceId: lead?.id ?? "", name: "lead", role: "lead" },
-      `[From the project lead]\n\n${text}`,
+      prompt ?? `[From the project lead]\n\n${text}`,
+      assignment,
     );
     return { delay, outcome };
   }
@@ -308,14 +326,21 @@ export class ProjectDispatch {
   private managed(projectId: string, sessionId: string): Workspace {
     this.deps.requireActive(projectId);
     const w = this.deps.host.workspace(sessionId);
-    if (!w || w.projectLink?.projectId !== projectId || w.projectLink.role !== "worker") {
+    if (
+      !w ||
+      w.aside ||
+      w.projectLink?.projectId !== projectId ||
+      w.projectLink.role !== "worker"
+    ) {
       throw new Error(`No session ${sessionId} in this project`);
     }
     if (w.projectLink.unreported) throw new Error(unreportedError(w));
     return w;
   }
 
-  startSession(projectId: string, a: StartSessionArgs): string {
+  startSession(projectId: string, a: StartSessionArgs, callId: string = randomUUID()): string {
+    const saved = this.retry(projectId, callId, "start");
+    if (saved) return saved;
     this.assertDispatchAllowed();
     const project = this.deps.store.require(projectId);
     const input =
@@ -351,18 +376,13 @@ export class ProjectDispatch {
           : `${model} takes no effort level`,
       );
     }
-    const objective = a.objectiveId
-      ? this.deps.board.requireObjective(projectId, a.objectiveId)
-      : undefined;
-    if (objective?.archived) throw new Error(`${objective.id} is in the archive: read-only`);
-    if (objective?.status === "dropped") {
-      throw new Error(`${objective.id} is dropped: make it active first`);
-    }
-    if (a.taskId && !objective) throw new Error("task_id needs objective_id");
-    if (a.taskId && !objective!.tasks.some((t) => t.id === a.taskId)) {
-      throw new Error(`No task ${a.taskId} in ${objective!.id}`);
-    }
-
+    if (a.taskId !== undefined && a.taskIds !== undefined)
+      throw new Error("Use task_id or task_ids");
+    const scope = planAssignment(this.deps.board, projectId, {
+      ...a,
+      taskIds: a.taskId === undefined ? a.taskIds : [a.taskId],
+    });
+    if (a.inspectReportId !== undefined) this.context.resolve(projectId, a.inspectReportId);
     // A named preset's effort prevails over the project default; a model
     // override with a preset does not implicitly inherit the project's effort.
     // A legacy effort-qualified ACP model supplies its implied effort when no
@@ -389,26 +409,140 @@ export class ProjectDispatch {
     });
     try {
       this.deps.host.addAgent(w, preset.name, model, preset.avatar, preset.color, effort);
-      if (objective) {
-        this.deps.board.saveObjective(projectId, {
-          ...objective,
-          sessions: [...objective.sessions, w.id],
-          tasks: objective.tasks.map((t) =>
-            t.id === a.taskId
-              ? { ...t, session: w.id, state: t.state === "todo" ? ("doing" as const) : t.state }
-              : t,
-          ),
-        });
-      }
     } catch (e) {
       this.deps.host.removeWorkspace(w.id);
       throw e;
     }
-    const { delay } = this.deliverFromLead(projectId, w, a.task);
+    const { delay, warning } = this.dispatchWork(
+      projectId,
+      w,
+      {
+        ...scope,
+        action: "start",
+        inspectReportId: a.inspectReportId,
+        workerWsId: w.id,
+        callId,
+        leadWsId: lead!.id,
+        inputId: randomUUID(),
+        state: "pending",
+      },
+      a.task,
+    );
     const started = `Started session ${w.id} ("${a.title}") in ${cwd} on ${model}.`;
     const spacing =
       delay > 0 ? ` Its task goes out in ${Math.ceil(delay / 1000)} s: starts are spaced out.` : "";
-    return `${started}${spacing} ${WORKER_REPORT_NOTICE}`;
+    return `${started}${spacing} ${WORKER_REPORT_NOTICE}${warning}`;
+  }
+
+  private retry(id: string, callId: string, action: WorkAction["action"], sid?: string) {
+    const journal = this.deps.journal(id);
+    const saved = journal.workActions().find((a) => a.callId === callId);
+    if (!saved) return;
+    if (
+      saved.action !== action ||
+      (sid && saved.workerWsId !== sid) ||
+      saved.leadWsId !== projectLead(this.deps.host, this.deps.store.get(id))?.id
+    )
+      throw new Error("Call ID already used for different work");
+    const w = this.managed(id, saved.workerWsId);
+    if (saved.inputId && !this.deps.host.loadWorkspace(w))
+      throw new Error("Worker history unavailable");
+    const state =
+      saved.state === "pending" || saved.state === "waiting"
+        ? applyWorkAction(this.deps.board, journal, id, w, saved)
+        : saved.state;
+    const status = saved.inputId && w.findMessage(saved.inputId)?.status;
+    const delivery = !saved.inputId
+      ? "silent"
+      : status === "done"
+        ? "delivered"
+        : status === "error"
+          ? "rejected"
+          : (status ?? "cancelled or unavailable");
+    return `Already recorded ${action} for ${w.id} ${saved.reportId ?? ""} (${describeWork(saved)}). ${delivery}. Board: ${state}.`;
+  }
+
+  private dispatchWork(id: string, w: Workspace, action: WorkAction, text?: string) {
+    const { inputId, objectiveId, taskIds, issueIds, reportId } = action;
+    if (inputId) {
+      this.assertDispatchAllowed();
+      if (w.hasPendingDialogs) throw new Error(`"${w.name}" is waiting for the user in a dialog`);
+      if (!w.resolveAgent() || !this.deps.host.loadWorkspace(w))
+        throw new Error("Worker unavailable");
+    }
+    const journal = this.deps.journal(id);
+    const assignment: Assignment | undefined = inputId
+      ? {
+          assignmentId: inputId,
+          objectiveId,
+          taskIds,
+          issueIds,
+          objectiveInstanceId: action.objectiveInstanceId,
+          issueInstances: action.issueInstances,
+          reviewedReportId: reportId,
+          inspectReportId: action.inspectReportId,
+          evidenceReportId: action.evidenceReportId,
+        }
+      : undefined;
+    if (
+      action.evidenceReportId !== undefined &&
+      (!action.evidenceReportId || action.evidenceReportId === reportId)
+    )
+      throw new Error("evidence_report_id must cite another report");
+    if (action.inspectReportId !== undefined && !action.inspectReportId)
+      throw new Error("inspect_report_id is required");
+    if (!assignment && action.evidenceReportId) this.context.resolve(id, action.evidenceReportId);
+    const prompt = assignment
+      ? this.context.prompt(w, w.resolveAgent()!.info.id, assignment, text!)
+      : undefined;
+    journal.saveAction(action);
+    let delay = 0;
+    if (assignment) {
+      const sent = this.deliverFromLead(id, w, text!, assignment, prompt);
+      delay = sent.delay;
+      if (sent.outcome === "queued") this.deps.onQueuedMessage(w);
+    }
+    try {
+      const state = applyWorkAction(this.deps.board, journal, id, w, action);
+      return {
+        delay,
+        warning:
+          state === "skipped"
+            ? " Board update skipped. Check the worker input and board separately."
+            : "",
+      };
+    } catch (error) {
+      return {
+        delay,
+        warning: ` Action recorded, board update pending: ${String(error)}. Do not resend.`,
+      };
+    }
+  }
+
+  manageWork(id: string, sid: string, args: ManageWork, callId: string = randomUUID()): string {
+    const w = this.managed(id, sid);
+    const saved = this.retry(id, callId, args.action, sid);
+    if (saved) return saved;
+    const lead = projectLead(this.deps.host, this.deps.store.get(id))!;
+    if (args.action === "message" && !w.messagesLoaded && !this.deps.host.loadWorkspace(w))
+      throw new Error("Worker history unavailable");
+    const scope =
+      args.action === "message"
+        ? planAssignment(this.deps.board, id, args, w)
+        : planVerdict(this.deps.board, id, this.deps.journal(id), lead, sid, args);
+    const action: WorkAction = {
+      ...scope,
+      action: args.action,
+      inspectReportId: args.inspectReportId,
+      evidenceReportId: args.evidenceReportId,
+      workerWsId: sid,
+      leadWsId: lead.id,
+      callId,
+      inputId: args.action === "accept" ? undefined : randomUUID(),
+      state: "pending",
+    };
+    const { warning } = this.dispatchWork(id, w, action, args.message);
+    return `Recorded ${action.action} for ${sid} ${action.reportId ?? ""} (${describeWork(action)}).${warning}${action.inputId ? " " + WORKER_REPORT_NOTICE : ""}`;
   }
 
   messageSession(projectId: string, sessionId: string, text: string): string {
@@ -435,13 +569,15 @@ export class ProjectDispatch {
     const w = this.managed(projectId, sessionId);
     this.deps.onStopWorker(w);
     w.abortAll("lead");
-    this.deps.host.persistWorkspace(w);
+    this.deps.host.saveWorkspaceNow(w);
     return `Stopped "${w.name}".`;
   }
 
   archiveSession(projectId: string, sessionId: string): string {
     const w = this.managed(projectId, sessionId);
     if (w.isArchived) return `"${w.name}" is already archived.`;
+    if (this.deps.awaitsUser(w))
+      throw new Error(`"${w.name}" is waiting for the user. Leave it open.`);
     if (!this.deps.host.archiveWorkspace(w)) {
       throw new Error(`"${w.name}" is still working or has queued messages; stop it first`);
     }

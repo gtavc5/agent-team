@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { isContextClearedMessage, type Message } from "../workspace/types";
 import { gitCommitsSince } from "../repo/git";
 import { definedFields } from "../session/types";
@@ -42,6 +43,12 @@ export interface ProjectBoardDeps {
   host: ProjectHost;
   stamp(projectId: string, sessionId?: string): Promise<Stamp>;
   captureWriter(id: string, sid?: string): () => void;
+  recallWork(
+    w: import("../workspace/workspace").Workspace,
+    brief: boolean,
+    excludeInput?: string,
+  ): string;
+  onIssuesChanged(projectId: string): void;
   onObjectivesChanged(projectId: string): void;
 }
 
@@ -363,6 +370,8 @@ export class ProjectBoard {
         ...task,
         ...(patch.text && { text: patch.text }),
         ...(patch.state && { state: patch.state }),
+        ...(patch.state &&
+          patch.state !== task.state && { assignmentId: undefined, reportId: undefined }),
         ...(sessionId && patch.state === "doing" && !task.session && { session: sessionId }),
       };
       next.tasks = o.tasks.map((t) => (t === task ? updated : t));
@@ -437,6 +446,7 @@ export class ProjectBoard {
         );
       else out.push(ownTasks(o, w.id));
     }
+    const recall = this.deps.recallWork(w, brief, excludeInput);
     const rows = w.getMessages();
     let start = rows.length;
     while (start > 0 && !isContextClearedMessage(rows[start - 1])) start--;
@@ -466,6 +476,7 @@ export class ProjectBoard {
     const firstLead = delivered.find((m) => m.from);
     const users = delivered.filter((m) => !m.from);
     if (brief) out.splice(0, out.length, out.join("\n").slice(0, 1400));
+    if (recall) out.push(recall);
     const selected = new Set([...history, ...users.slice(brief ? -2 : -5)]);
     if (!brief && firstLead) selected.add(firstLead);
     if (history.length)
@@ -560,7 +571,13 @@ export class ProjectBoard {
       sessions: o.sessions.filter((s) => s !== sessionId),
       tasks: o.tasks.map((t) =>
         t.session === sessionId
-          ? { ...t, session: undefined, state: t.state === "doing" ? "todo" : t.state }
+          ? {
+              ...t,
+              session: undefined,
+              assignmentId: undefined,
+              reportId: undefined,
+              state: t.state === "doing" ? "todo" : t.state,
+            }
           : t,
       ),
     });
@@ -568,26 +585,51 @@ export class ProjectBoard {
     if (written.length) this.deps.onObjectivesChanged(projectId);
   }
 
-  applyFrozenReportPlan(id: string, plan: FrozenReportPlan, receivedAt: number): void {
+  applyFrozenReportPlan(id: string, plan: FrozenReportPlan, receivedAt: number): string[] {
+    const skipped: string[] = [];
     const board = this.board(id);
     const ids = new Set(plan.taskTransitions.map((t) => t.objectiveId));
     if (plan.contextWrite) ids.add(plan.contextWrite.objectiveId);
     for (const objectiveId of ids) {
       const current = board.get(objectiveId);
-      if (!current || current.archived || current.status === "dropped") continue;
+      const transitions = plan.taskTransitions.filter((t) => t.objectiveId === objectiveId);
+      if (
+        !current ||
+        current.archived ||
+        current.status === "dropped" ||
+        current.status === "done"
+      ) {
+        skipped.push(`${objectiveId} ${transitions.map((t) => t.taskId).join(" ")}`);
+        continue;
+      }
       const context = plan.contextWrite;
+      const tasks = [...current.tasks];
+      for (const step of transitions) {
+        const index = tasks.findIndex((t) => t.id === step.taskId);
+        const t = tasks[index];
+        if (
+          step.assignmentId &&
+          step.reportId &&
+          t?.session === step.expectedSession &&
+          t.assignmentId === step.assignmentId
+        ) {
+          if (t.reportId === step.reportId) continue;
+          if (t.state === "doing" && !t.reportId) {
+            tasks[index] = { ...t, state: "review", reportId: step.reportId };
+            continue;
+          }
+        }
+        skipped.push(`${objectiveId} ${step.taskId}`);
+      }
+      const changed = tasks.some((task, i) => task !== current.tasks[i]);
       const write =
-        context?.objectiveId === objectiveId && current.updatedAt === context.expectedPrevUpdatedAt;
-      const tasks = current.tasks.map((task) =>
-        task.state === "doing" &&
-        plan.taskTransitions.some(
-          ({ objectiveId: oid, taskId, expectedSession }) =>
-            oid === objectiveId && taskId === task.id && expectedSession === task.session,
-        )
-          ? { ...task, state: "review" as const }
-          : task,
-      );
-      if (write || tasks.some((task, i) => task !== current.tasks[i]))
+        context?.objectiveId === objectiveId &&
+        context.objectiveInstanceId === current.instanceId &&
+        current.updatedAt === context.expectedPrevUpdatedAt &&
+        (!transitions.length || changed);
+      if (context?.objectiveId === objectiveId && !write && context.context !== current.context)
+        skipped.push(`${objectiveId} progress`);
+      if (write || changed)
         this.saveObjective(id, {
           ...current,
           tasks,
@@ -598,6 +640,7 @@ export class ProjectBoard {
           }),
         });
     }
+    return skipped;
   }
 
   // Applies `change` to every objective on the board `match` picks, each
@@ -723,6 +766,7 @@ export class ProjectBoard {
   }
 
   private issuesChanged(id: string): void {
+    this.deps.onIssuesChanged(id);
     if (this.deps.store.get(id))
       this.deps.host.broadcast({
         type: "project_issues",
@@ -743,6 +787,7 @@ function namesSession(o: Objective, sessionId: string): boolean {
 function newObjective(id: string, sessionId?: string): Objective {
   return {
     id,
+    instanceId: randomUUID(),
     area: id.split("/")[0],
     title: "",
     goal: "",

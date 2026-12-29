@@ -8,6 +8,7 @@ import { clampGeminiEffort } from "../quota/gemini-pools";
 import { sharedGeminiSlug, splitAcpEffortModel } from "../../../shared/models";
 import {
   isContextClearedMessage,
+  isInterruptedMessage,
   needsWake,
   originLabel,
   type AsideDividerMeta,
@@ -177,7 +178,7 @@ export interface WorkspaceCallbacks extends DispatchCallbacks {
   trackCleanup?: (work: Promise<void>) => Promise<void>;
   modelOptions?(): ModelOption[];
   piConfig?: () => Partial<SessionConfig>;
-  onSessionReplaced?: (workspace: Workspace, session: HostSessionHandle) => void;
+  onSessionReplaced?: (workspace: Workspace, session: HostSessionHandle, agentId: string) => void;
 }
 
 export class Workspace {
@@ -206,8 +207,10 @@ export class Workspace {
   unseen = 0;
   hasTerminalFailure = false;
   lastResult: WorkspaceInfo["lastResult"];
-  // Persist only aggregate waiting. Process-local dialogs cannot survive a restart.
+  // The aggregate suppresses duplicate unread increments on restore. Dialogs
+  // are process-local and pending Lead review is rebuilt from the journal.
   projectedAttention = { pendingDecision: false, needsReview: false };
+  pendingLeadReview = false;
   // False once the history has been unloaded (archived workspace). Every
   // path that touches `messages` must call ensureLoaded via the server first.
   messagesLoaded = true;
@@ -392,51 +395,6 @@ export class Workspace {
     return out;
   }
 
-  // Per agent, the last message it got, the replies of the turns it drove
-  // and what cut the latest short. A restart keeps that record only for a
-  // message from another session; for the user's the messages stand in: the
-  // last one not a slash command (the panel may have answered it itself)
-  // and the replies up to the next.
-  lastTurns(): Array<{
-    agentId: string;
-    input: Message;
-    replies: Message[];
-    stopped?: "user" | "restart" | "lead";
-    finished?: boolean;
-  }> {
-    const out = [];
-    for (const [agentId, a] of this.agents) {
-      const t = a.turns.input;
-      if (t) {
-        const input = this.messages.find((m) => m.id === t.id);
-        if (!input) continue;
-        const replies = this.messages.filter((m) => t.replies.includes(m.id));
-        out.push({ agentId, input, replies, stopped: t.stopped, finished: t.finished });
-        continue;
-      }
-      const typed = (idx: number) => {
-        const m = this.messages[idx];
-        return (
-          m.kind === "user" &&
-          m.status !== "queued" &&
-          !m.content.trimStart().startsWith("/") &&
-          !m.localCommand &&
-          !(this.messages[idx + 1]?.kind === "agent" && this.messages[idx + 1].localCommand)
-        );
-      };
-      let i = this.messages.length - 1;
-      while (i >= 0 && !typed(i)) i--;
-      if (i < 0) continue;
-      let next = i + 1;
-      while (next < this.messages.length && this.messages[next].kind !== "user") next++;
-      const replies = this.messages
-        .slice(i + 1, next)
-        .filter((m) => m.kind === "agent" && m.agentId === agentId);
-      out.push({ agentId, input: this.messages[i], replies });
-    }
-    return out;
-  }
-
   pendingTurnFailures(): PendingTurnFailure[] {
     return [...this.agents.values()].flatMap((a) => a.turns.pendingFailures);
   }
@@ -477,7 +435,7 @@ export class Workspace {
     }
   }
 
-  // Capture the turns covered by finish_task, not newer turns seen on replay.
+  // Identify the Lead input currently being answered when selecting a verdict.
   currentInputIds(): string[] {
     const ids = new Set<string>();
     for (const a of this.agents.values()) {
@@ -488,10 +446,20 @@ export class Workspace {
   }
 
   // A successful finish_task clears the attention cue for the turns it covers.
-  markFinished(inputIds: readonly string[]): void {
+  markFinished(inputIds: readonly string[], partial = false): void {
     for (const a of this.agents.values()) {
       const turn = a.turns.input ?? a.turns.delivered;
       if (turn && inputIds.includes(turn.id)) turn.finished = true;
+    }
+    // A partial delivery answers this turn but does not release earlier
+    // requests for user review of the remaining work.
+    if (partial) return;
+    for (const id of inputIds) {
+      const delivered = this.findMessage(id)?.workerInput;
+      if (!delivered || delivered.finished) continue;
+      delivered.finished = true;
+      delete delivered.needsReview;
+      this.touch([id]);
     }
   }
 
@@ -1085,6 +1053,23 @@ export class Workspace {
             this.aside && event.interrupted && entry.live.abortingBy === "restart"
               ? "outcome_unknown"
               : "done";
+          const turn = entry.turns.input;
+          const input = turn && this.findMessage(turn.id);
+          const delivery = input?.workerInput;
+          if (
+            delivery &&
+            !turn?.finished &&
+            !delivery.finished &&
+            !turn?.stopped &&
+            !event.interrupted &&
+            (!input.from ||
+              input.assignment ||
+              (input.from.role === "panel" && this.findMessage(delivery.scopeId)?.assignment) ||
+              input === this.messages.find((m) => m.kind !== "system"))
+          ) {
+            delivery.needsReview = true;
+            this.touch([input.id]);
+          }
           currentMsg.status = terminalStatus;
           clearLiveTiming(currentMsg);
           // The retry succeeded; "API retry 2/10 in 5s" is no longer true.
@@ -1541,7 +1526,7 @@ export class Workspace {
     agent.handler = this.attachSession(agent.info.id, session);
     agent.live.runState = undefined;
     agent.live.activity = null;
-    this.cb?.onSessionReplaced?.(this, session);
+    this.cb?.onSessionReplaced?.(this, session, agent.info.id);
     this.emit({
       type: "commands_update",
       workspaceId: this.id,
@@ -1854,8 +1839,13 @@ export class Workspace {
     return { name: "User", avatar: "👤" };
   }
 
-  deliver(text: string, from: MessageOrigin, prompt: string): "sent" | "queued" | "steered" {
-    return this.dispatcher.deliver(text, from, prompt);
+  deliver(
+    text: string,
+    from: MessageOrigin,
+    prompt: string,
+    assignment?: Message["assignment"],
+  ): "sent" | "queued" | "steered" {
+    return this.dispatcher.deliver(text, from, prompt, assignment);
   }
 
   private beginDispatchTurn(entry: AgentEntry, envelope: PromptEnvelope): void {
@@ -2199,7 +2189,7 @@ export class Workspace {
       entry.handler = this.attachSession(agent.id, entry.session);
       entry.live.runState = undefined;
       entry.live.activity = null;
-      this.cb?.onSessionReplaced?.(this, entry.session);
+      this.cb?.onSessionReplaced?.(this, entry.session, agent.id);
       this.emit({
         type: "commands_update",
         workspaceId: this.id,
@@ -2589,7 +2579,56 @@ export class Workspace {
       }
     }
 
+    if (
+      state.attention?.awaitsUser &&
+      ws.projectLink?.role === "worker" &&
+      !ws.projectLink.unreported &&
+      !ws.messages.some((m) => m.workerInput)
+    )
+      ws.restoreReview();
     return ws;
+  }
+
+  // Upgrade an aggregate wait only with a completed, attributable reply.
+  // A persisted dialog alone expires with the owning process.
+  private restoreReview() {
+    const reply = [...this.messages].reverse().find((m) => m.kind === "agent" && !m.localCommand);
+    if (
+      !reply?.agentId ||
+      reply.status !== "done" ||
+      isInterruptedMessage(reply) ||
+      reply.events?.some(
+        (e) =>
+          e.kind === "tool_use" && e.toolName === "mcp__panel__finish_task" && !e.toolResultIsError,
+      )
+    )
+      return;
+    const turn = this.agents.get(reply.agentId)?.turns.delivered;
+    const inputId = reply.replyTo ?? (turn?.replies.includes(reply.id) ? turn.id : undefined);
+    const input = inputId && this.findMessage(inputId);
+    if (
+      !input ||
+      input.status !== "done" ||
+      input.triggerId ||
+      input.localCommand ||
+      (input.from &&
+        ((!input.assignment && input !== this.messages.find((m) => m.kind !== "system")) ||
+          turn?.finished ||
+          turn?.stopped))
+    )
+      return;
+    const task = turn && !turn.finished && !turn.stopped ? this.findMessage(turn.id) : undefined;
+    if (task?.assignment && task !== input) {
+      task.workerInput = { agentId: reply.agentId, order: 1, scopeId: task.id };
+      this.touch([task.id]);
+    }
+    input.workerInput = {
+      agentId: reply.agentId,
+      order: task?.workerInput ? 2 : 1,
+      scopeId: task?.assignment ? task.id : input.id,
+      needsReview: true,
+    };
+    this.touch([input.id]);
   }
 }
 

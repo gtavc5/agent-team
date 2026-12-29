@@ -96,10 +96,13 @@ export class WorkspaceHub {
     const info = w.getInfo(false);
     if (w.aside) return info;
     info.schedules = this.deps.schedules.list(w.id);
-    const { pendingDecision, needsReview } = this.deps.projects().attentionState(w);
+    const { pendingDecision, needsReview, pendingLeadReview } = this.deps
+      .projects()
+      .attentionState(w);
     if (pendingDecision || needsReview) info.awaitsUser = true;
     if (pendingDecision) info.pendingDecision = true;
     if (needsReview) info.needsReview = true;
+    if (pendingLeadReview) info.pendingLeadReview = true;
     return info;
   }
 
@@ -416,7 +419,7 @@ export class WorkspaceHub {
 
   finishAgentAdded(workspace: Workspace, agent: AgentInfo): void {
     const entry = workspace.agents.get(agent.id);
-    entry?.session.setPanelTools?.(this.deps.projects().toolsFor(workspace));
+    entry?.session.setPanelTools?.(this.deps.projects().toolsFor(workspace, agent.id));
     this.deps.residency.flush(workspace.id);
     // With its runtime state (effort, the levels it takes), as agent_updated sends it.
     this.agentCommands(workspace.id, agent.id, []);
@@ -773,8 +776,8 @@ export class WorkspaceHub {
   }
 
   applyPanelTools(workspace: Workspace): void {
-    const tools = this.deps.projects().toolsFor(workspace);
-    for (const agent of workspace.agents.values()) agent.session.setPanelTools?.(tools);
+    for (const agent of workspace.agents.values())
+      agent.session.setPanelTools?.(this.deps.projects().toolsFor(workspace, agent.info.id));
   }
 
   flushPendingLeadTools(workspace: Workspace): void {
@@ -1078,6 +1081,11 @@ export class WorkspaceHub {
       onDeployActivity: () => this.deps.observeDeployActivity(),
       trackCleanup: (work) => this.deps.track(work),
       ensureLoaded: (w) => this.deps.residency.load(w),
+      checkAssignmentEvidence: (wsId, msg) =>
+        this.deps.projects().checkAssignmentEvidence(wsId, msg),
+      prepareAssignment: (wsId, agentId, input) =>
+        this.deps.projects().prepareAssignment(wsId, agentId, input),
+      onAssignmentSettled: (wsId) => this.deps.projects().assignmentSettled(wsId),
       onReportDeliveryState: (reportId, state, meta) => {
         const w = this.deps.registry.root(id);
         if (w) this.deps.projects().mirrorReportDelivery(w, reportId, state, meta);
@@ -1095,8 +1103,8 @@ export class WorkspaceHub {
       },
       modelOptions: () => this.deps.catalog.models,
       piConfig: () => this.piConfig(),
-      onSessionReplaced: (workspace, session) => {
-        session.setPanelTools?.(this.deps.projects().toolsFor(workspace));
+      onSessionReplaced: (workspace, session, agentId) => {
+        session.setPanelTools?.(this.deps.projects().toolsFor(workspace, agentId));
       },
     };
   }

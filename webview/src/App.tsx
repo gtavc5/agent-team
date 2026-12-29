@@ -769,6 +769,7 @@ function AppShell() {
           closeCodexSetup={closeCodexSetup}
           boardProjectId={boardProjectId}
           boardTarget={boardTarget}
+          jumpToMessage={jumpFromSearch}
           leaveBoard={leaveBoard}
           openWorkspace={openWorkspace}
           askDeleteProject={askDeleteProject}

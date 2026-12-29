@@ -1,3 +1,4 @@
+import type { WorkReferences } from "../workspace/types";
 import type { EntryKind } from "../workspace/history-index";
 import type { GroupPatch, IssueFilter, IssuePatch } from "./issue-board";
 import type { Note, NoteSummary } from "./notes";
@@ -6,14 +7,26 @@ import type { ObjectiveStatus, Priority, TaskState } from "./objectives";
 export const WORKER_REPORT_NOTICE =
   "Worker reports arrive asynchronously as [From session …] messages after your turn ends.";
 
-export interface StartSessionArgs {
+export interface WorkSelection {
+  objectiveId?: string;
+  taskIds?: string[];
+  issueIds?: string[];
+}
+
+export interface ManageWork extends WorkSelection, WorkReferences {
+  action: "message" | "accept" | "rework";
+  message?: string;
+  reportId?: string;
+}
+
+export interface StartSessionArgs extends WorkSelection {
+  inspectReportId?: string;
   title: string;
   cwd: string;
   task: string;
   preset?: string;
   model?: string;
   effort?: string;
-  objectiveId?: string;
   taskId?: string;
   isolated?: boolean;
 }
@@ -41,9 +54,9 @@ export interface ItemPatch {
 }
 
 // What a worker's finish_task also writes: its objective's new context.
-export interface FinishPatch {
+export interface FinishPatch extends WorkSelection {
   context?: string;
-  objectiveId?: string;
+  assignmentId?: string;
 }
 
 export interface HistorySearch {
@@ -75,7 +88,8 @@ export type PanelCaller = string | { workspaceId: string };
 
 export interface PanelApi {
   projectStatus(projectId: string, dispatch?: string): Promise<string>;
-  startSession(projectId: string, args: StartSessionArgs): ToolResult;
+  startSession(projectId: string, args: StartSessionArgs, callId?: string): ToolResult;
+  manageWork(projectId: string, sessionId: string, args: ManageWork, callId?: string): ToolResult;
   readSession(
     caller: PanelCaller,
     sessionId: string,
@@ -164,6 +178,7 @@ export interface PanelApi {
     finish?: FinishPatch,
     callId?: string,
   ): Promise<string>;
+  readReport(workspaceId: string, reportId: string, offset: number): string;
   currentTask(workspaceId: string, objectiveId?: string): Promise<string>;
   // Throws when the session no longer reports to the lead: its write tools
   // may outlive the switch in a running turn.

@@ -1,3 +1,4 @@
+import { SourceLink, useActivity, WorkHistory } from "./WorkHistory";
 import { InlineMd, NoLinks } from "../chat/markdown";
 import type { Objective, ObjectiveStatus, TaskState } from "../domain/client";
 import { formatRelative } from "../ui/format";
@@ -41,6 +42,8 @@ export function ObjectiveDetail({
   onOpenSession: (workspaceId: string) => void;
   onOpenIssue: (id: string) => void;
 }) {
+  const activity = useActivity("objective", o.id);
+  const links = activity?.flatMap((item) => item.links);
   const byId = new Map(all.map((x) => [x.id, x]));
   const { done, total } = progress(o);
   const open = o.decisions.filter((d) => !d.outcome);
@@ -59,7 +62,12 @@ export function ObjectiveDetail({
   const accepted = issues.length - openIssues.length;
   const session = (id: string) => {
     const s = sessions.get(id);
-    if (!s) return null;
+    if (!s)
+      return (
+        <span className="bp-none" key={id}>
+          Missing session
+        </span>
+      );
     return (
       <button
         key={id}
@@ -130,21 +138,58 @@ export function ObjectiveDetail({
         <DetailSection title="Tasks" meta={total ? `${done}/${total}` : undefined}>
           {o.tasks.length ? (
             <ul className="bp-tasks">
-              {o.tasks.map((t) => (
-                <li key={t.id} className={`task-${t.state}`}>
-                  <span className="bp-task-mark" title={t.state}>
-                    {TASK_MARK[t.state]}
-                  </span>
-                  <span className="bp-task-text">
-                    <InlineMd>{t.text}</InlineMd>
-                  </span>
-                  {t.session && session(t.session)}
-                </li>
-              ))}
+              {o.tasks.map((t) => {
+                const accepted =
+                  t.reportId &&
+                  activity?.some(
+                    (item) =>
+                      item.kind === "accept" &&
+                      !item.skipped &&
+                      item.taskIds.includes(t.id) &&
+                      item.links.some(
+                        (link) => link.kind === "reviewed" && link.reportId === t.reportId,
+                      ),
+                  );
+                const source = links?.find((link) =>
+                  t.reportId
+                    ? link.reportId === t.reportId && link.kind === "report"
+                    : t.assignmentId &&
+                      link.kind === "dispatch" &&
+                      link.messageId === t.assignmentId,
+                );
+                return (
+                  <li key={t.id} className={`task-${t.state}`}>
+                    <span className="bp-task-mark" title={t.state}>
+                      {TASK_MARK[t.state]}
+                    </span>
+                    <span className="bp-task-text">
+                      <InlineMd>{t.text}</InlineMd>
+                      <span className="bp-task-status">
+                        {t.id} · {t.state}
+                        {accepted && " · accepted"}
+                        {source ? (
+                          <SourceLink link={source} />
+                        ) : (
+                          (t.assignmentId || t.reportId) &&
+                          activity !== undefined &&
+                          " · History unavailable"
+                        )}
+                      </span>
+                    </span>
+                    {t.session && session(t.session)}
+                  </li>
+                );
+              })}
             </ul>
           ) : (
             <p className="bp-none">No tasks yet.</p>
           )}
+        </DetailSection>
+      )}
+
+      {!kept && (activity === null || !!activity?.length || activity === undefined) && (
+        <DetailSection title="Dispatch & review">
+          <WorkHistory items={activity} />
         </DetailSection>
       )}
 

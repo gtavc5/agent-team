@@ -109,7 +109,11 @@ export default function (pi) {
         const child = /pi-e2e-child:(\\w+):(\\w+)/.exec(prompt);
         let step;
         let reply = "pi-e2e-ready";
-        if (child) {
+        // A report quotes delivered user inputs, including the worker's
+        // finish command and child gate. Those excerpts are not new prompts.
+        if (prompt.includes("Finished:\\n\\npi-e2e-worker-report")) {
+          reply = "pi-e2e-lead-acknowledged";
+        } else if (child) {
           const [, gate, marker] = child;
           const seenFile = path.join(gates, "seen-" + gate);
           if (!count) fs.appendFileSync(seenFile, marker + "\\n");
@@ -140,8 +144,6 @@ export default function (pi) {
         } else if (prompt.includes("pi-e2e-finish")) {
           if (!count) step = call("finish_task", {summary:"pi-e2e-worker-report", progress:"reviewed by scenario"});
           reply = "pi-e2e-worker-finished";
-        } else if (prompt.includes("pi-e2e-worker-report")) {
-          reply = "pi-e2e-lead-acknowledged";
         } else if (prompt.includes("pi-e2e-question")) {
           if (!count) step = call(${JSON.stringify(acpQuestion.name)},${JSON.stringify(acpQuestion.arguments)});
           else reply = "pi-e2e-answer:" + text(messages.at(-1));

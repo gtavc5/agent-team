@@ -393,6 +393,7 @@ export class Server {
       cwdOf: (id) => this.registry.root(id)?.cwd,
       prBaseOf: (id) => this.registry.root(id)?.pr?.base,
       projectOf: (id) => this.projects.paths(id),
+      projectActivity: (id, target) => this.projects.activity(id, target),
       notesOf: (id) => {
         const project = this.registry.root(id)?.projectLink?.projectId;
         return project && this.projects.paths(project)?.notesDir;

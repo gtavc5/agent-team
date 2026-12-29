@@ -1,3 +1,4 @@
+import { readFileSync, writeFileSync, rmSync } from "node:fs";
 import * as path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ProjectManager } from "../../src/project/manager";
@@ -11,8 +12,8 @@ import type {
 } from "../../src/session/types";
 import { loadAll, saveIndex, saveWorkspace } from "../../src/workspace/state";
 import { Workspace, type WorkspaceCallbacks } from "../../src/workspace/workspace";
-import { setupProjects, tick } from "./projectHarness";
-import { createTaskAndStartWorker } from "./helpers/project-worker";
+import { setupProjects, tick, withTask, failNetwork, useRecoveryClock } from "./projectHarness";
+import { startTaskWorker } from "./helpers/project-worker";
 import { deferred } from "./helpers/async";
 
 const callId = "worker-tool-call-1";
@@ -35,7 +36,9 @@ async function reportFixture() {
   };
   f.host.saveWorkspaceNow = save;
   const { lead, project } = f.create("journal");
-  const worker = await createTaskAndStartWorker(f, lead, { title: "worker", task: "implement" });
+  await withTask(f.call, lead);
+  const original = f.objectives()[0];
+  const worker = await startTaskWorker(f, lead, { title: "worker", task: "implement" });
   const projectDir = path.join(f.base, "projects", project.id);
   const inboxFile = path.join(projectDir, "inbox.json");
   const journal = () => new ReportJournalStore().load(projectDir);
@@ -98,9 +101,12 @@ async function reportFixture() {
     lead,
     worker,
     project,
+    original,
+    invoke: call,
     stageQueuedReport,
     inboxFile,
     firstReport,
+    journal,
     restart,
     save,
   };
@@ -173,4 +179,272 @@ describe("Report outbox crash boundaries", () => {
     });
     expect(f.firstReport().leadDelivery.state).toBe("dispatching");
   });
+});
+
+it("recovers a saved verdict before its TOML update and keeps the original target on retry", async () => {
+  const h = await reportFixture();
+  const dir = path.dirname(h.inboxFile);
+  const file = path.join(dir, "objectives", "core", "modules.toml");
+  await h.invoke(h.worker, "finish_task", { summary: "First" }, "finish-1");
+  const before = readFileSync(file);
+  const first = h.firstReport();
+  const accept = { action: "accept", session_id: h.worker.id };
+  await h.invoke(h.lead, "manage_session", accept, "accept-1");
+  h.save(h.lead);
+  const journal = new ReportJournalStore();
+  journal.load(dir);
+  const verdict = journal.workActions().find((a) => a.callId === "accept-1")!;
+  expect(verdict).toMatchObject({ reportId: first.reportId, taskIds: ["t1"] });
+  // Restore the two files at the boundary after saving the verdict.
+  writeFileSync(file, before);
+  journal.saveAction({ ...verdict, state: "pending" });
+  const { lead, drain } = h.restart();
+  await drain(false);
+  expect(readFileSync(file, "utf8")).toContain('state = "done"');
+  const worker = h.workspaces.get(h.worker.id)!;
+  expect(worker.messages.find((m) => m.assignment)?.id).toBe(first.assignment?.assignmentId);
+  expect(h.session(worker).sent).toHaveLength(0);
+  await h.invoke(lead, "write_item", {
+    action: "add",
+    objective_id: "core/modules",
+    tasks: ["Second"],
+  });
+  await h.invoke(
+    lead,
+    "manage_session",
+    {
+      action: "message",
+      session_id: worker.id,
+      objective_id: "core/modules",
+      task_ids: ["t2"],
+      message: "Second",
+    },
+    "assign-2",
+  );
+  await h.invoke(worker, "finish_task", { summary: "First" }, "finish-1");
+  expect(readFileSync(file, "utf8")).toContain('state = "doing"');
+  await h.invoke(worker, "finish_task", { summary: "Second" }, "finish-2");
+  expect(await h.invoke(lead, "manage_session", accept, "accept-1")).toContain(first.reportId);
+  expect(readFileSync(file, "utf8")).toContain('state = "review"');
+  expect(lead.messages.filter((m) => m.reportKind).map((m) => m.content)).toEqual([
+    "First",
+    "Second",
+  ]);
+});
+
+it("acknowledges a recorded report through a board failure and does not resend it", async () => {
+  const h = await reportFixture();
+  const file = path.join(path.dirname(h.inboxFile), "objectives", "core", "modules.toml");
+  const good = readFileSync(file);
+  writeFileSync(file, "invalid = [");
+  const finish = () => h.invoke(h.worker, "finish_task", { summary: "Submitted" }, "finish-broken");
+  expect(await finish()).toMatch(/recorded.*board.*separately/i);
+  expect(h.lead.messages.map((m) => m.content)).toContain("Submitted");
+  writeFileSync(file, good);
+  await finish();
+  expect(h.lead.messages.filter((m) => m.reportKind)).toHaveLength(1);
+  expect(h.objectives()[0].tasks[0]).toMatchObject({
+    state: "review",
+    reportId: h.firstReport().reportId,
+  });
+});
+
+it("preserves a manual task edit at the assignment crash boundary even with unchanged updated time", async () => {
+  const h = await reportFixture();
+  const dir = path.dirname(h.inboxFile);
+  const file = path.join(dir, "objectives", "core", "modules.toml");
+  const journal = new ReportJournalStore();
+  journal.load(dir);
+  const [start] = journal.workActions();
+  const updated = new Date(start.expectedUpdatedAt!).toISOString();
+  writeFileSync(
+    file,
+    `title = "Modules"
+goal = "C++20"
+updated = ${updated}
+[[tasks]]
+id = "t1"
+text = "Manual"
+state = "done"
+`,
+  );
+  journal.saveAction({ ...start, state: "pending", before: h.original.tasks });
+  const { drain } = h.restart();
+  await drain(false);
+  expect(readFileSync(file, "utf8")).toContain('state = "done"');
+});
+
+it("retains exact per-report sources across outage compaction, archive, restart and index rebuild", async () => {
+  useRecoveryClock();
+  try {
+    const h = await reportFixture();
+    await h.lead.sendMessage("unrelated lead request");
+    failNetwork(h.session(h.lead));
+    const first = "zebraverify\n\n🦉 First  \n";
+    const second = "Second\n\nInspect prior work before repeating any tool action.";
+    for (const summary of [first, second]) await h.call(h.worker, "finish_task", { summary });
+    h.endTurn(h.worker);
+    await vi.advanceTimersByTimeAsync(h.lead.leadOutage!.next - Date.now());
+    h.endTurn(h.lead);
+    await vi.advanceTimersByTimeAsync(0);
+    const reports = h.journal();
+    expect(reports.map((r) => r.payload)).toEqual([{}, {}]);
+    const batch = reports[0].source!.batchMessageId!;
+    expect(reports[1].source!.batchMessageId).toBe(batch);
+    expect(h.lead.findMessage(batch)?.content).toContain(first);
+    expect(h.host.archiveWorkspace(h.worker)).toBe(true);
+    h.save(h.worker);
+    h.save(h.lead);
+    const work = await h.manager.activity(h.project.id, { objective: "core/modules" });
+    expect(work.map((e) => e.kind)).toEqual(["report", "dispatch"]);
+    expect(work[0].links[0]).toMatchObject({
+      messageId: batch,
+      workspaceId: h.lead.id,
+      state: "delivered",
+    });
+    const search = () => h.host.history.search({ terms: ["zebraverify"], limit: 5 });
+    expect((await search()).hits).toHaveLength(1);
+    await h.host.history.close();
+    rmSync(h.host.history.file);
+    expect((await search()).hits).toHaveLength(1);
+    const { lead, manager } = h.restart();
+    h.store(lead, lead.messages);
+    expect(await manager.activity(h.project.id, { objective: "core/modules" })).toEqual(work);
+    const inspect = (index: number) =>
+      manager
+        .toolsFor(lead)
+        .tools.find((t) => t.name === "start_session")!
+        .handler({
+          cwd: "wt",
+          title: "Independent",
+          task: "Review",
+          inspect_report_id: reports[index].reportId,
+        });
+    for (const [i, summary] of [first, second].entries()) {
+      await inspect(i);
+      await vi.advanceTimersByTimeAsync(15000);
+      const sent = h.session(h.workers().at(-1)!).sent[0];
+      expect(sent).toContain(summary);
+      expect(sent).not.toContain(i === 0 ? second : first);
+      expect(sent).not.toContain("unrelated lead request");
+    }
+    h.store(
+      lead,
+      lead.messages.filter((m) => m.id !== batch),
+    );
+    const missing = await manager.activity(h.project.id, { objective: "core/modules" });
+    expect(
+      missing.find((e) => e.kind === "report" && e.workerId === h.worker.id)?.links[0],
+    ).toMatchObject({ state: "unavailable" });
+    await expect(inspect(0)).rejects.toThrow(/unavailable/);
+    expect(h.workers()).toHaveLength(3);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("verifies the exact compacted Lead receipt before rework and rejects ambiguous or edited history", async () => {
+  const h = await reportFixture();
+  const { lead, manager, drain } = await h.stageQueuedReport();
+  await drain();
+  h.endTurn(lead);
+  const r = h.firstReport();
+  expect(r.payload).toEqual({});
+  const receipt = lead.findMessage(r.leadMessageId)!;
+  const invoke = () =>
+    manager
+      .toolsFor(lead)
+      .tools.find((t) => t.name === "manage_session")!
+      .handler({
+        action: "rework",
+        session_id: h.worker.id,
+        report_id: r.reportId,
+        message: "Recheck",
+      });
+  lead.messages.push({ ...receipt });
+  await expect(invoke()).rejects.toThrow(/ambiguous/);
+  lead.messages.pop();
+  receipt.content = "edited";
+  await expect(invoke()).rejects.toThrow(/unavailable/);
+  expect(h.workspaces.get(h.worker.id)!.hasQueuedInput).toBe(false);
+  receipt.content = "done";
+  await invoke();
+  expect(
+    h.workspaces
+      .get(h.worker.id)!
+      .messages.filter((m) => m.assignment?.reviewedReportId === r.reportId),
+  ).toHaveLength(1);
+});
+
+it("recovers the durable batch receipt if interrupted before its journal mirror", async () => {
+  useRecoveryClock();
+  try {
+    const h = await reportFixture();
+    await h.lead.sendMessage("trigger");
+    failNetwork(h.session(h.lead));
+    await h.call(h.worker, "finish_task", { summary: "original batch evidence" });
+    const before = readFileSync(h.inboxFile);
+    const reportId = h.firstReport().reportId;
+    await vi.advanceTimersByTimeAsync(h.lead.leadOutage!.next - Date.now());
+    expect(h.lead.messages.find((m) => m.reportBatch)?.status).toBe("done");
+    delete h.lead.leadOutage!.batch!.admitted;
+    h.save(h.lead);
+    writeFileSync(h.inboxFile, before);
+    const { manager, lead, session } = h.restart();
+    manager.recovery.restore(lead);
+    await h.call(lead, "start_session", {
+      cwd: "wt",
+      title: "Check",
+      task: "Check",
+      inspect_report_id: reportId,
+    });
+    expect(h.session(h.workers()[1]).sent[0]).toContain("original batch evidence");
+    expect(session.sent).toEqual([]);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("restores a later direct review request and fences it from the earlier report retry", async () => {
+  const h = await reportFixture();
+  await h.invoke(h.worker, "finish_task", { summary: "ready" }, "first");
+  h.endTurn(h.worker);
+  await h.worker.sendMessage("One more correction");
+  h.session(h.worker).emit("event", {
+    kind: "text_delta",
+    content: "Please review this revision.",
+  });
+  h.endTurn(h.worker);
+  h.save(h.worker);
+  h.save(h.lead);
+  const { lead, manager, drain } = h.restart();
+  await drain(false);
+  const w = h.workspaces.get(h.worker.id)!;
+  await h.invoke(w, "finish_task", { summary: "ready" }, "first");
+  expect(manager.awaitsUser(w)).toBe(true);
+  expect(w.pendingLeadReview).toBe(true);
+  await expect(
+    h.call(lead, "manage_session", { action: "archive", session_id: w.id }),
+  ).rejects.toThrow(/waiting for the user/);
+  await w.sendMessage("Please report back");
+  await h.call(w, "finish_task", { summary: "Revision confirmed" });
+  h.endTurn(w);
+  expect(manager.awaitsUser(w)).toBe(false);
+});
+
+it("retains a genuine pending review from before per-input receipts", async () => {
+  const h = await reportFixture();
+  h.endTurn(h.worker);
+  await h.worker.sendMessage("Revise this");
+  h.session(h.worker).emit("event", { kind: "text_delta", content: "For your review" });
+  h.endTurn(h.worker);
+  const state = h.worker.getState();
+  expect(state.attention?.awaitsUser).toBe(true);
+  for (const m of state.messages!) delete m.workerInput;
+  saveWorkspace(h.base, state);
+  const { manager, lead } = h.restart();
+  manager.showAllAwaiting();
+  await expect(
+    h.call(lead, "manage_session", { action: "archive", session_id: h.worker.id }),
+  ).rejects.toThrow(/waiting for the user/);
 });
