@@ -349,32 +349,3 @@ export function serializeModule(m: IssueModule): string {
   }
   return lines.join("\n") + "\n";
 }
-
-// An issue with where it sits.
-export interface Located {
-  issue: Issue;
-  module: IssueModule;
-  group?: IssueGroup;
-}
-
-export function locate(modules: ModuleEntry[]): { byId: Map<string, Located>; twice: Set<string> } {
-  const byId = new Map<string, Located>();
-  const twice = new Set<string>();
-  for (const module of modules) {
-    if ("error" in module) continue;
-    const add = (issue: Issue, group?: IssueGroup) => {
-      if (byId.has(issue.id)) twice.add(issue.id);
-      else byId.set(issue.id, { issue, module, ...(group && { group }) });
-    };
-    for (const x of module.issues) add(x);
-    for (const g of module.groups) for (const x of g.issues) add(x, g);
-  }
-  return { byId, twice };
-}
-
-// The objectives an issue is linked to: its own, its group's, its module's.
-export function linkedObjectives(at: Located): string[] {
-  return [
-    ...new Set([...at.issue.objectives, ...(at.group?.objectives ?? []), ...at.module.objectives]),
-  ];
-}

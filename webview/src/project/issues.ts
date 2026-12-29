@@ -1,82 +1,8 @@
-import type {
-  BrokenIssueModule,
-  Evidence,
-  Issue,
-  IssueGroup,
-  IssueModule,
-  IssueModules,
-  IssueState,
-} from "../domain/client";
-
-// The board's view of a project's issues: each with where it sits, the
-// filters, and the links to objectives both ways. The server keeps the same
-// links for the agents (project/issues.ts).
-
-export interface IssueEntry {
-  issue: Issue;
-  module: IssueModule;
-  group?: IssueGroup;
-}
+import { OPEN_ISSUE_STATES, type IssueEntry } from "../../../shared/board";
+import type { BrokenIssueModule, Evidence, IssueModule, IssueState } from "../domain/client";
 
 export function isBrokenModule(m: IssueModule | BrokenIssueModule): m is BrokenIssueModule {
   return "error" in m;
-}
-
-// In file order: a module's issues in no group, then its groups'. An id
-// in two places is taken where it is first, as the server does.
-export function issueEntries(modules: IssueModules): IssueEntry[] {
-  const out: IssueEntry[] = [];
-  const seen = new Set<string>();
-  const add = (e: IssueEntry) => {
-    if (seen.has(e.issue.id)) return;
-    seen.add(e.issue.id);
-    out.push(e);
-  };
-  for (const module of modules) {
-    if (isBrokenModule(module)) continue;
-    for (const issue of module.issues) add({ issue, module });
-    for (const group of module.groups) {
-      for (const issue of group.issues) add({ issue, module, group });
-    }
-  }
-  return out;
-}
-
-// Ids in more than one place, with the modules that hold them: only hand
-// edits make them, and the agents' tools refuse them until fixed.
-export function duplicateIds(modules: IssueModules): Array<{ id: string; modules: string[] }> {
-  const where = new Map<string, string[]>();
-  for (const m of modules) {
-    if (isBrokenModule(m)) continue;
-    for (const x of [...m.issues, ...m.groups.flatMap((g) => g.issues)]) {
-      where.set(x.id, [...(where.get(x.id) ?? []), m.id]);
-    }
-  }
-  return [...where]
-    .filter(([, ms]) => ms.length > 1)
-    .map(([id, ms]) => ({ id, modules: [...new Set(ms)] }));
-}
-
-// Its own objectives, its group's and its module's.
-export function linkedObjectives(e: IssueEntry): string[] {
-  return [
-    ...new Set([...e.issue.objectives, ...(e.group?.objectives ?? []), ...e.module.objectives]),
-  ];
-}
-
-// The issues linked to each objective.
-export function issuesByObjective(entries: IssueEntry[]): Map<string, IssueEntry[]> {
-  const out = new Map<string, IssueEntry[]>();
-  for (const e of entries) {
-    for (const o of linkedObjectives(e)) out.set(o, [...(out.get(o) ?? []), e]);
-  }
-  return out;
-}
-
-export const OPEN_STATES: IssueState[] = ["open", "decision"];
-
-export function isOpen(e: IssueEntry): boolean {
-  return OPEN_STATES.includes(e.issue.state);
 }
 
 export interface IssueFilter {
@@ -91,7 +17,7 @@ export interface IssueFilter {
 
 export const DEFAULT_ISSUE_FILTER: IssueFilter = {
   module: null,
-  states: OPEN_STATES,
+  states: OPEN_ISSUE_STATES,
   evidence: [],
   tags: [],
   search: "",

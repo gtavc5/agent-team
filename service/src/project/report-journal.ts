@@ -249,6 +249,36 @@ function compactEntry(entry: ReportJournalEntry): ReportJournalEntry {
   return { ...entry, payload: text === undefined ? {} : { text }, frozenPlan: null, reviewRoute };
 }
 
+type ReviewRelease = Pick<ReviewRouteMeta, "leadDigest" | "cancelledReason">;
+
+function releaseToLead(entry: ReportJournalEntry, opts?: ReviewRelease): ReportJournalEntry {
+  return {
+    ...entry,
+    reviewRoute: entry.reviewRoute
+      ? {
+          ...entry.reviewRoute,
+          ...(opts?.leadDigest !== undefined && { leadDigest: opts.leadDigest }),
+          ...(opts?.cancelledReason !== undefined && { cancelledReason: opts.cancelledReason }),
+        }
+      : undefined,
+    leadDelivery:
+      entry.leadDelivery.state === "held_for_review"
+        ? { ...entry.leadDelivery, state: "pending" }
+        : entry.leadDelivery,
+  };
+}
+
+function settleInternally(entry: ReportJournalEntry, settledAt: number): ReportJournalEntry {
+  return {
+    ...entry,
+    reviewRoute: entry.reviewRoute ? { ...entry.reviewRoute, resolvedInternally: true } : undefined,
+    leadDelivery:
+      entry.leadDelivery.state === "held_for_review"
+        ? { ...entry.leadDelivery, state: "settled", settledAt }
+        : entry.leadDelivery,
+  };
+}
+
 export class ReportJournalStore {
   revision = 0;
   private file: string | null = null;
@@ -359,40 +389,8 @@ export class ReportJournalStore {
     }));
   }
 
-  releaseHeldReport(
-    reportId: string,
-    opts?: { leadDigest?: string; cancelledReason?: string },
-  ): ReportJournalEntry {
-    return this.update(reportId, (entry) => {
-      const reviewRoute = entry.reviewRoute
-        ? {
-            ...entry.reviewRoute,
-            ...(opts?.leadDigest !== undefined && { leadDigest: opts.leadDigest }),
-            ...(opts?.cancelledReason !== undefined && { cancelledReason: opts.cancelledReason }),
-          }
-        : undefined;
-      return {
-        ...entry,
-        reviewRoute,
-        leadDelivery:
-          entry.leadDelivery.state === "held_for_review"
-            ? { ...entry.leadDelivery, state: "pending" }
-            : entry.leadDelivery,
-      };
-    });
-  }
-
-  settleHeldReport(reportId: string, patch?: Partial<ReviewRouteMeta>): ReportJournalEntry {
-    return this.update(reportId, (entry) => ({
-      ...entry,
-      reviewRoute: entry.reviewRoute
-        ? { ...entry.reviewRoute, ...patch, resolvedInternally: true }
-        : undefined,
-      leadDelivery:
-        entry.leadDelivery.state === "held_for_review"
-          ? { ...entry.leadDelivery, state: "settled", settledAt: Date.now() }
-          : entry.leadDelivery,
-    }));
+  releaseHeldReport(reportId: string, opts?: ReviewRelease): ReportJournalEntry {
+    return this.update(reportId, (entry) => releaseToLead(entry, opts));
   }
 
   // Atomically settles the reviewer verdict report and transitions the target
@@ -405,43 +403,11 @@ export class ReportJournalStore {
   ): void {
     const now = Date.now();
     const entries = this.entries.map((entry) => {
-      if (entry.reportId === reviewerReportId) {
-        return {
-          ...entry,
-          reviewRoute: entry.reviewRoute
-            ? { ...entry.reviewRoute, resolvedInternally: true as const }
-            : undefined,
-          leadDelivery:
-            entry.leadDelivery.state === "held_for_review"
-              ? { ...entry.leadDelivery, state: "settled" as const, settledAt: now }
-              : entry.leadDelivery,
-        };
-      }
-      if (entry.reportId === authorReportId) {
-        if (authorTransition.kind === "settle") {
-          return {
-            ...entry,
-            reviewRoute: entry.reviewRoute
-              ? { ...entry.reviewRoute, resolvedInternally: true as const }
-              : undefined,
-            leadDelivery:
-              entry.leadDelivery.state === "held_for_review"
-                ? { ...entry.leadDelivery, state: "settled" as const, settledAt: now }
-                : entry.leadDelivery,
-          };
-        }
-        return {
-          ...entry,
-          reviewRoute: entry.reviewRoute
-            ? { ...entry.reviewRoute, leadDigest: authorTransition.leadDigest }
-            : undefined,
-          leadDelivery:
-            entry.leadDelivery.state === "held_for_review"
-              ? { ...entry.leadDelivery, state: "pending" as const }
-              : entry.leadDelivery,
-        };
-      }
-      return entry;
+      if (entry.reportId === reviewerReportId) return settleInternally(entry, now);
+      if (entry.reportId !== authorReportId) return entry;
+      return authorTransition.kind === "settle"
+        ? settleInternally(entry, now)
+        : releaseToLead(entry, { leadDigest: authorTransition.leadDigest });
     });
     this.persist(entries);
   }

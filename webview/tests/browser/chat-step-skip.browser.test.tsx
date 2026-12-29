@@ -1,6 +1,8 @@
+import { fireEvent, render } from "@testing-library/react";
 import { afterEach, expect, it } from "vitest";
 import { cdp, page } from "vitest/browser";
-import type { Message, StreamEvent } from "../../src/domain/client";
+import type { Message } from "../../src/domain/client";
+import pilot from "../../../service/tests/corpus/anon-pilot.jsonl?raw";
 import { initFrame } from "../fakeSocket";
 import { agent, message, workspace } from "../helpers/fixtures";
 import {
@@ -11,7 +13,12 @@ import {
   mountSocketApp,
   socketReceiver,
 } from "../helpers/appBrowserKit";
-import { themedViewport } from "../helpers/browser";
+import { nextPaint, scrollTo, themedViewport } from "../helpers/browser";
+import { StepTimeline } from "../../src/chat/StepTimeline";
+import {
+  attachTranscriptTailSlack,
+  hasTranscriptTailSlack,
+} from "../../src/viewport/transcriptTailSlack";
 import "../../src/styles.css";
 
 afterEach(cleanupSocketApp);
@@ -44,18 +51,11 @@ async function clickCenter(el: Element) {
   });
 }
 
-function tallStepEvents(count: number): StreamEvent[] {
-  const events: StreamEvent[] = [];
-  for (let i = 0; i < count; i++) {
-    events.push({
-      kind: "tool_use",
-      toolName: "Bash",
-      content: `\`\`\`bash\n# step ${i}\necho "line 1 for step ${i}"\necho "line 2 for step ${i}"\necho "line 3 for step ${i}"\necho "line 4 for step ${i}"\necho "line 5 for step ${i}"\n\`\`\``,
-      durationMs: 25,
-    });
-  }
-  return events;
-}
+const corpus = JSON.parse(pilot) as { workspaces: { messages: Message[] }[] };
+const [reply] = corpus.workspaces.flatMap((w) => w.messages);
+// Keep the contiguous steps between the cached answer and the first child card.
+const events = reply.events!.slice(13, 28);
+const trailingReply = reply.events![5].toolResult!;
 
 async function mountLongStepChat(withTrailingReply: boolean) {
   await themedViewport(1280, 800, "light");
@@ -68,34 +68,32 @@ async function mountLongStepChat(withTrailingReply: boolean) {
   const messages: Message[] = [
     message("m1", { kind: "user", content: "Run all checks", timestamp: 1000 }),
     message("m2", {
-      kind: "agent",
       agentId: "a1",
-      content: withTrailingReply
-        ? Array.from(
-            { length: 18 },
-            (_, i) => `Reply paragraph ${i + 1} with summary details.`,
-          ).join("\n\n")
-        : "",
-      events: tallStepEvents(45),
+      content: withTrailingReply ? reply.content + "\n\n" + trailingReply : reply.content,
+      events,
       timestamp: 2000,
       status: "done",
     }),
   ];
   rx.historyPage(ws.id, messages);
-  return { scroller: get(".messages"), rx };
-}
-
-it("lands Collapse steps at the bottom of the reading viewport in one click despite content-visibility: auto", async () => {
-  const { scroller } = await mountLongStepChat(true);
+  const scroller = get(".messages");
 
   await page.getByRole("button", { name: "Expand steps" }).click();
   await expect.element(page.getByText("Collapse steps")).toBeInTheDocument();
 
-  // Scroll into the middle of the 45-step trace so header is above and footer is far below.
-  scroller.scrollTop = 320;
-  scroller.dispatchEvent(new Event("scroll"));
-  const skip = button("Jump to end of steps");
-  await expect.element(skip).toBeVisible();
+  // At the top the header is visible. Scrolling past it exposes the skip action.
+  expect(document.querySelector(".step-rail-skip")).toBeNull();
+  scrollTo(scroller, 320);
+  await expect.element(button("Jump to end of steps")).toBeVisible();
+  expect(box(".step-header").bottom).toBeLessThan(box(scroller).top);
+  expect(box(".trace-collapse-footer").top).toBeGreaterThan(
+    box(scroller).bottom + scroller.clientHeight,
+  );
+  return { scroller, rx };
+}
+
+it("lands Collapse steps at the bottom of the reading viewport in one click despite content-visibility: auto", async () => {
+  const { scroller } = await mountLongStepChat(true);
 
   // Single real mouse click must reach the end in one shot (no 2nd/3rd click from content-visibility: auto).
   const scrollSamples: number[] = [];
@@ -127,14 +125,6 @@ it("lands Collapse steps at the bottom of the reading viewport in one click desp
 it("lands Collapse steps cleanly above the composer with zero blank void and keeps tail follow off when StepBox is at the tail", async () => {
   const { scroller, rx } = await mountLongStepChat(false);
 
-  await page.getByRole("button", { name: "Expand steps" }).click();
-  await expect.element(page.getByText("Collapse steps")).toBeInTheDocument();
-
-  scroller.scrollTop = 320;
-  scroller.dispatchEvent(new Event("scroll"));
-  const skip = button("Jump to end of steps");
-  await expect.element(skip).toBeVisible();
-
   await clickCenter(get(".step-rail-skip"));
   await expect.poll(() => document.querySelector(".step-rail-skip")).toBeNull();
   await expect.poll(() => document.querySelector(".step-group[data-skipping]")).toBeNull();
@@ -151,11 +141,121 @@ it("lands Collapse steps cleanly above the composer with zero blank void and kee
     message("m3", {
       kind: "agent",
       agentId: "a1",
-      content: Array.from({ length: 16 }, (_, i) => `Follow-up line ${i + 1}`).join("\n\n"),
+      content: trailingReply,
       timestamp: 3000,
       status: "done",
     }),
   );
   await expect.element(button("Jump to latest")).toBeVisible();
   expect(Math.abs(scroller.scrollTop - landedTop)).toBeLessThanOrEqual(2);
+});
+
+it("offers one skip rail, tracks expanding results and leaves keyboard focus with the reader", async ({
+  onTestFinished,
+}) => {
+  await themedViewport(1280, 800, "light");
+  const transcript = (count: number) => (
+    <>
+      <div className="messages" style={{ height: 500 }}>
+        <div className="messages-content">
+          <pre>{reply.events![11].toolResult}</pre>
+          <StepTimeline blocks={[{ kind: "steps", events: events.slice(0, count) }]} />
+          <div style={{ whiteSpace: "pre-wrap" }}>{trailingReply}</div>
+        </div>
+      </div>
+      <textarea />
+    </>
+  );
+  const view = render(transcript(events.length - 2));
+  const host = get(".messages");
+  const group = get(".step-group");
+  const header = get(".step-header", group);
+  const toggle = get(".trace-header-toggle", group);
+  expect(toggle.getAttribute("aria-expanded")).toBe("false");
+  for (const target of [toggle, header, header, toggle]) {
+    const wasOpen = toggle.getAttribute("aria-expanded") === "true";
+    fireEvent.click(target);
+    expect(toggle.getAttribute("aria-expanded")).toBe(String(!wasOpen));
+  }
+  fireEvent.click(header);
+  const footer = get(".trace-collapse-footer", group);
+  const collapse = get("button", footer);
+  const skip = () => get(".step-rail-skip", group);
+  scrollTo(host, 200);
+  await nextPaint();
+  expect(box(header).top).toBeGreaterThan(box(host).bottom);
+  expect(document.querySelectorAll(".step-rail-col")).toHaveLength(1);
+  expect(document.querySelector(".step-rail-skip")).toBeNull();
+  scrollTo(host, host.scrollTop + box(header).bottom - box(host).top + 80);
+  await expect.element(button("Jump to end of steps")).toBeVisible();
+
+  let pins = 0;
+  const slack = attachTranscriptTailSlack(host, get(".messages-content"), () => pins++);
+  onTestFinished(() => slack.dispose());
+  const start = host.scrollTop;
+  fireEvent.click(skip(), { detail: 1 });
+  expect(group.hasAttribute("data-skipping")).toBe(true);
+  expect(host.hasAttribute("data-skipping")).toBe(true);
+  expect(slack.pending).toBe(true);
+  expect(hasTranscriptTailSlack(host)).toBe(false);
+  expect(footer.classList.contains("landed")).toBe(false);
+  await new Promise(requestAnimationFrame);
+  expect(host.scrollTop).toBeGreaterThan(start);
+  expect(box(footer).top).toBeGreaterThan(box(host).bottom);
+  const interrupted = host.scrollTop;
+  fireEvent.wheel(host, { deltaY: -40 });
+  await nextPaint();
+  expect(host.scrollTop).toBe(interrupted);
+  expect(group.hasAttribute("data-skipping")).toBe(false);
+  expect(footer.classList.contains("landed")).toBe(false);
+
+  // New recorded tool calls can move the destination while the reader is gliding.
+  fireEvent.click(skip(), { detail: 0 });
+  expect(document.activeElement).toBe(collapse);
+  const input = get("textarea");
+  input.focus({ preventScroll: true });
+  await new Promise(requestAnimationFrame);
+  expect(host.scrollTop).toBeGreaterThan(interrupted);
+  const oldBottom = box(footer).bottom + host.scrollTop;
+  view.rerender(transcript(events.length - 1));
+  expect(box(footer).bottom + host.scrollTop).toBeGreaterThan(oldBottom);
+  await expect.poll(() => slack.pending).toBe(false);
+  await expect.element(button("Jump to end of steps")).not.toBeInTheDocument();
+  expect(document.activeElement).toBe(input);
+  expect(group.hasAttribute("data-skipping")).toBe(false);
+  expect(host.hasAttribute("data-skipping")).toBe(false);
+  expect(footer.classList.contains("landed")).toBe(true);
+  expect(toggle.getAttribute("aria-expanded")).toBe("true");
+  expect(pins).toBe(1);
+  expect(Math.abs(box(host).bottom - box(footer).bottom - 56)).toBeLessThanOrEqual(1);
+
+  // Resize alone can put the footer out of view again.
+  const landed = host.scrollTop;
+  view.rerender(transcript(events.length));
+  await expect.element(button("Jump to end of steps")).toBeVisible();
+  expect(host.scrollTop).toBe(landed);
+});
+
+it("lands immediately at the tail with reduced motion and restores focus on collapse", async ({
+  onTestFinished,
+}) => {
+  const session = cdp();
+  onTestFinished(async () => {
+    await session.send("Emulation.setEmulatedMedia", { features: [] });
+  });
+  await session.send("Emulation.setEmulatedMedia", {
+    features: [{ name: "prefers-reduced-motion", value: "reduce" }],
+  });
+  const { scroller: host } = await mountLongStepChat(false);
+  const toggle = get(".step-group > .trace-header-toggle");
+  const footer = get(".trace-collapse-footer");
+  const collapse = get("button", footer);
+  fireEvent.click(get(".step-rail-skip"), { detail: 0 });
+  expect(host.scrollTop).toBe(host.scrollHeight - host.clientHeight);
+  expect(hasTranscriptTailSlack(host)).toBe(false);
+  expect(footer.classList.contains("landed")).toBe(false);
+  expect(document.activeElement).toBe(collapse);
+  fireEvent.click(collapse);
+  expect(toggle.getAttribute("aria-expanded")).toBe("false");
+  expect(document.activeElement).toBe(toggle);
 });

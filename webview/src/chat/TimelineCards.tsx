@@ -1,4 +1,4 @@
-import { createContext, memo, useContext, useMemo } from "react";
+import { memo, useContext, useMemo } from "react";
 import { isOutstandingSubagentStatus, type SubagentStatus } from "../../../shared/subagent-status";
 import { traceBytes, type TraceRow, type TraceWindow } from "../../../shared/subagent-trace";
 import { type StreamEvent } from "../domain/client";
@@ -31,11 +31,7 @@ const SUBAGENT_STATUS_ICONS: Record<SubagentStatus, IconName> = {
   rejected: "rejected",
 };
 
-// Nested StepTimelines inside an expanded subagent omit the sticky skip control
-// so they do not compete with the outer step group's left rail.
-export const NestedTraceContext = createContext(false);
-
-export type TraceScope = {
+type TraceScope = {
   messageId: string;
   rootTaskId: string;
   path: readonly string[];
@@ -148,14 +144,12 @@ export const SubAgentItem = memo(function SubAgentItem({
           open={open}
           className="subagent-details subagent-body"
         >
-          <NestedTraceContext.Provider value={true}>
-            <SubagentDetails
-              status={status}
-              scope={scope}
-              active={open}
-              onCollapse={() => activate("bottom")}
-            />
-          </NestedTraceContext.Provider>
+          <SubagentDetails
+            status={status}
+            scope={scope}
+            active={open}
+            onCollapse={() => activate("bottom")}
+          />
         </ChatFoldBody>
       )}
     </div>

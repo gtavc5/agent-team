@@ -37,7 +37,6 @@ export { originLabel } from "../domain/client";
 export { EventItem } from "./EventItem";
 export { chipLabelFor } from "./toolPresentation";
 export { MessageBoundary } from "./MessageBoundary";
-export { StepGroup } from "./StepTimeline";
 export { BannerItem, SessionLinkContext } from "./TimelineBanners";
 export { SubAgentItem } from "./TimelineCards";
 

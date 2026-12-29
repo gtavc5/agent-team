@@ -10,13 +10,12 @@ import type {
   SendHooks,
   SendReceipt,
 } from "../../src/session/types";
-import { loadAll, saveIndex, saveWorkspace } from "../../src/workspace/state";
+import { historyOf, loadAll, saveIndex, saveWorkspace } from "../../src/workspace/state";
 import { Workspace, type WorkspaceCallbacks } from "../../src/workspace/workspace";
+import { piFrames } from "../snap/pi-wire";
 import { setupProjects, tick, withTask, failNetwork, useRecoveryClock } from "./projectHarness";
 import { startTaskWorker } from "./helpers/project-worker";
 import { deferred } from "./helpers/async";
-
-const callId = "worker-tool-call-1";
 
 const closeRestoredManagers = new Set<() => void>();
 afterEach(() => {
@@ -85,20 +84,19 @@ async function reportFixture() {
       .session(w)
       .panelTools!.tools.find((tool) => tool.name === name)!
       .handler(args, undefined, id);
-  const finish = (w = worker) =>
-    call(w, "finish_task", { summary: "done", progress: "frozen context" }, callId);
-  const finishOffline = () => {
+  const stageQueuedReport = async () => {
+    const finish = piFrames("panel-tools-roundtrip").find(
+      (f) => f.type === "tool_execution_start" && f.toolName === "finish_task",
+    )!;
     online = false;
-    return finish();
-  };
-  const restartOnline = () => {
+    await call(
+      worker,
+      "finish_task",
+      finish.args as Record<string, unknown>,
+      finish.toolCallId as string,
+    );
     const next = restart();
     online = true;
-    return next;
-  };
-  const stageQueuedReport = async () => {
-    await finishOffline();
-    const next = restartOnline();
     await next.drain(false);
     return next;
   };
@@ -362,10 +360,21 @@ it("resolves a legacy single report by its unique Lead receipt without a content
   await staged.drain();
   h.endTurn(staged.lead);
   h.save(staged.lead);
+  const saved = structuredClone(staged.lead.findMessage(h.firstReport().leadMessageId));
+  historyOf(h.base).forget(staged.lead.id);
   h.compactLegacyFirst();
   const { lead, manager } = h.restart();
   const r = h.firstReport();
   const receipt = lead.findMessage(r.leadMessageId)!;
+  expect(lead.messages.filter((m) => m.from?.role === "worker")).toEqual([saved]);
+  expect(receipt).toMatchObject({
+    kind: "user",
+    agentId: null,
+    status: "done",
+    content: "pi-e2e-worker-report",
+    reportKind: "final",
+    from: { workspaceId: h.worker.id, name: h.worker.name, role: "worker" },
+  });
   const invoke = () =>
     manager
       .toolsFor(lead)

@@ -1,44 +1,13 @@
 import { useMemo, type CSSProperties, type ReactNode } from "react";
+import type { ChangedFile, ChangeStatus, FileDiff, LineCounts } from "../../../shared/repo-files";
 import { highlighted } from "../ui/highlight";
 import { Icon } from "../ui/Icon";
 import { FileIcon } from "./FileIcon";
 
-export type ChangeStatus = "added" | "modified" | "deleted" | "renamed" | "untracked";
-
-export interface ChangedFile {
-  path: string;
-  oldPath?: string;
-  status: ChangeStatus;
-  added: number | null;
-  removed: number | null;
-}
-
-// A branch's changes against its base (service/src/repo/diff.ts).
-export interface Changes {
-  top: string;
-  branch: string | null;
-  base: string | null;
-  against: string;
-  files: ChangedFile[];
-  truncated: boolean;
-}
-
 export const scopes = ["staged", "unstaged", "untracked"] as const;
 export type LocalScope = (typeof scopes)[number];
-export type LocalChanges = Record<LocalScope, ChangedFile[]> & {
-  mode: "local";
-  top: string;
-  truncated: boolean;
-};
 
-export interface FileDiff {
-  path: string;
-  diff: string;
-  binary: boolean;
-  truncated: boolean;
-}
-
-export interface DiffRow {
+interface DiffRow {
   kind: "hunk" | "context" | "add" | "del" | "note";
   old?: number;
   new?: number;
@@ -58,7 +27,7 @@ const HIGHLIGHT_ROWS = 4000;
 
 // A unified diff's rows, each with its line numbers on the old and the new
 // side.
-export function parseDiff(diff: string): DiffRow[] {
+function parseDiff(diff: string): DiffRow[] {
   const rows: DiffRow[] = [];
   let o = 0;
   let n = 0;
@@ -131,7 +100,7 @@ export function changeTree(files: ChangedFile[]): ChangeDir {
 }
 
 // Lines added and removed, "binary" when git cannot count them.
-export function ChangeCount({ added, removed }: { added: number | null; removed: number | null }) {
+export function ChangeCount({ added, removed }: LineCounts) {
   return (
     <span className="change-count">
       {added === null ? (

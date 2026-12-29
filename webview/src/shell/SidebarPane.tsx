@@ -1,6 +1,6 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { Attention } from "../workspace/attention";
-import { Sidebar, type SidebarProps, UsageFallback } from "../sidebar/Sidebar";
+import { Sidebar, type SidebarProps } from "../sidebar/Sidebar";
 import {
   useConnectionStatus,
   useProjects,
@@ -12,6 +12,7 @@ import type { ActiveAdvisor, Peek } from "../sidebar/AgentStack";
 import { agentState, isAgentWorking } from "../workspace/agents";
 import type { WorkspaceRef } from "../usage/UsageOverview";
 import { LazyOverlay } from "../workspace/LazyOverlay";
+import { PageFallback } from "./PageFallback";
 
 const loadUsageDashboard = () =>
   import("../usage/UsageDashboard").then((module) => ({ default: module.UsageDashboard }));
@@ -46,8 +47,8 @@ export function UsageOverlayHost({
   return (
     <LazyOverlay
       loader={loadUsageDashboard}
-      loading={<UsageFallback onClose={onClose} />}
-      error={(retry) => <UsageFallback onClose={onClose} failed retry={retry} />}
+      loading={<PageFallback subject="usage" onClose={onClose} />}
+      error={(retry) => <PageFallback subject="usage" onClose={onClose} retry={retry} />}
       properties={{
         workspaces: liveEntries,
         onClose,

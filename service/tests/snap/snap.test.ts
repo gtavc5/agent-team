@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, onTestFinished, vi } from "vitest";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { CodexSession } from "../../src/session/codex";
 import {
   type Backend,
   SNAP_DIR,
@@ -167,7 +168,12 @@ describe("native Codex background work", () => {
       ) + 1,
     );
     const result = await replay("codex", tape, await loadFixture("codex", "interrupt"));
-    expect(result.sessions[0].deployBusy).toBe(false);
+    const [session] = result.sessions;
+    if (!(session instanceof CodexSession)) throw new Error("expected a Codex session");
+    expect(session.deployBusy).toBe(false);
     expect(result.workspace.deployBusyReason).toBeUndefined();
+    expect(session.canAutoRetire).toBe(true);
+    await session.retireIdleProcess(new AbortController().signal);
+    expect(session.backendLive).toBe(false);
   });
 });

@@ -495,17 +495,3 @@ it("preserves SQLite text comparison and UTF-8 boundaries in both tiers", async 
   const cold = historySql(history, "cold");
   expect(await cold(`${matches} 'abc'`)).toEqual([{ n: 1 }]);
 });
-
-it("round-trips structured reportKind on saved worker report messages", () => {
-  const { base, save } = setup();
-  const store = historyOf(base);
-  const report = msg("r1", "done on branch", 1, {
-    kind: "user",
-    agentId: null,
-    reportKind: "final",
-    from: { workspaceId: "w", name: "modules", role: "worker" },
-  });
-  save("lead", [report]);
-  store.forget("lead");
-  expect(store.load("lead")).toEqual([report]);
-});

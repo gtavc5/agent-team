@@ -6,14 +6,13 @@ import {
   SANITIZED_EPOCH_MS,
 } from "../../../scripts/dev/codex-paired-sanitize.ts";
 import { codexRolloutBinding } from "../../src/storage/host-paths";
-import type { HostSessionHandle } from "../../src/session/handle";
+import type { RpcMessage } from "../../src/session/codex-rpc";
+import { LocalHost } from "../../src/session/host";
+import type { WorkspaceState } from "../../src/workspace/types";
+import { Workspace } from "../../src/workspace/workspace";
+import { workspaceRegistry } from "./helpers/workspace-fixture";
 import {
-  effort,
-  fixture,
-  panelTools,
   PAIRED_RECORD_CWD,
-  resolveToolReply,
-  switchModel,
   type Backend,
   type Fixture,
   type Recording,
@@ -21,8 +20,7 @@ import {
 } from "../snap/fixture.ts";
 
 interface HarnessReplay extends Replay {
-  sessions: HostSessionHandle[];
-  workspace: { resolveAgent(): { info: { model: string } } | undefined };
+  workspaceState: WorkspaceState;
 }
 
 interface HarnessModule {
@@ -585,7 +583,7 @@ describe("codex-paired-sanitize", () => {
     expect(compactedRow.payload).toEqual({ message: "Compacted turn" });
   });
 
-  it("sanitizes session-lifecycle.jsonl + rollout capture and replays cleanly", async () => {
+  it("strips host metadata from the paired lifecycle recording without changing replay", async () => {
     const harness = await loadHarness();
     const lifecycleRec = harness.readRecording(harness.recordingPath("codex", "session-lifecycle"));
     const samplePath = join(__dirname, "../snap/codex/session-lifecycle.rollout.jsonl");
@@ -632,6 +630,58 @@ describe("codex-paired-sanitize", () => {
     expect(sanitizedText).not.toContain("encrypted_content");
     expect(sanitized.rolloutLines.some((r) => r.type === "world_state")).toBe(false);
     expect(sanitized.rolloutLines.filter((r) => r.type === "token_usage_record")).toHaveLength(14);
+
+    const fixture = await harness.loadFixture("codex", "session-lifecycle");
+    const replayed = await harness.replay(
+      "codex",
+      { header: sanitized.header, entries: sanitized.rpcEntries },
+      fixture,
+    );
+    fixture.verify!(replayed);
+    const original = await harness.replay("codex", lifecycleRec, fixture);
+    expect(harness.transcript(replayed.messages)).toBe(harness.transcript(original.messages));
+
+    // Recorded completions alone cannot prove which answers the session sent.
+    // Compare by request id because the two read_note replies crossed on the wire.
+    const answers = (writes: RpcMessage[]) =>
+      writes
+        .filter((write) => write.result !== undefined)
+        .sort((a, b) => Number(a.id) - Number(b.id));
+    const recorded = lifecycleRec.entries.flatMap((entry) =>
+      "sent" in entry ? [entry.sent as RpcMessage] : [],
+    );
+    expect(answers(replayed.sent)).toEqual(answers(recorded));
+    expect(replayed.sent.find((write) => write.method === "thread/start")?.params).toMatchObject({
+      dynamicTools: [
+        {
+          name: "panel",
+          tools: [
+            { name: "read_note" },
+            { name: "read_issue" },
+            { name: "search_history", deferLoading: true },
+            { name: "schedule_message", deferLoading: true },
+          ],
+        },
+      ],
+    });
+    expect(
+      replayed.sent.filter((write) => write.method === "turn/start").map((write) => write.params),
+    ).toMatchObject([
+      { model: "gpt-6.3-astra", effort: "low" },
+      { model: "gpt-6.3-astra", effort: "low" },
+      { model: "gpt-6-luna", effort: "low" },
+      { model: "gpt-6-luna", effort: "medium" },
+    ]);
+    const restored = Workspace.fromState(
+      replayed.workspaceState,
+      workspaceRegistry(new LocalHost("local", "Local")),
+    );
+    expect(restored.getInfo(false).agents[0]).toMatchObject({
+      model: "gpt-6-luna",
+      effort: "medium",
+    });
+    expect(restored.resolveAgent()?.session.effectiveModel).toBe("gpt-6-luna");
+    await restored.dispose();
   });
 
   it("replaces account/host instructions and non-fixture user context with placeholders even without secret patterns", () => {
@@ -748,97 +798,5 @@ describe("codex-paired-sanitize", () => {
     expect(json).toContain("Host context placeholder.");
     expect(json).toContain(fixturePrompt);
     expect(json).toContain(fixtureDev);
-  });
-
-  it("replays sanitized session-lifecycle identically", async () => {
-    const harness = await loadHarness();
-    const lifecycleRec = harness.readRecording(harness.recordingPath("codex", "session-lifecycle"));
-    const lifecycleFixture = await harness.loadFixture("codex", "session-lifecycle");
-    const samplePath = join(__dirname, "../snap/codex/session-lifecycle.rollout.jsonl");
-    const sampleRollout = readFileSync(samplePath, "utf8")
-      .split("\n")
-      .filter((l) => l.trim())
-      .map((l) => JSON.parse(l) as Record<string, unknown>);
-    const lastT = lifecycleRec.entries.at(-1)?.t ?? 0;
-    const anchorMs = Date.parse(lifecycleRec.header.recordedAt) - lastT;
-    const sanitized = sanitizePairedCodexCapture({
-      rpcEntries: lifecycleRec.entries,
-      rolloutLines: sampleRollout,
-      header: lifecycleRec.header,
-      anchorMs,
-      cwd: PAIRED_RECORD_CWD,
-    });
-
-    const sanitizedRec: Recording = {
-      header: sanitized.header,
-      entries: sanitized.rpcEntries,
-    };
-    const replayed = await harness.replay("codex", sanitizedRec, lifecycleFixture);
-    lifecycleFixture.verify?.(replayed);
-
-    const originalReplayed = await harness.replay("codex", lifecycleRec, lifecycleFixture);
-    expect(harness.transcript(replayed.messages)).toBe(
-      harness.transcript(originalReplayed.messages),
-    );
-  });
-
-  it("supports deferLoading, replyFor, switchModel, and effort steps in snap fixture/harness", async () => {
-    const harness = await loadHarness();
-    const tools = [
-      {
-        namespace: "panel",
-        name: "read_note",
-        description: "Read a note by id.",
-        deferLoading: true,
-        inputSchema: {
-          type: "object",
-          properties: { id: { type: "string" } },
-          required: ["id"],
-        },
-        replyFor: (args: Record<string, unknown>) =>
-          args.id === "denied-probe"
-            ? { text: "Access denied", success: false }
-            : `Note:${String(args.id)}`,
-      },
-    ];
-    const toolset = panelTools(tools);
-    expect(toolset.tools[0].tier).toBe("deferred");
-    await expect(toolset.tools[0].handler({ id: "alpha" })).resolves.toBe("Note:alpha");
-    await expect(toolset.tools[0].handler({ id: "denied-probe" })).rejects.toThrow("Access denied");
-    expect(resolveToolReply(tools[0], { id: "beta" })).toEqual({
-      text: "Note:beta",
-      success: true,
-    });
-
-    const f = fixture({
-      description: "offline model and effort switch replay",
-      model: "gpt-6.3-astra[1m]",
-      effort: "low",
-      pairedRollout: true,
-      tools,
-      steps: [switchModel("gpt-6-luna", "low"), { op: "end" }, effort("medium")],
-    });
-    const t0 = Date.UTC(2026, 0, 1, 0, 0, 0);
-    const rec: Recording = {
-      header: {
-        backend: "codex",
-        fixture: "synthetic-model-effort",
-        description: f.description,
-        model: f.model!,
-        recordedAt: new Date(t0 + 30).toISOString(),
-      },
-      entries: [
-        { t: 10, step: { i: 0, ...f.steps[0] } },
-        { t: 20, step: { i: 1, ...f.steps[1] } },
-        { t: 30, step: { i: 2, ...f.steps[2] } },
-      ],
-    };
-    const r = await harness.replay("codex", rec, f);
-    expect(r.sessions).toHaveLength(2);
-    expect(r.sessions[1].getState().config).toMatchObject({
-      model: "gpt-6-luna",
-      effort: "medium",
-    });
-    expect(r.workspace.resolveAgent()?.info.model).toBe("gpt-6-luna");
   });
 });

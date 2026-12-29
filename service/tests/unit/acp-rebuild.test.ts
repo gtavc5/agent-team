@@ -5,7 +5,6 @@ import {
   SessionManager,
   SettingsManager,
   type AgentSessionEvent,
-  type SessionEntry,
 } from "@earendil-works/pi-coding-agent";
 import {
   getCurrentSystemPrompt,
@@ -28,38 +27,15 @@ import { AcpSessionStore } from "../../src/acp-provider/acp/session-store";
 import { proxyFixture, postOp } from "./helpers/ccpa-proxy";
 import { registerAntigravityAcp } from "../../src/acp-provider/extension";
 import { buildPromptParts, MAX_PROMPT_BYTES } from "../../src/acp-provider/stream/context";
-import { piFrames } from "../snap/pi-wire";
 import snap from "../snap/agy-fork.json";
 import { AgyReplay, model, REPLAY_TIMEOUT_MS } from "./helpers/agy-replay";
+import { recordedBranch, recordedMessages } from "./helpers/pi-recordings";
 
 vi.setConfig({ testTimeout: REPLAY_TIMEOUT_MS });
 
 type Input = Parameters<SessionManager["appendMessage"]>[0];
-const recorded = (name: string) =>
-  piFrames(name)
-    .filter((f) => f.type === "message_end" && f.message?.role !== "system")
-    .map((f) => f.message as Input);
 const summary = snap.chunk.params.update.content.text;
 const checkpoint = `<summary>\n${summary}\n</summary>`;
-
-// The first omission ends the saved branch. Later inputs drive the next sends.
-function recordedBranch(name: "tool-history" | "html-revisions") {
-  const file = join(__dirname, "fixtures", `compact-${name}.jsonl.gz`);
-  const rows = gunzipSync(readFileSync(file))
-    .toString()
-    .trim()
-    .split("\n")
-    .map((line) => JSON.parse(line) as SessionEntry);
-  const end = rows.findIndex((e) => e.type === "context_edit") + 1;
-  const pending = rows
-    .slice(end)
-    .flatMap((e) =>
-      e.type === "message" && e.message.role === "user" && Array.isArray(e.message.content)
-        ? e.message.content.flatMap((b) => (b.type === "text" ? [b.text] : []))
-        : [],
-    );
-  return { branch: rows.slice(0, end), pending };
-}
 
 async function openSession(
   history: Input[] | ReturnType<typeof recordedBranch> = [],
@@ -290,7 +266,8 @@ it("budgets surviving ACP deltas after Stop and restores across restart before c
   expect(first.tape.prompts.at(-1)).not.toContain(prime);
   expect(first.checkpoints()).toHaveLength(0);
   const latest = first.session.sessionManager.getLeafId()!;
-  for (const message of recorded("basic-turn")) first.session.sessionManager.appendMessage(message);
+  for (const message of recordedMessages("basic-turn"))
+    first.session.sessionManager.appendMessage(message);
   expect(await first.checkReplay("return from another provider")).toBe(true);
   first.session.sessionManager.branch(beforeNext);
   expect(await first.checkReplay("earlier branch")).toBe(true);
@@ -401,7 +378,7 @@ it("recovers model via Pi overflow", async () => {
 });
 
 // Scale text volumes on the recorded four-tool turn without changing call order.
-const turn = recorded("tools-bash-edit").map((m) => {
+const turn = recordedMessages("tools-bash-edit").map((m) => {
   if (m.role === "user") return { ...m, content: "u".repeat(18_000) };
   if (m.role === "toolResult")
     return { ...m, content: [{ type: "text" as const, text: "界".repeat(16_000) }] };
@@ -416,8 +393,8 @@ it("rejects aggregate tool overflow when individual results fit", () => {
 });
 
 it("keeps the checkpoint when a background completion wakes a tool-heavy session", async () => {
-  const run = await openSession([...recorded("basic-turn"), ...turn]);
-  const wake = recorded("pi-subagents-async").find((m) => m.role === "custom")!;
+  const run = await openSession([...recordedMessages("basic-turn"), ...turn]);
+  const wake = recordedMessages("pi-subagents-async").find((m) => m.role === "custom")!;
   await run.session.sendCustomMessage(wake, { triggerTurn: true });
   expect(run.notices).toEqual([]);
   expect(run.messages().at(-1)).toMatchObject({ role: "assistant", stopReason: "stop" });

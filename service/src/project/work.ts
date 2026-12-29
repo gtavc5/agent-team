@@ -1,10 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
+import { indexIssues } from "../../../shared/board";
 import type { Assignment, WorkScope } from "../workspace/types";
 import type { Workspace } from "../workspace/workspace";
 import type { ProjectBoard } from "./board";
 import type { FinishPatch, ManageWork, WorkSelection } from "./domain";
-import { locate } from "./issues";
 import type { Objective, Task } from "./objectives";
 import type { ReportJournalStore, WorkAction } from "./report-journal";
 
@@ -140,11 +140,11 @@ function issueInstances(
   ids: string[],
 ): Record<string, string> | undefined {
   if (!ids.length) return;
-  const { byId, twice } = locate(board.issues(id).list());
+  const byId = indexIssues(board.issues(id).list());
   return Object.fromEntries(
     ids.flatMap((key) => {
       const at = byId.get(key);
-      return at && !twice.has(key) ? [[key, at.issue.instanceId ?? ""]] : [];
+      return at && !at.duplicateModules ? [[key, at.issue.instanceId ?? ""]] : [];
     }),
   );
 }

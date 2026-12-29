@@ -10,7 +10,8 @@ export default fixture({
     expect(
       calls.every((e) => e.toolSource === "builtin" && !!e.toolResult && !e.toolResultIsError),
     ).toBe(true);
-    expect(calls[0].content).toContain("```bash\npwd\n```");
+    expect(calls[0].content).toBe("**Bash**\n```bash\npwd\n```");
+    expect(calls[0].timeoutSeconds).toBe(4);
     expect(calls[1].toolInput).toEqual({ tool: "Read", file_path: "fixture.ts" });
     expect(calls[2].toolInput).toMatchObject({ tool: "Edit", file_path: "fixture.ts" });
     expect(calls[3].content).toContain("**Grep** `example` in `fixture.ts`");

@@ -9,7 +9,7 @@ import {
   type SetStateAction,
 } from "react";
 
-type Choice = boolean | null | { cursor?: number; direction?: "before" | "after" };
+type Choice = boolean | { cursor?: number; direction?: "before" | "after" };
 export type TranscriptChoices = Map<string, Choice>;
 type Scope = { choices: TranscriptChoices; key: string };
 const ChoiceScope = createContext<Scope | null>(null);

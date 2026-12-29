@@ -22,11 +22,7 @@ import { usePaletteActions } from "./palette/actions";
 import { PaletteHost } from "./palette/PaletteHost";
 import { useProjectFocus } from "./shell/useProjectFocus";
 import { readSetting, rememberSwitch, writeSetting } from "./workspace/viewSettings";
-import {
-  BoardFallback,
-  WorkspaceDialogAlertHost,
-  WorkspaceModalsHost,
-} from "./shell/WorkspaceModalsHost";
+import { WorkspaceDialogAlertHost, WorkspaceModalsHost } from "./shell/WorkspaceModalsHost";
 import {
   WorkspaceView,
   type SwitchAction,
@@ -48,8 +44,6 @@ import { recordTelemetryEvent } from "./ui/telemetryEvents";
 import { useMedia } from "./ui/useMedia";
 import { PHONE } from "./ui/viewportFacts";
 import type { BaseModal } from "./workspace/WorkspaceModals";
-
-export { BoardFallback };
 
 const SIDEBAR_DEFAULT = 256;
 const SIDEBAR_MIN = 200;

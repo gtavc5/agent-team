@@ -1,0 +1,18 @@
+{
+  "source": "Trusted image and file selections from the offline Chromium image journey",
+  "recordedAt": "2026-12-29T17:08:24.228Z",
+  "chart": "Chart",
+  "upload": "Photo",
+  "folders": ["docs/", "nested/"],
+  "guide": "guide.md",
+  "copy": {
+    "png": "copy.png",
+    "svg": "copy 图.svg",
+    "large": "large.png"
+  },
+  "misrouted": "misrouted.png",
+  "workspaceNote": "notes/nested/note-guide.md",
+  "noteLink": "notes/rules.md",
+  "note": "links.md",
+  "nested": "the nested note"
+}

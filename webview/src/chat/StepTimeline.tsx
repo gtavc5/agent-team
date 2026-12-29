@@ -1,18 +1,9 @@
-import {
-  memo,
-  useCallback,
-  useContext,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-  type MouseEvent,
-} from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import { type StreamEvent } from "../domain/client";
 import { toolNameOf } from "../state/stream";
 import { Icon } from "../ui/Icon";
 import { telemetryTarget } from "../ui/telemetryEvents";
-import { timelineBlocks, type TimelineBlock, type TimelineEvent } from "./events";
+import type { TimelineBlock, TimelineEvent } from "./events";
 import {
   TranscriptChoiceScope,
   useResetTranscriptChoices,
@@ -23,12 +14,7 @@ import { pinTranscriptMotion, trackFoldMotion } from "../viewport/transcriptTail
 
 import { EventItem, hasVisibleEventBody } from "./EventItem";
 import { chipClassFor, chipLabelFor } from "./toolPresentation";
-import {
-  NestedTraceContext,
-  TimelineBlockItem,
-  timelineBlockKey,
-  type TraceScope,
-} from "./TimelineCards";
+import { TimelineBlockItem, timelineBlockKey } from "./TimelineCards";
 import { BottomCollapse } from "./TraceCollapse";
 import { useElapsed } from "./TurnStatus";
 function stepSummary(regular: StreamEvent[]): string {
@@ -120,25 +106,22 @@ const StepBox = memo(function StepBox({
   liveSince,
   onLoadDetails,
   onExpand,
-  defaultOpen = false,
 }: {
   events: TimelineEvent[];
   live?: string;
   liveSince?: number;
   onLoadDetails?: () => void;
   onExpand?: () => void;
-  defaultOpen?: boolean;
 }) {
-  const [toggled, setToggled] = useTranscriptChoice<boolean | null>("steps", null);
+  const [toggled, setToggled] = useTranscriptChoice<boolean>("steps", false);
   const reset = useResetTranscriptChoices();
-  const nested = useContext(NestedTraceContext);
   const footerRef = useRef<HTMLDivElement>(null);
   const landTimerRef = useRef<number | undefined>(undefined);
   const cancelSkipRef = useRef<(() => void) | null>(null);
   const [isMid, setIsMid] = useState(false);
   const hasSettledBody = useMemo(() => events.some(hasVisibleEventBody), [events]);
   const hasBody = hasSettledBody || !!live?.trim();
-  const open = hasBody && (toggled ?? defaultOpen);
+  const open = hasBody && toggled;
   const close = () => {
     cancelSkipRef.current?.();
     reset("step:");
@@ -167,7 +150,7 @@ const StepBox = memo(function StepBox({
     [],
   );
   useEffect(() => {
-    if (!open || nested) {
+    if (!open) {
       setIsMid(false);
       return;
     }
@@ -190,17 +173,11 @@ const StepBox = memo(function StepBox({
     };
     const schedule = () => {
       if (frame) return;
-      if (typeof requestAnimationFrame === "function") {
-        frame = -1;
-        const id = requestAnimationFrame(() => {
-          frame = 0;
-          measure();
-        });
-        // Guard synchronous rAF shims that invoke the callback before returning.
-        if (frame === -1) frame = id;
-      } else {
+      if (typeof requestAnimationFrame !== "function") return measure();
+      frame = requestAnimationFrame(() => {
+        frame = 0;
         measure();
-      }
+      });
     };
     measure();
     host.addEventListener("scroll", schedule, { passive: true });
@@ -216,9 +193,9 @@ const StepBox = memo(function StepBox({
       host.removeEventListener("scroll", schedule);
       ro?.disconnect();
     };
-  }, [open, nested, fold.header, fold.body]);
+  }, [open, fold.header, fold.body]);
   if (events.length === 0 && live == null && liveSince == null) return null;
-  const showSkip = open && !nested && isMid;
+  const showSkip = open && isMid;
   const toggle = () => {
     fold.prepare("top");
     if (open) close();
@@ -316,12 +293,8 @@ const StepBox = memo(function StepBox({
     let startTime: number | null = null;
     let expectedTop = startTop;
     const easeOutQuart = (t: number) => 1 - (1 - t) ** 4;
-    const step = (now: number, ranSync: boolean) => {
+    const step = (now: number) => {
       if (settled) return;
-      if (ranSync) {
-        finish(true);
-        return;
-      }
       const ts = Number.isFinite(now) && now > 0 ? now : performance.now();
       if (startTime === null) startTime = Math.max(0, ts - 16);
       const shift = host.scrollTop - expectedTop;
@@ -335,19 +308,8 @@ const StepBox = memo(function StepBox({
       const nextTop = startTop + (targetTop - startTop) * easeOutQuart(t);
       host.scrollTop = nextTop;
       expectedTop = host.scrollTop;
-      scheduleFrame();
+      frame = window.requestAnimationFrame(step);
     };
-    const scheduleFrame = () => {
-      let ranSync = false;
-      let returned = false;
-      const id = window.requestAnimationFrame((now) => {
-        if (!returned) ranSync = true;
-        step(now, ranSync);
-      });
-      returned = true;
-      frame = ranSync ? 0 : id;
-    };
-
     const preference = window.matchMedia?.("(prefers-reduced-motion: reduce)");
     preference?.addEventListener(
       "change",
@@ -363,7 +325,7 @@ const StepBox = memo(function StepBox({
         signal: input.signal,
       });
     }
-    scheduleFrame();
+    frame = window.requestAnimationFrame(step);
   };
   // The persisted event takes the same slot, preserving state inside its Markdown body.
   const items =
@@ -376,7 +338,7 @@ const StepBox = memo(function StepBox({
         ]
       : settledItems;
   return (
-    <div className={`step-group${open ? " open" : ""}${nested ? " step-group-nested" : ""}`}>
+    <div className={`step-group${open ? " open" : ""}`}>
       {hasBody ? (
         <button
           type="button"
@@ -405,21 +367,19 @@ const StepBox = memo(function StepBox({
       </div>
       {fold.mounted && (
         <>
-          {!nested && (
-            <div className="step-rail-col" aria-hidden={!showSkip}>
-              {showSkip && (
-                <button
-                  type="button"
-                  className="step-rail-skip"
-                  aria-label="Jump to end of steps"
-                  title="Jump to end of steps"
-                  onClick={skipToEnd}
-                >
-                  <Icon name="arrowDownToLine" />
-                </button>
-              )}
-            </div>
-          )}
+          <div className="step-rail-col" aria-hidden={!showSkip}>
+            {showSkip && (
+              <button
+                type="button"
+                className="step-rail-skip"
+                aria-label="Jump to end of steps"
+                title="Jump to end of steps"
+                onClick={skipToEnd}
+              >
+                <Icon name="arrowDownToLine" />
+              </button>
+            )}
+          </div>
           <ChatFoldBody body={fold.body} inner={fold.inner} open={open} className="events-list">
             {items}
             <BottomCollapse
@@ -443,22 +403,13 @@ const StepBox = memo(function StepBox({
 type StepTimelineProps = {
   blocks: TimelineBlock[];
   messageId?: string;
-  traceParent?: TraceScope;
   onCancelSubagent?: (taskId: string) => void;
   onLoadDetails?: () => void;
   onExpand?: () => void;
-  defaultOpen?: boolean;
   // A thinking block streaming in or between its closing delta and final event.
   live?: string;
   liveSince?: number;
 };
-
-export function StepGroup({
-  group,
-  ...props
-}: Omit<StepTimelineProps, "blocks"> & { group: { step: number; events: StreamEvent[] } }) {
-  return <StepTimeline blocks={timelineBlocks(group.events)} {...props} />;
-}
 
 const EMPTY_STEPS = { kind: "steps", events: [] } satisfies TimelineBlock;
 
@@ -468,7 +419,6 @@ export const StepTimeline = memo(function StepTimeline({
   onCancelSubagent,
   onLoadDetails,
   onExpand,
-  defaultOpen = false,
   live,
   liveSince,
 }: StepTimelineProps) {
@@ -487,7 +437,6 @@ export const StepTimeline = memo(function StepTimeline({
                 liveSince={i === blocks.length - 1 ? liveSince : undefined}
                 onLoadDetails={onLoadDetails}
                 onExpand={onExpand}
-                defaultOpen={defaultOpen}
               />
             </TranscriptChoiceScope>
           );

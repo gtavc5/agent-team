@@ -15,6 +15,7 @@ import {
   type FrozenReportPlan,
   type ReportJournalEntry,
   type ReportLeadDelivery,
+  type ReviewRouteMeta,
 } from "./report-journal";
 import {
   applyWorkAction,
@@ -512,14 +513,8 @@ export class ProjectReporting {
     const journal = this.journal(id);
     let released = false;
     for (const entry of journal.list()) {
+      if (!isHeldAuthorReport(entry)) continue;
       const route = entry.reviewRoute;
-      if (
-        entry.leadDelivery.state !== "held_for_review" ||
-        !route ||
-        route.role !== "author" ||
-        route.cancelledReason
-      )
-        continue;
       if (entry.workerWsId !== sessionId && route.binding.sessionId !== sessionId) continue;
       // Persist cancellation before removing the queued reviewer input so a
       // crash between the two never strands the author report held without input.
@@ -689,12 +684,7 @@ export class ProjectReporting {
           );
         }
         const target = journal.getByReportId(assignment.reviewRoute.reportId);
-        if (
-          target &&
-          target.leadDelivery.state === "held_for_review" &&
-          target.reviewRoute?.role === "author" &&
-          !target.reviewRoute.cancelledReason
-        ) {
+        if (isHeldAuthorReport(target)) {
           initialDelivery = "held_for_review";
           reviewRoute = {
             role: "reviewer",
@@ -714,8 +704,7 @@ export class ProjectReporting {
             round: assignment.reviewRoute.round,
             targetReportId: assignment.reviewRoute.reportId,
             verdict: finish.verdict,
-            leadDigest:
-              "Review loop was already cancelled or closed; delivering reviewer report to Lead.",
+            leadDigest: CLOSED_REVIEW_DIGEST,
           };
         }
       } else if (final && assignment?.review && !assignment.reviewCancelled) {
@@ -971,61 +960,37 @@ export class ProjectReporting {
       const authorReport = route.targetReportId
         ? journal.getByReportId(route.targetReportId)
         : undefined;
-      if (
-        !authorReport ||
-        authorReport.leadDelivery.state !== "held_for_review" ||
-        authorReport.reviewRoute?.role !== "author" ||
-        authorReport.reviewRoute.cancelledReason
-      ) {
-        journal.releaseHeldReport(entry.reportId, {
-          leadDigest:
-            "Review loop was already cancelled or closed; delivering reviewer report to Lead.",
-        });
+      if (!isHeldAuthorReport(authorReport)) {
+        journal.releaseHeldReport(entry.reportId, { leadDigest: CLOSED_REVIEW_DIGEST });
         continue;
       }
-      const authorRoute = authorReport.reviewRoute;
+      const releaseWithDigest = (outcome: ReviewOutcome, note?: string) => {
+        journal.completeReviewRound(entry.reportId, authorReport.reportId, {
+          kind: "release",
+          leadDigest: buildLeadDigest(outcome, journal, authorReport, entry, note),
+        });
+      };
       const verdict = route.verdict ?? "escalate";
-      const { maxRounds } = authorRoute.binding;
-      const round = authorRoute.round;
+      const {
+        round,
+        binding: { maxRounds },
+      } = authorReport.reviewRoute;
       if (verdict === "pass") {
         try {
           const accepted = this.deps.applyProxyAccept?.(id, authorReport, entry) ?? "applied";
-          if (accepted === "pending") {
-            // Board write failed transiently; retain both held for retry on next drain.
-            continue;
-          }
+          // A transient board error leaves both reports held for retry on the next drain.
+          if (accepted === "pending") continue;
           if (accepted === "skipped") {
-            const digest = buildLeadDigest(
+            releaseWithDigest(
               "escalate",
-              journal,
-              authorReport,
-              entry,
               "Review passed, but board auto-accept was skipped (task state changed); inspect and accept manually.",
             );
-            journal.completeReviewRound(entry.reportId, authorReport.reportId, {
-              kind: "release",
-              leadDigest: digest,
-            });
-            continue;
+          } else {
+            releaseWithDigest("pass");
           }
-          const digest = buildLeadDigest("pass", journal, authorReport, entry);
-          journal.completeReviewRound(entry.reportId, authorReport.reportId, {
-            kind: "release",
-            leadDigest: digest,
-          });
         } catch (error) {
           const msg = error instanceof Error ? error.message : String(error);
-          const digest = buildLeadDigest(
-            "escalate",
-            journal,
-            authorReport,
-            entry,
-            `Auto-accept failed: ${msg}`,
-          );
-          journal.completeReviewRound(entry.reportId, authorReport.reportId, {
-            kind: "release",
-            leadDigest: digest,
-          });
+          releaseWithDigest("escalate", `Auto-accept failed: ${msg}`);
         }
       } else if (verdict === "rework" && round < maxRounds) {
         try {
@@ -1034,37 +999,17 @@ export class ProjectReporting {
           journal.completeReviewRound(entry.reportId, authorReport.reportId, { kind: "settle" });
         } catch (error) {
           const msg = error instanceof Error ? error.message : String(error);
-          const digest = buildLeadDigest(
-            "escalate",
-            journal,
-            authorReport,
-            entry,
-            `Could not route rework to author: ${msg}`,
-          );
-          journal.completeReviewRound(entry.reportId, authorReport.reportId, {
-            kind: "release",
-            leadDigest: digest,
-          });
+          releaseWithDigest("escalate", `Could not route rework to author: ${msg}`);
         }
       } else {
-        const outcome = verdict === "rework" ? "budget_exhausted" : "escalate";
-        const digest = buildLeadDigest(outcome, journal, authorReport, entry);
-        journal.completeReviewRound(entry.reportId, authorReport.reportId, {
-          kind: "release",
-          leadDigest: digest,
-        });
+        releaseWithDigest(verdict === "rework" ? "budget_exhausted" : "escalate");
       }
     }
     // Pass 2: dispatch newly held author reports and verify already-linked
     // reviewer inputs still exist so cancelled/dropped queued inputs never strand work.
     for (const entry of journal.list()) {
+      if (!isHeldAuthorReport(entry)) continue;
       const route = entry.reviewRoute;
-      if (
-        entry.leadDelivery.state !== "held_for_review" ||
-        route?.role !== "author" ||
-        route.cancelledReason
-      )
-        continue;
       if (route.inspectInputId) {
         const reviewer = this.deps.host.workspace(route.binding.sessionId);
         const link = reviewer?.projectLink;
@@ -1351,6 +1296,19 @@ function sameReviewStatus(a?: ReviewStatus, b?: ReviewStatus): boolean {
   );
 }
 
+const CLOSED_REVIEW_DIGEST =
+  "Review loop was already cancelled or closed; delivering reviewer report to Lead.";
+type ReviewOutcome = "pass" | "escalate" | "budget_exhausted";
+type HeldAuthorReport = ReportJournalEntry & { reviewRoute: ReviewRouteMeta & { role: "author" } };
+
+function isHeldAuthorReport(entry: ReportJournalEntry | undefined): entry is HeldAuthorReport {
+  return (
+    entry?.leadDelivery.state === "held_for_review" &&
+    entry.reviewRoute?.role === "author" &&
+    !entry.reviewRoute.cancelledReason
+  );
+}
+
 function reviewChain(
   journal: ReportJournalStore,
   assignment?: Pick<Assignment, "reviewedReportId">,
@@ -1385,14 +1343,13 @@ function cancelDigest(reason: string, round: number, maxRounds: number): string 
 }
 
 function buildLeadDigest(
-  outcome: "pass" | "escalate" | "budget_exhausted",
+  outcome: ReviewOutcome,
   journal: ReportJournalStore,
-  authorReport: ReportJournalEntry,
+  authorReport: HeldAuthorReport,
   evidenceReport: ReportJournalEntry,
   note?: string,
 ): string {
-  const route = authorReport.reviewRoute!;
-  const { round, binding, git } = route;
+  const { round, binding, git } = authorReport.reviewRoute;
   const header =
     outcome === "pass"
       ? `Review passed (${round}/${binding.maxRounds}) by "${evidenceReport.workerName}" (${evidenceReport.workerWsId}) — auto-accepted on board (not merged).`

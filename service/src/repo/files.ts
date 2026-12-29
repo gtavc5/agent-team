@@ -1,6 +1,7 @@
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
+import type { DirEntry, FileView } from "../../../shared/repo-files";
 
 // Read-only file preview for the web UI. Any path the server user can read:
 // the agents behind this panel already run with full access, and agents
@@ -9,17 +10,6 @@ import * as path from "path";
 export const TEXT_LIMIT = 1024 * 1024;
 const DIR_LIMIT = 2000;
 const IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".bmp", ".ico"]);
-
-export interface DirEntry {
-  name: string;
-  dir: boolean;
-  size: number;
-}
-
-export type FileView =
-  | { kind: "dir"; path: string; entries: DirEntry[]; truncated: boolean }
-  | { kind: "text"; path: string; size: number; content: string; truncated: boolean }
-  | { kind: "image" | "binary"; path: string; size: number };
 
 // "~/x" is under home, a relative path under the workspace directory.
 // Literal paths skip reference trimming and home shorthand expansion.

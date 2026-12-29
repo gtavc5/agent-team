@@ -1,3 +1,4 @@
+import { indexIssues, linkedObjectives } from "../../../shared/board";
 import { reportRange } from "../workspace/work-source";
 import { isContextClearedMessage, type Assignment } from "../workspace/types";
 import type { Workspace } from "../workspace/workspace";
@@ -5,7 +6,6 @@ import type { ProjectBoard } from "./board";
 import type { ProjectHost } from "./host";
 import type { ReportJournalStore } from "./report-journal";
 import type { ProjectStore, Project } from "./store";
-import { locate, linkedObjectives } from "./issues";
 import { readNote } from "./notes";
 import { projectLead } from "./session-view";
 import { outstandingAssignments } from "./work";
@@ -307,24 +307,25 @@ export class WorkContext {
       taskBudget -= text.length + 1;
     }
     if (a.issueIds.length || (o && !link.isolated)) {
-      const { byId, twice } = locate(board.issues(id).list());
+      const byId = indexIssues(board.issues(id).list());
       const issues = new Set(a.issueIds);
       if (o && !link.isolated)
         for (const [key, at] of byId) if (linkedObjectives(at).includes(o.id)) issues.add(key);
       let budget = 1500;
       for (const key of issues) {
-        const x = byId.get(key)?.issue;
+        const entry = byId.get(key);
         const assigned = a.issueIds.includes(key);
         if (
-          !x ||
-          twice.has(key) ||
-          (assigned && (x.instanceId ?? "") !== a.issueInstances?.[key])
+          !entry ||
+          entry.duplicateModules ||
+          (assigned && (entry.issue.instanceId ?? "") !== a.issueInstances?.[key])
         ) {
           if (assigned) throw new Error(`Assignment issue ${key} unavailable or changed`);
           continue;
         }
         if (budget <= 0) continue;
-        const value = bounded(`[${x.state}] ${x.text}`, Math.min(360, budget));
+        const { issue } = entry;
+        const value = bounded(`[${issue.state}] ${issue.text}`, Math.min(360, budget));
         field(`Issue ${key}`, value, value.length);
         if (assigned) criteria.push({ issue: key, text: `${key} ${value}` });
         budget -= key.length + value.length + 9;

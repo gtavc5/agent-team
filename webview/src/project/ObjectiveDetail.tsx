@@ -1,10 +1,14 @@
+import {
+  objectiveProgress,
+  type LinkedIssues,
+  type ObjectiveRelations,
+} from "../../../shared/board";
 import { SourceLink, useActivity, WorkHistory } from "./WorkHistory";
 import { InlineMd, NoLinks } from "../chat/markdown";
 import type { Objective, ObjectiveStatus, TaskState } from "../domain/client";
 import { formatRelative } from "../ui/format";
 import type { SessionInfo } from "./board";
-import { progress, type Relations } from "./board";
-import { isOpen, issueSummary, type IssueEntry } from "./issues";
+import { issueSummary } from "./issues";
 import { DetailHead, detailMarkdown, DetailPane, DetailSection, objectiveRef } from "./parts";
 
 export const STATUS_LABEL: Record<ObjectiveStatus, string> = {
@@ -22,8 +26,7 @@ const TASK_MARK: Record<TaskState, string> = {
 };
 export function ObjectiveDetail({
   objective: o,
-  all,
-  rel,
+  relations,
   sessions,
   issues,
   onSelect,
@@ -32,11 +35,10 @@ export function ObjectiveDetail({
   onOpenIssue,
 }: {
   objective: Objective;
-  all: Objective[];
-  rel: Relations;
+  relations: Map<string, ObjectiveRelations>;
   sessions: Map<string, SessionInfo>;
   // Linked to it, by the issue, its group or its module.
-  issues: IssueEntry[];
+  issues?: LinkedIssues;
   onSelect: (id: string) => void;
   onClose: () => void;
   onOpenSession: (workspaceId: string) => void;
@@ -44,22 +46,19 @@ export function ObjectiveDetail({
 }) {
   const activity = useActivity("objective", o.id);
   const links = activity?.flatMap((item) => item.links);
-  const byId = new Map(all.map((x) => [x.id, x]));
-  const { done, total } = progress(o);
-  const open = o.decisions.filter((d) => !d.outcome);
+  const rel = relations.get(o.id)!;
+  const { done, total, openDecisions: open } = objectiveProgress(o);
   const settled = o.decisions.filter((d) => d.outcome);
   // Dropped and kept as its title and the reason only.
   const kept =
     o.status === "dropped" && !o.goal && o.tasks.length === 0 && o.dependsOn.length === 0;
   const ref = (id: string) => {
-    const target = byId.get(id);
+    const target = relations.get(id)?.objective;
     const title =
       target &&
       `${STATUS_LABEL[target.status]}${target.archived ? " (archived)" : ""}: ${target.goal || target.reason || ""}`;
     return objectiveRef(id, target, onSelect, title, rel.blockedBy.includes(id));
   };
-  const openIssues = issues.filter(isOpen);
-  const accepted = issues.length - openIssues.length;
   const session = (id: string) => {
     const s = sessions.get(id);
     if (!s)
@@ -221,11 +220,11 @@ export function ObjectiveDetail({
         </DetailSection>
       )}
 
-      {issues.length > 0 && (
-        <DetailSection title="Issues" meta={`${openIssues.length} open`}>
-          {openIssues.length > 0 && (
+      {issues && (
+        <DetailSection title="Issues" meta={`${issues.open.length} open`}>
+          {issues.open.length > 0 && (
             <ul className="bi-linked">
-              {openIssues.map((e) => (
+              {issues.open.map((e) => (
                 <li key={e.issue.id}>
                   <button
                     className={`bi-ref is-${e.issue.state}`}
@@ -242,7 +241,9 @@ export function ObjectiveDetail({
               ))}
             </ul>
           )}
-          {accepted > 0 && <p className="bp-none">{accepted} accepted, not to be fixed.</p>}
+          {issues.accepted > 0 && (
+            <p className="bp-none">{issues.accepted} accepted, not to be fixed.</p>
+          )}
         </DetailSection>
       )}
 

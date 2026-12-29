@@ -1,6 +1,8 @@
+import type { RpcExtensionUIRequest } from "@earendil-works/pi-coding-agent";
 import { afterEach, expect, it, vi } from "vitest";
 import { PiExtensionUi } from "../../src/session/pi-extension-ui";
 import { QuestionDialogs } from "../../src/session/questions";
+import { piFrames } from "../snap/pi-wire";
 
 const owner = { workspaceId: "chat", agentId: "a", processGeneration: 1 };
 afterEach(() => vi.restoreAllMocks());
@@ -46,15 +48,11 @@ it.each(["timed_out", "stopped", "cancel"])("closes the Pi prompt on %s", (actio
     onDialogRequest() {},
     onExtensionUi() {},
   });
-  // service/tests/snap/pi/extension-ui-dialog.jsonl
-  const id = "confirmation";
-  ui.handle({
-    type: "extension_ui_request",
-    id,
-    method: "confirm",
-    title: "sample",
-    message: "sample",
-  });
+  const dialog = piFrames("extension-ui-dialog").find(
+    (f) => f.type === "extension_ui_request" && f.method === "confirm",
+  ) as RpcExtensionUIRequest;
+  ui.handle(dialog);
+  const { id } = dialog;
   const response = { requestId: id, confirmed: true };
   expect(ui.respond(id, response, "system")).toBe("forbidden");
   if (reason === "stopped") ui.cancelAll();

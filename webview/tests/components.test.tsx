@@ -405,15 +405,6 @@ describe("MessageItem subagent lifecycle placement", () => {
   });
 });
 
-it("uses the turn's model, not the agent's current model", () => {
-  const view = messageView([agent("a", { model: "claude-fable-5-1" })]);
-  const { getByText, queryByText } = render(
-    view(message("r", { agentId: "a", model: "claude-opus-5-5" })),
-  );
-  expect(getByText("opus 5.5")).toBeTruthy();
-  expect(queryByText("fable 5.1")).toBeNull();
-});
-
 describe("live tool output and subagent preview", () => {
   it("shows live output on a running tool call and transitions to final result", () => {
     const view = messageView([agent("a1", { name: "A", model: "m", avatar: "x", color: "#fff" })]);

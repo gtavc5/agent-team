@@ -8,6 +8,7 @@ import { type AgentRuntimeInfo } from "../../src/workspace/types";
 import { summarizeMessages, toWireEvent } from "../../src/workspace/summary";
 import {
   messageDetailsFrame,
+  messageDoneFrame,
   newMessageFrame,
   streamEventFrame,
   workspaceMessagesFrame,
@@ -30,10 +31,23 @@ import {
   loadFixture,
 } from "./harness";
 import { ClientStore, type FlushScheduler } from "../../../webview/src/state/clientStore";
-import type { Message as ClientMessage } from "../../../webview/src/domain/client";
+import {
+  isContextClearedMessage,
+  isForkableAnchorReply,
+  isInterruptedMessage,
+  type Message as ClientMessage,
+} from "../../../webview/src/domain/client";
 
 type Frame = Record<string, unknown> & { type: string; t: number };
 const clone = <T>(v: T): T => JSON.parse(JSON.stringify(v)) as T;
+
+// Reconnect initially receives summaries. Expand each reply as a reader would.
+function reconnectFrames(ws: Workspace): Frame[] {
+  return [
+    workspaceMessagesFrame(ws, undefined, undefined),
+    ...ws.messages.filter((m) => m.kind === "agent").map((m) => messageDetailsFrame(ws.id, m)),
+  ].map((frame) => ({ ...clone(frame), t: Date.now() }));
+}
 
 async function replayBroadcast(backend: Backend, name: string) {
   const rec = readRecording(recordingPath(backend, name));
@@ -44,7 +58,7 @@ async function captureBroadcast(backend: Backend, rec: Recording, fixture: Fixtu
   const frames: Frame[] = [];
   const liveAgents = new Map<string, AgentRuntimeInfo>();
   const at = () => Date.now();
-  let heldParity: { live: Frame[]; page: ServerWsMessage; details: ServerWsMessage[] } | undefined;
+  let heldParity: { live: Frame[]; reopened: Frame[] } | undefined;
   const cb: WorkspaceCallbacks = {
     onAgentUpdated: (_ws, agent) => {
       liveAgents.set(agent.id, clone(agent));
@@ -78,26 +92,12 @@ async function captureBroadcast(backend: Backend, rec: Recording, fixture: Fixtu
         );
       }
     },
-    onMessageDone: (_ws, messageId, status, content, events, patch) =>
-      frames.push({
-        type: "message_done",
-        t: at(),
-        messageId,
-        status,
-        content,
-        events: events ? clone(events.map(toWireEvent)) : undefined,
-        ...clone(patch ?? {}),
-      }),
+    onMessageDone: (...args) =>
+      frames.push({ ...clone(messageDoneFrame(args, () => undefined)), t: at() }),
   };
   const replayed = await replaySnap(backend, rec, fixture, cb, undefined, undefined, (name, ws) => {
     if (name !== "afterStop") return;
-    heldParity = {
-      live: clone(frames),
-      page: clone(workspaceMessagesFrame(ws, undefined, undefined)),
-      details: ws.messages
-        .filter((m) => m.kind === "agent")
-        .map((reply) => clone(messageDetailsFrame(ws.id, reply))),
-    };
+    heldParity = { live: clone(frames), reopened: reconnectFrames(ws) };
   });
   return {
     frames,
@@ -209,6 +209,22 @@ describe("broadcast parity", () => {
   });
   afterEach(() => {
     vi.useRealTimers();
+  });
+
+  it("keeps interrupted replies unforkable and context clears identifiable after reconnect", async () => {
+    const { frames, workspace } = await replayBroadcast("codex", "steer-interrupt");
+    const stopped = workspace.messages.find((m) => m.kind === "agent")!;
+    expect(workspace.clearContext(stopped.agentId!)).toBe(true);
+    const live = clientFold(frames, "each").msgs;
+    const reopened = clientFold(reconnectFrames(workspace), "each").msgs;
+    expect(reopened).toEqual(live);
+    const reply = live.find((m) => m.id === stopped.id)!;
+    expect(reply).toMatchObject({ status: "done", interrupted: true });
+    expect(isInterruptedMessage(reply)).toBe(true);
+    expect(isForkableAnchorReply(reply)).toBe(false);
+    const clear = live.at(-1)!;
+    expect(clear).toMatchObject({ kind: "system", systemKind: "context_cleared" });
+    expect(isContextClearedMessage(clear)).toBe(true);
   });
 
   it("keeps native cards and media warnings identical on the wire and in reopened history", async () => {
@@ -525,26 +541,11 @@ describe("broadcast parity", () => {
         if (name === "acp-isolation-hold") {
           expect(heldParity).toBeDefined();
           const heldLive = clientFold(heldParity!.live, mode).msgs;
-          const heldReopened = clientFold(
-            [
-              { ...heldParity!.page, t: 0 },
-              ...heldParity!.details.map((frame) => ({ ...frame, t: 0 })),
-            ],
-            mode,
-          ).msgs;
+          const heldReopened = clientFold(heldParity!.reopened, mode).msgs;
           expect(heldLive.some((m) => m.kind === "user" && m.status === "queued")).toBe(true);
           expect(clone(heldReopened)).toEqual(clone(heldLive));
 
-          const page = workspaceMessagesFrame(workspace, undefined, undefined);
-          // Reconnect initially receives summaries; expand each reply as a reader would.
-          const replies = messages.filter((message) => message.kind === "agent");
-          const reopened = clientFold(
-            [
-              { ...page, t: 0 },
-              ...replies.map((reply) => ({ ...messageDetailsFrame(workspace.id, reply), t: 0 })),
-            ],
-            mode,
-          ).msgs;
+          const reopened = clientFold(reconnectFrames(workspace), mode).msgs;
           expect(clone(reopened)).toEqual(clone(msgs));
         }
         for (const span of spans) expect(span.closedAt, span.messageId).not.toBeNull();

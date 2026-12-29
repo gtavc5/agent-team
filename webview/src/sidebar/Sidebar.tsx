@@ -36,65 +36,12 @@ import { formatRelative } from "../ui/format";
 import { RoleTag } from "../workspace/RoleTag";
 import { NameInput } from "../project/NameInput";
 import { ConfirmDialog } from "../workspace/ConfirmDialog";
-import { DialogFrame, useDialogKeys } from "../workspace/DialogFrame";
+import { DialogFrame } from "../workspace/DialogFrame";
 import { createPortal } from "react-dom";
 import { QuotaPanel } from "./QuotaPanel";
 import { NeedsAvatars, NeedReasons, type Attention } from "../workspace/attention";
 import { StreamSilence } from "./StreamSilence";
 import { SidebarDebug } from "./SidebarDebug";
-
-export function UsageFallback({
-  onClose,
-  failed = false,
-  retry,
-}: {
-  onClose: () => void;
-  failed?: boolean;
-  retry?: () => void;
-}) {
-  const page = useRef<HTMLDivElement>(null);
-  useDialogKeys(page, { onEscape: onClose });
-  return createPortal(
-    <div className="board-overlay" onClick={onClose}>
-      <div
-        ref={page}
-        className="board-page usage-page"
-        role="dialog"
-        aria-modal="true"
-        aria-label="Usage"
-        tabIndex={-1}
-        onClick={(event) => event.stopPropagation()}
-      >
-        <header className="bp-head no-search">
-          <span className="bp-name">Usage</span>
-          <button
-            type="button"
-            className="side-panel-btn bp-close"
-            aria-label="Close"
-            title="Close"
-            data-dialog-focus
-            onClick={onClose}
-          >
-            <Icon name="close" />
-          </button>
-        </header>
-        <div className="bp-empty">
-          <p role={failed ? "alert" : "status"}>
-            {failed
-              ? "Could not load usage. Check your connection and try again."
-              : "Loading usage…"}
-          </p>
-          {failed && (
-            <button type="button" className="btn-secondary" onClick={retry}>
-              Retry
-            </button>
-          )}
-        </div>
-      </div>
-    </div>,
-    document.body,
-  );
-}
 
 function gitTitle(git: { dirty: number; ahead: number; behind: number }): string {
   const parts: string[] = [];
