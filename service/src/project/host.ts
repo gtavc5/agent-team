@@ -58,6 +58,7 @@ export interface ProjectHost {
   // Unarchives and loads the history; false when it cannot be read.
   restoreWorkspace(workspace: Workspace): boolean;
   loadWorkspace(workspace: Workspace): boolean;
+  readFullMessage?(workspace: Workspace, messageId: string): Message | undefined;
   history: HistoryService;
   persistWorkspace(workspace: Workspace): void;
   // Right away: a shutdown drops pending debounced saves of unloaded

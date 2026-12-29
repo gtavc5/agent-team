@@ -952,6 +952,7 @@ export class WorkspaceHub {
       },
       restoreWorkspace: (w) => this.unarchiveWorkspace(w),
       loadWorkspace: (w) => this.deps.residency.load(w),
+      readFullMessage: (w, messageId) => this.deps.residency.readFullMessage(w, messageId),
       history: this.deps.residency.searchIndex,
       persistWorkspace: (w) => this.deps.residency.schedule(w.id),
       saveWorkspaceNow: (w) => this.deps.residency.flush(w.id),
@@ -1150,6 +1151,8 @@ export class WorkspaceHub {
       onDeployActivity: () => this.deps.observeDeployActivity(),
       trackCleanup: (work) => this.deps.track(work),
       ensureLoaded: (w) => this.deps.residency.load(w),
+      loadFullMessage: (w, messageId) => this.deps.residency.readFullMessage(w, messageId),
+      onMessageUnpinned: (w) => this.deps.residency.demoteCommitted(w),
       checkAssignmentEvidence: (wsId, msg) =>
         this.deps.projects().checkAssignmentEvidence(wsId, msg),
       prepareAssignment: (wsId, agentId, input) =>

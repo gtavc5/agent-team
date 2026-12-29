@@ -27,6 +27,20 @@ function* parts(m: Message, sizes?: Set<number>) {
   }
 }
 
+function hasCandidateToolResult(m: Message, sizes: Set<number>): boolean {
+  return Boolean(
+    m.events?.some(
+      (e) =>
+        e.kind === "tool_use" &&
+        !!e.toolUseId &&
+        !e.toolResultIsError &&
+        e.resultLength != null &&
+        e.resultLength > 0 &&
+        sizes.has(e.resultLength),
+    ),
+  );
+}
+
 // Search only the epoch copied into this agent's Pi branch. A later clear in
 // the parent cannot move the fork's anchor. A clear in the child severs it.
 export function historyReferences(
@@ -66,7 +80,24 @@ export function historyReferences(
     const m = all[i];
     if (m.agentId !== author) continue;
     if (isContextClearedMessage(m)) break;
-    for (const { key } of parts(m, sizes)) {
+    if (m.kind !== "agent" || m.status !== "done" || m.localCommand || isInterruptedMessage(m))
+      continue;
+    let candidate: Message | undefined = m;
+    if (m.detail === "summary") {
+      // Summary events preserve resultLength, so only candidate messages with a
+      // matching tool result length need a point-read from history.db.
+      candidate = hasCandidateToolResult(m, sizes)
+        ? host.readFullMessage?.(source, m.id)
+        : undefined;
+      if (!candidate || candidate.detail === "summary") {
+        if (m.content && sizes.has(m.content.length)) {
+          const key = historyKey(m.content);
+          if (wanted.has(key)) found.set(key, found.has(key) ? "" : `${source.id}/${m.id}/${key}`);
+        }
+        continue;
+      }
+    }
+    for (const { key } of parts(candidate, sizes)) {
       if (!wanted.has(key)) continue;
       found.set(key, found.has(key) ? "" : `${source.id}/${m.id}/${key}`);
     }
@@ -74,8 +105,17 @@ export function historyReferences(
   return Object.fromEntries([...found].filter(([, id]) => id));
 }
 
-export function readHistoryPart(w: Workspace, messageId: string, key: string) {
-  const message = w.findMessage(messageId);
+export function readHistoryPart(
+  w: Workspace,
+  messageId: string,
+  key: string,
+  readFullMessage?: (w: Workspace, id: string) => Message | undefined,
+) {
+  const resident = w.messagesLoaded ? w.findMessage(messageId) : undefined;
+  const message =
+    !w.messagesLoaded || resident?.detail === "summary"
+      ? readFullMessage?.(w, messageId)
+      : resident;
   const matches = message && [...parts(message)].filter((p) => p.key === key);
   if (matches?.length !== 1)
     throw new Error("Original reply or tool output is no longer available");

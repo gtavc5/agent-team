@@ -87,6 +87,10 @@ function makeRuntimeSnapshot(
           thinkingEvents: 0,
           otherEvents: 0,
         },
+        byDetail: {
+          summarized: { messages: 8, eventsBytes: Math.max(0, totalBytes - 3 * 1048576) },
+          full: { messages: 2, eventsBytes: 0 },
+        },
         byResidency: {
           unarchived: {
             workspaces: topWorkspaces.length,

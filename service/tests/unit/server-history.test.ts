@@ -15,6 +15,8 @@ import {
 import { createHash } from "crypto";
 import { DatabaseSync } from "node:sqlite";
 import type { Message, MessageQuote, WorkspaceState } from "../../src/workspace/types";
+import { historyKey } from "../../src/session/acp/capabilities";
+import { historyReferences, readHistoryPart } from "../../src/project/history-references";
 import { ProjectStore } from "../../src/project/store";
 
 import type { StreamEvent } from "../../src/session/types";
@@ -683,5 +685,220 @@ describe("a real server saving histories", () => {
     const ids1 = new Set((page1.hits as Array<{ messageId: string }>).map((h) => h.messageId));
     const ids2 = (page2.hits as Array<{ messageId: string }>).map((h) => h.messageId);
     expect(ids2.every((id) => !ids1.has(id))).toBe(true);
+  });
+
+  it("keeps committed histories summarized in RAM, serves point-read details without waking archives, and preserves full rows across restarts", async () => {
+    const activeToolOut = "A".repeat(4000);
+    const archivedToolOut = "B".repeat(3000);
+    const childEvents: StreamEvent[] = [{ kind: "text", content: "archived child detail" }];
+    const activeReply = msg("a-rich", "final answer", 1001, {
+      events: [
+        {
+          kind: "tool_use",
+          toolName: "Bash",
+          toolUseId: "t-active",
+          content: "**Bash**\n```bash\ncat big.log\n```",
+          toolResult: activeToolOut,
+        },
+        { kind: "thinking", content: "deep thoughts".repeat(100) },
+      ],
+    });
+    const archivedReply = msg("arch-rich", "archived answer", 900, {
+      events: [
+        {
+          kind: "tool_use",
+          toolName: "Read",
+          toolUseId: "t-arch",
+          content: "**Read**\nfile.ts",
+          toolResult: archivedToolOut,
+        },
+        {
+          kind: "subagent_start",
+          content: "",
+          subagent: {
+            taskId: "sub-arch",
+            description: "scout",
+            status: "completed",
+            events: childEvents,
+          },
+        },
+        {
+          kind: "subagent_done",
+          content: "",
+          subagent: {
+            taskId: "sub-arch",
+            description: "scout",
+            status: "completed",
+            eventCount: 1,
+          },
+        },
+      ],
+    });
+    const fixture = seed([
+      ws("ws-a", [userMsg("u-1", "hi", 1000), activeReply]),
+      ws("ws-arch", [archivedReply], 5),
+    ]);
+
+    {
+      await using server = await start(fixture);
+      const activeWs = server.live("ws-a");
+      const archivedWs = server.live("ws-arch");
+
+      // Active workspace loads committed messages as read-only summaries; archived stays unloaded.
+      const resident = activeWs.findMessage("a-rich")!;
+      expect(resident.detail).toBe("summary");
+      expect(resident.events?.[0]).toMatchObject({ resultLength: activeToolOut.length });
+      expect(resident.events?.[0]).not.toHaveProperty("toolResult");
+      expect(archivedWs.messagesLoaded).toBe(false);
+
+      // load_message_details point-reads full events from history.db without mutating summary residency.
+      server.send({ type: "load_message_details", workspaceId: "ws-a", messageId: "a-rich" });
+      const activeDetails = await server.next("message_details");
+      expect((activeDetails.events as StreamEvent[])[0].toolResult).toBe(activeToolOut);
+      expect(activeWs.findMessage("a-rich")?.detail).toBe("summary");
+
+      // Archived detail & subagent trace point-read directly without waking the archived workspace.
+      server.send({ type: "load_message_details", workspaceId: "ws-arch", messageId: "arch-rich" });
+      const archDetails = await server.next("message_details");
+      expect((archDetails.events as StreamEvent[])[0].toolResult).toBe(archivedToolOut);
+      server.send({
+        type: "load_subagent_trace",
+        requestId: 41,
+        workspaceId: "ws-arch",
+        messageId: "arch-rich",
+        taskId: "sub-arch",
+        limit: 5,
+      });
+      const archTrace = await server.next("subagent_trace_page");
+      expect(archTrace).toMatchObject({ requestId: 41, events: childEvents, totalEvents: 1 });
+      expect(archivedWs.messagesLoaded).toBe(false);
+
+      // ACP history references and readHistoryPart resolve both resident content and summarized tool outputs.
+      const host = server.server["workspaceHub"].projectHost();
+      const contentKey = historyKey("final answer");
+      const toolKey = historyKey(activeToolOut, "t-active");
+      expect(historyReferences(host, activeWs, "a-1", [contentKey, toolKey])).toEqual({
+        [contentKey]: `ws-a/a-rich/${contentKey}`,
+        [toolKey]: `ws-a/a-rich/${toolKey}`,
+      });
+      expect(
+        readHistoryPart(activeWs, "a-rich", toolKey, (w, id) => host.readFullMessage?.(w, id)),
+      ).toBe(activeToolOut);
+      expect(activeWs.findMessage("a-rich")?.detail).toBe("summary");
+
+      // Direct reference read on an unloaded archive point-reads without waking the archive.
+      const archToolKey = historyKey(archivedToolOut, "t-arch");
+      expect(
+        readHistoryPart(archivedWs, "arch-rich", archToolKey, (w, id) =>
+          host.readFullMessage?.(w, id),
+        ),
+      ).toBe(archivedToolOut);
+      expect(archivedWs.messagesLoaded).toBe(false);
+
+      // Shutdown flushAll() must never overwrite full rows on disk with resident summaries.
+      server.server["residency"].flushAll();
+    }
+
+    expect(rows(fixture.base, "ws-a").find((m) => m.id === "a-rich")?.events?.[0].toolResult).toBe(
+      activeToolOut,
+    );
+    expect(
+      rows(fixture.base, "ws-arch").find((m) => m.id === "arch-rich")?.events?.[0].toolResult,
+    ).toBe(archivedToolOut);
+  });
+
+  it("pins full events across async contextPending and hydrates before late tool_result mutations", async () => {
+    const initialOut = "original-tool-output-".repeat(20);
+    const lateOut = "updated-late-tool-output-".repeat(20);
+    const fixture = seed([
+      ws("ws-a", [
+        msg("a-old", "old reply", 900, {
+          events: [
+            {
+              kind: "tool_use",
+              toolName: "Bash",
+              toolUseId: "t-old",
+              content: "**Bash**\necho old",
+              toolResult: initialOut,
+            },
+            { kind: "thinking", content: "preserve-this-thinking" },
+          ],
+        }),
+      ]),
+    ]);
+
+    await using server = await start(fixture);
+    const workspace = server.live("ws-a");
+    const session = server.session("ws-a");
+
+    // 1. Late tool_result targeting a summarized message hydrates full events before mutating & saving.
+    expect(workspace.findMessage("a-old")?.detail).toBe("summary");
+    session.emit("event", { kind: "tool_result", toolUseId: "t-old", content: lateOut });
+    server.server["residency"].flush("ws-a");
+    expect(workspace.findMessage("a-old")?.detail).toBe("summary");
+    const savedOld = rows(fixture.base, "ws-a").find((m) => m.id === "a-old")!;
+    expect(savedOld.events?.[0].toolResult).toBe(lateOut);
+    expect(savedOld.events?.[1].content).toBe("preserve-this-thinking");
+
+    // 2. Async contextPending keeps the finished message full across flush so message_done emits full events.
+    let resolveContext!: (usage: { tokens: number; window: number } | null) => void;
+    const contextPending = new Promise<{ tokens: number; window: number } | null>((resolve) => {
+      resolveContext = resolve;
+    });
+    const beforeFrames = server.frames.length;
+    session.emit("event", { kind: "thinking", content: "full-turn-thinking" });
+    session.emit("event", {
+      kind: "tool_use",
+      toolName: "Read",
+      toolUseId: "t-live",
+      content: "**Read**\nsrc/app.ts",
+    });
+    session.emit("event", { kind: "tool_result", toolUseId: "t-live", content: "live-file-body" });
+    session.emit("event", { kind: "text_delta", content: "Done." });
+    session.emit("event", { kind: "result", content: "", context: null }, { contextPending });
+    const liveReply = workspace.messages.at(-1)!;
+    server.server["residency"].flush("ws-a");
+    // Pinned full while contextPending is still unresolved.
+    expect(workspace.findMessage(liveReply.id)?.detail).toBeUndefined();
+
+    resolveContext({ tokens: 42_000, window: 200_000 });
+    const doneFrame = await server.wait(
+      (f) =>
+        f.type === "message_done" &&
+        f.messageId === liveReply.id &&
+        (f.context as { tokens?: number } | undefined)?.tokens === 42_000,
+      beforeFrames,
+    );
+    // The follow-up message_done frame carries full events, never summarized ones.
+    const doneEvents = doneFrame.events as StreamEvent[];
+    expect(doneEvents[0].content).toBe("full-turn-thinking");
+    expect(doneEvents[1].toolResult).toBe("live-file-body");
+
+    // After flush commits the updated context, the message demotes cleanly to summary.
+    server.server["residency"].flush("ws-a");
+    expect(workspace.findMessage(liveReply.id)?.detail).toBe("summary");
+    const savedLive = rows(fixture.base, "ws-a").find((m) => m.id === liveReply.id)!;
+    expect(savedLive.context).toEqual({ tokens: 42_000, window: 200_000 });
+    expect(savedLive.events?.[1].toolResult).toBe("live-file-body");
+
+    // 3. If hydrating a known summarized owner fails during a newer turn, do not attribute the
+    // late tool_result to the active reply.
+    const residencySpy = vi
+      .spyOn(server.server["residency"], "readFullMessage")
+      .mockReturnValue(undefined);
+    try {
+      session.emit("event", { kind: "text_delta", content: "New turn reply" });
+      const newerReply = workspace.messages.at(-1)!;
+      expect(newerReply.id).not.toBe("a-old");
+      session.emit("event", {
+        kind: "tool_result",
+        toolUseId: "t-old",
+        content: "must-not-leak-into-new-turn",
+      });
+      expect(newerReply.events).toEqual([]);
+      expect(workspace.findMessage("a-old")?.detail).toBe("summary");
+    } finally {
+      residencySpy.mockRestore();
+    }
   });
 });

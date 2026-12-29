@@ -252,17 +252,22 @@ export function findMessageEvent(
 }
 
 // An earlier reply may own a call when steering or a completed turn moved on.
+// Returns `null` when a known summarized owner could not be hydrated so callers
+// stop instead of misattributing the late result to a newer turn.
 export function projectToolResult(
   messages: readonly Message[],
   event: StreamEvent,
   active?: Message,
-): Message | undefined {
+  prepareOwner?: (owner: Message) => Message | undefined,
+): Message | null | undefined {
   if (!event.toolUseId) return;
   const matches = toolCallFor(event.toolUseId);
-  const owner = active?.events?.some(matches)
+  const found = active?.events?.some(matches)
     ? active
     : findMessageEvent(messages, matches)?.message;
-  if (!owner) return;
+  if (!found) return;
+  const owner = found.detail === "summary" ? prepareOwner?.(found) : found;
+  if (!owner || owner.detail === "summary") return null;
   const projection = new StreamProjection(owner);
   projection.attachToolResult(event);
   Object.assign(owner, projection.changes());
@@ -279,7 +284,7 @@ export function projectToolProgress(
   const owner = active?.events?.some(matches)
     ? active
     : findMessageEvent(messages, matches)?.message;
-  if (!owner) return;
+  if (!owner || owner.detail === "summary") return;
   const projection = new StreamProjection(owner);
   if (!projection.attachToolProgress(event)) return;
   Object.assign(owner, projection.changes());
@@ -287,10 +292,15 @@ export function projectToolProgress(
 }
 
 // The recipient can differ from the active reply when a tool completed late.
-export function projectReplyEvent(messages: readonly Message[], msg: Message, event: StreamEvent) {
+export function projectReplyEvent(
+  messages: readonly Message[],
+  msg: Message,
+  event: StreamEvent,
+  prepareOwner?: (owner: Message) => Message | undefined,
+): { owner: Message | undefined; projected: StreamEvent } {
   if (event.kind === "tool_result" && event.toolUseId) {
-    const owner = projectToolResult(messages, event, msg);
-    if (owner) return { owner, projected: event };
+    const owner = projectToolResult(messages, event, msg, prepareOwner);
+    if (owner !== undefined) return { owner: owner ?? undefined, projected: event };
   }
   if (
     event.kind !== "text_delta" &&

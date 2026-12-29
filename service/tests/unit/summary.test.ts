@@ -218,4 +218,28 @@ describe("summarizeMessages", () => {
     expect(out.events![0].content).toBe("");
     expect(rich.events![0].content).toBe("x");
   });
+
+  it("is idempotent on resident summary messages without clobbering original lengths", () => {
+    const body = "**Bash**\n```bash\necho hi\n```";
+    const rich: Message = {
+      ...userMessage("m", "hi", 0),
+      kind: "agent",
+      events: [
+        ev("tool_use", {
+          toolName: "Bash",
+          toolUseId: "t1",
+          content: body,
+          toolResult: "r".repeat(2500),
+        }),
+        ev("thinking", { content: "t".repeat(900) }),
+        ev("error", { content: "e".repeat(750) }),
+      ],
+    };
+    const once = summarizeMessages([rich])[0];
+    const twice = summarizeMessages([once])[0];
+    expect(twice).toEqual(once);
+    expect(twice.events![0]).toMatchObject({ bodyLength: body.length, resultLength: 2500 });
+    expect(twice.events![1]).toMatchObject({ contentLength: 900 });
+    expect(twice.events![2]).toMatchObject({ contentLength: 750 });
+  });
 });

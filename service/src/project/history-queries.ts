@@ -14,7 +14,7 @@ import {
   type SqlValue,
 } from "../workspace/history-index";
 import type { HistoryService } from "../workspace/history-service";
-import { isInterruptedMessage } from "../workspace/types";
+import { isInterruptedMessage, type Message } from "../workspace/types";
 import { originLabel, type Workspace } from "../workspace/workspace";
 import { issueSummary } from "./issue-board";
 import type { IssueStore } from "./issues";
@@ -38,6 +38,7 @@ interface ProjectQueryDeps {
     asidesOf?(parentWorkspaceId: string): Iterable<Workspace>;
     workspace(id: string): Workspace | undefined;
     loadWorkspace(workspace: Workspace): boolean;
+    readFullMessage?(workspace: Workspace, messageId: string): Message | undefined;
     history: HistoryService;
     quotaState?(): QuotaState;
   };
@@ -291,8 +292,11 @@ export function projectQueries(deps: ProjectQueryDeps): QueryTools {
         if (!session || !message || !key || extra.length)
           throw new Error("Invalid history reference");
         const w = restrictToProject ? await allowedSession(caller, session) : readable(session);
-        if (!host.loadWorkspace(w)) throw new Error("Session cannot be loaded");
-        const all = readHistoryPart(w, message, key).split("\n");
+        if (!host.readFullMessage && !host.loadWorkspace(w))
+          throw new Error("Session cannot be loaded");
+        const all = readHistoryPart(w, message, key, (ws, id) =>
+          host.readFullMessage?.(ws, id),
+        ).split("\n");
         const lines = all.slice(from - 1, from - 1 + count);
         if (lines.length && fromChar) lines[0] = lines[0].slice(fromChar);
         return formatEntryPage(

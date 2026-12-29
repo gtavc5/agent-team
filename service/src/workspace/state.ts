@@ -10,6 +10,8 @@ import {
 } from "../storage/layout";
 import { readBounded } from "../storage/regular";
 import { HistoryDb } from "./history-db";
+import { clearLiveTiming, normalizeEvents } from "./stream-projection";
+import { canSummarizeResidentMessage, summarizeResidentMessage } from "./summary";
 import type { Message, WorkspaceState } from "./types";
 
 const workspaceIdPattern = /^[a-zA-Z0-9_-]+$/;
@@ -61,8 +63,40 @@ export function saveWorkspace(
 
 // Throws when the history cannot be read: an empty list would be saved
 // over it.
-export function loadWorkspaceMessages(baseDir: string, workspaceId: string): Message[] {
-  return historyOf(baseDir).load(workspaceId);
+export function loadWorkspaceMessages(
+  baseDir: string,
+  workspaceId: string,
+  mapMessage?: (message: Message) => Message,
+): Message[] {
+  return historyOf(baseDir).load(workspaceId, mapMessage);
+}
+
+export function loadWorkspaceMessage(
+  baseDir: string,
+  workspaceId: string,
+  messageId: string,
+): Message | undefined {
+  return historyOf(baseDir).loadMessage(workspaceId, messageId);
+}
+
+export function prepareLoadedMessage(
+  msg: Message & { queuedPrompt?: string },
+  activeTasks: ReadonlyMap<string, ReadonlySet<string>>,
+  pinnedIds?: ReadonlySet<string>,
+): Message {
+  if (
+    msg.detail === "summary" ||
+    !msg.events?.length ||
+    (msg.status !== "done" && msg.status !== "error" && msg.status !== "outcome_unknown") ||
+    msg.steering !== undefined ||
+    msg.queuedPrompt !== undefined ||
+    pinnedIds?.has(msg.id)
+  ) {
+    return msg;
+  }
+  clearLiveTiming(msg);
+  normalizeEvents(msg.events, activeTasks.get(msg.agentId ?? ""));
+  return canSummarizeResidentMessage(msg, pinnedIds) ? summarizeResidentMessage(msg) : msg;
 }
 
 // The history first: a stop in between leaves a workspace to delete again,
@@ -210,7 +244,11 @@ export function* readWorkspaceMetadata(
   }
 }
 
-export function loadAll(baseDir: string, onUnavailable?: Unavailable): WorkspaceState[] {
+export function loadAll(
+  baseDir: string,
+  onUnavailable?: Unavailable,
+  options?: { summarize?: boolean },
+): WorkspaceState[] {
   const results: WorkspaceState[] = [];
   const layout = yaatLayout(baseDir);
   for (const ws of indexedStates(baseDir, onUnavailable)) {
@@ -226,7 +264,22 @@ export function loadAll(baseDir: string, onUnavailable?: Unavailable): Workspace
     // Archived and sealed histories stay on disk until opened.
     if (ws.archivedAt == null && !ws.sealed) {
       try {
-        ws.messages = loadWorkspaceMessages(baseDir, ws.id);
+        if (options?.summarize) {
+          const activeTasks = new Map<string, ReadonlySet<string>>(
+            ws.agents.map((agent) => [
+              agent.id,
+              new Set(agent.session.asyncTasks?.map((task) => task.taskId)),
+            ]),
+          );
+          const pinnedIds = new Set(
+            ws.agents.flatMap((agent) => agent.pendingTurnFailures?.map((f) => f.replyId) ?? []),
+          );
+          ws.messages = loadWorkspaceMessages(baseDir, ws.id, (msg) =>
+            prepareLoadedMessage(msg, activeTasks, pinnedIds),
+          );
+        } else {
+          ws.messages = loadWorkspaceMessages(baseDir, ws.id);
+        }
       } catch (error) {
         // Left unloaded, so nothing saves an empty history over it.
         console.error(`[state] ${ws.id}: history unreadable`, error);

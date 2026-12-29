@@ -98,6 +98,42 @@ function createFixture() {
         },
       ],
     },
+    {
+      id: "m3",
+      kind: "agent",
+      agentId: "a1",
+      content: "b".repeat(120),
+      timestamp: 1002,
+      status: "streaming",
+      events: [
+        {
+          kind: "tool_use",
+          content: "x".repeat(600),
+          toolName: "Bash",
+          toolUseId: "t2",
+          toolResult: "r".repeat(1200),
+        },
+        {
+          kind: "thinking",
+          content: "k".repeat(400),
+        },
+        {
+          kind: "subagent_done",
+          content: "",
+          subagent: {
+            taskId: "sub-2",
+            description: "scout",
+            summary: "s".repeat(500),
+            status: "completed",
+            events: [{ kind: "text", content: "n".repeat(700) }],
+          },
+        },
+        {
+          kind: "notice",
+          content: "z".repeat(100),
+        },
+      ],
+    },
   ]);
 
   const openedArchive = new Workspace(
@@ -170,13 +206,21 @@ describe("runtime memory diagnostics", () => {
       loadedArchived: 1,
       unloadedArchived: 1,
     });
-    expect(report.runtime.historyDbCache).toEqual({ sessions: 1, entries: 2 });
+    expect(report.runtime.historyDbCache).toEqual({ sessions: 1, entries: 3 });
 
-    expect(report.messages.totalMessages).toBe(3);
-    expect(report.messages.messagesWithEvents).toBe(1);
-    expect(report.messages.eventCount).toBe(4);
+    expect(report.messages.totalMessages).toBe(4);
+    expect(report.messages.messagesWithEvents).toBe(2);
+    expect(report.messages.eventCount).toBe(8);
     expect(report.messages.byResidency.unarchived.workspaces).toBe(1);
     expect(report.messages.byResidency.archived.workspaces).toBe(1);
+    // Committed done message m2 was demoted to summary while streaming m3 stays full.
+    expect(activeLead.findMessage("m2")?.detail).toBe("summary");
+    expect(activeLead.findMessage("m3")?.detail).toBeUndefined();
+    expect(report.messages.byDetail.summarized.messages).toBe(1);
+    expect(report.messages.byDetail.full.messages).toBe(1);
+    expect(report.messages.byDetail.full.eventsBytes).toBeGreaterThan(
+      report.messages.byDetail.summarized.eventsBytes,
+    );
 
     const b = report.messages.estimatedBytes;
     expect(b.toolEvents).toBeGreaterThan(1800);
@@ -193,9 +237,9 @@ describe("runtime memory diagnostics", () => {
       name: "yaat · lead",
       archived: false,
       role: "lead",
-      messages: 2,
-      messagesWithEvents: 1,
-      eventCount: 4,
+      messages: 3,
+      messagesWithEvents: 2,
+      eventCount: 8,
     });
 
     const full = await collectMemoryDiagnostics(
@@ -206,7 +250,8 @@ describe("runtime memory diagnostics", () => {
 
     const text = formatMemoryReport(full);
     expect(text).toContain("YAAT Runtime Memory Diagnostics");
-    expect(text).toContain("historyDbCache: 1 sessions, 2 hashes");
+    expect(text).toContain("historyDbCache: 1 sessions, 3 hashes");
+    expect(text).toContain("detail: summary ");
     expect(text).toContain("yaat · lead");
   });
 

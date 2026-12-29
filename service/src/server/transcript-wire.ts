@@ -224,17 +224,17 @@ export class TranscriptWire {
 
   reply(msg: TranscriptRequest, workspace: Workspace | undefined): ServerWsMessage | undefined {
     if (msg.type === "load_subagent_trace") {
-      const message =
-        workspace && this.residency.load(workspace)
-          ? workspace.findMessage(msg.messageId)
-          : undefined;
+      const message = workspace
+        ? this.residency.readFullMessage(workspace, msg.messageId)
+        : undefined;
       return readTracePage(msg.requestId, message?.events, msg.taskId, msg);
     }
-    if (!workspace || !this.residency.load(workspace)) return;
+    if (!workspace) return;
     if (msg.type === "load_message_details") {
-      const message = workspace.findMessage(msg.messageId);
+      const message = this.residency.readFullMessage(workspace, msg.messageId);
       return message && messageDetailsFrame(workspace.id, message);
     }
+    if (!this.residency.load(workspace)) return;
     const frame = workspaceMessagesFrame(workspace, msg.before, msg.limit, undefined, {
       after: msg.after,
       around: msg.around,

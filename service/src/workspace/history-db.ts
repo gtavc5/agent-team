@@ -95,38 +95,67 @@ export class HistoryDb {
     );
   }
 
+  private parseMessageRow(id: string, body: string | Uint8Array): Message {
+    const message: unknown = JSON.parse(decodeMessageBody(body));
+    if (
+      !isRecord(message) ||
+      message.id !== id ||
+      (message.agentId !== null && typeof message.agentId !== "string") ||
+      typeof message.content !== "string" ||
+      !Number.isFinite(message.timestamp) ||
+      typeof message.status !== "string" ||
+      !messageStatuses.has(message.status) ||
+      (message.kind != null &&
+        (typeof message.kind !== "string" || !messageKinds.has(message.kind)))
+    ) {
+      throw new Error(`Invalid history message: ${id}`);
+    }
+    const row = message as unknown as Message;
+    restoreActivity(row.events);
+    return row;
+  }
+
   // Throws when a row cannot be parsed: an empty list would be saved over it.
-  load(session: string): Message[] {
-    const rows = this.db
-      .prepare("select id, body, hash, seq from messages where session = ? order by seq")
-      .all(session) as Array<{ id: string; body: string | Uint8Array; hash: string; seq: number }>;
-    const messages = rows.map((r) => {
-      const message: unknown = JSON.parse(decodeMessageBody(r.body));
-      if (
-        !isRecord(message) ||
-        message.id !== r.id ||
-        (message.agentId !== null && typeof message.agentId !== "string") ||
-        typeof message.content !== "string" ||
-        !Number.isFinite(message.timestamp) ||
-        typeof message.status !== "string" ||
-        !messageStatuses.has(message.status) ||
-        (message.kind != null &&
-          (typeof message.kind !== "string" || !messageKinds.has(message.kind)))
-      ) {
-        throw new Error(`Invalid history message: ${r.id}`);
-      }
-      const row = message as unknown as Message;
-      restoreActivity(row.events);
-      return row;
-    });
-    this.written.set(session, new Map(messages.map((m, i) => [m.id, rows[i].hash])));
-    this.nextSeq.set(session, rows.length ? rows[rows.length - 1].seq + 1 : 0);
+  // Streams rows one by one so optional on-load summarization avoids retaining
+  // all compressed blobs and full event trees simultaneously.
+  load(session: string, mapMessage?: (message: Message) => Message): Message[] {
+    const stmt = this.db.prepare(
+      "select id, body, hash, seq from messages where session = ? order by seq",
+    );
+    const messages: Message[] = [];
+    const written = new Map<string, string>();
+    let lastSeq = -1;
+    for (const r of stmt.iterate(session) as Iterable<{
+      id: string;
+      body: string | Uint8Array;
+      hash: string;
+      seq: number;
+    }>) {
+      const row = this.parseMessageRow(r.id, r.body);
+      written.set(row.id, r.hash);
+      lastSeq = r.seq;
+      messages.push(mapMessage ? mapMessage(row) : row);
+    }
+    this.written.set(session, written);
+    this.nextSeq.set(session, lastSeq >= 0 ? lastSeq + 1 : 0);
     return messages;
+  }
+
+  loadMessage(session: string, id: string): Message | undefined {
+    const row = this.db
+      .prepare("select id, body from messages where session = ? and id = ?")
+      .get(session, id) as { id: string; body: string | Uint8Array } | undefined;
+    return row ? this.parseMessageRow(row.id, row.body) : undefined;
+  }
+
+  hasWritten(session: string, id: string): boolean {
+    return this.writtenOf(session).has(id);
   }
 
   // Writes the messages in `changed` (every one, compared by content, for
   // "all"), the new ones, and drops the ones no longer listed. True when
-  // anything was written.
+  // anything was written. Read-only summary messages are never written back
+  // over full rows on disk; callers must hydrate before mutating.
   save(session: string, messages: Message[], changed: ReadonlySet<string> | "all"): boolean {
     const written = this.writtenOf(session);
     let seq = this.nextSeq.get(session) ?? 0;
@@ -142,6 +171,15 @@ export class HistoryDb {
     try {
       for (const m of messages) {
         const had = written.get(m.id);
+        if (m.detail === "summary") {
+          if (had === undefined) {
+            throw new Error(`Refusing to persist summary-only message: ${m.id}`);
+          }
+          if (changed !== "all" && changed.has(m.id)) {
+            throw new Error(`Refusing to overwrite full message with summary: ${m.id}`);
+          }
+          continue;
+        }
         if (had !== undefined && changed !== "all" && !changed.has(m.id)) continue;
         const body = JSON.stringify(m);
         const hash = createHash("sha1").update(body).digest("base64");

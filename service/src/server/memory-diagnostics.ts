@@ -107,6 +107,10 @@ export interface MemoryDiagnosticsReport {
     messagesWithEvents: number;
     eventCount: number;
     estimatedBytes: MessageByteBreakdown;
+    byDetail: {
+      summarized: { messages: number; eventsBytes: number };
+      full: { messages: number; eventsBytes: number };
+    };
     byResidency: {
       unarchived: { workspaces: number; messages: number; estimatedBytes: number };
       archived: { workspaces: number; messages: number; estimatedBytes: number };
@@ -182,7 +186,14 @@ function addBreakdown(target: MessageByteBreakdown, delta: MessageByteBreakdown)
   target.otherEvents += delta.otherEvents;
 }
 
-function measureMessage(message: Message, into: MessageByteBreakdown): number {
+function measureMessage(
+  message: Message,
+  into: MessageByteBreakdown,
+  byDetail?: {
+    summarized: { messages: number; eventsBytes: number };
+    full: { messages: number; eventsBytes: number };
+  },
+): number {
   const contentBytes = message.content ? Buffer.byteLength(message.content) : 0;
   let shellBytes = 2;
   const record = message as unknown as Record<string, unknown>;
@@ -211,6 +222,11 @@ function measureMessage(message: Message, into: MessageByteBreakdown): number {
       else if (ev.kind === "thinking") thinkingEvents += bytes;
       else otherEvents += bytes;
     }
+    if (byDetail) {
+      const bucket = message.detail === "summary" ? byDetail.summarized : byDetail.full;
+      bucket.messages++;
+      bucket.eventsBytes += eventsBytes;
+    }
   }
   into.shell += shellBytes;
   into.content += contentBytes;
@@ -227,13 +243,19 @@ function truncateName(name: string): string {
   return name.length > 80 ? `${name.slice(0, 77)}...` : name;
 }
 
-function summarizeWorkspace(workspace: Workspace): WorkspaceMemorySummary {
+function summarizeWorkspace(
+  workspace: Workspace,
+  byDetail: {
+    summarized: { messages: number; eventsBytes: number };
+    full: { messages: number; eventsBytes: number };
+  },
+): WorkspaceMemorySummary {
   const estimatedBytes = emptyBreakdown();
   const list = workspace.getMessages();
   let messagesWithEvents = 0;
   let eventCount = 0;
   for (let i = 0; i < list.length; i++) {
-    const count = measureMessage(list[i], estimatedBytes);
+    const count = measureMessage(list[i], estimatedBytes, byDetail);
     if (count > 0) {
       messagesWithEvents++;
       eventCount += count;
@@ -286,6 +308,10 @@ export async function collectMemoryDiagnostics(
   let totalMessages = 0;
   let totalMessagesWithEvents = 0;
   let totalEventCount = 0;
+  const byDetail = {
+    summarized: { messages: 0, eventsBytes: 0 },
+    full: { messages: 0, eventsBytes: 0 },
+  };
   const unarchivedBucket = { workspaces: 0, messages: 0, estimatedBytes: 0 };
   const archivedBucket = { workspaces: 0, messages: 0, estimatedBytes: 0 };
   const loadedSummaries: WorkspaceMemorySummary[] = [];
@@ -299,7 +325,7 @@ export async function collectMemoryDiagnostics(
       if (ws.isArchived) unloadedArchived++;
       continue;
     }
-    const summary = summarizeWorkspace(ws);
+    const summary = summarizeWorkspace(ws, byDetail);
     loadedSummaries.push(summary);
     addBreakdown(totalBytes, summary.estimatedBytes);
     totalMessages += summary.messages;
@@ -378,6 +404,7 @@ export async function collectMemoryDiagnostics(
       messagesWithEvents: totalMessagesWithEvents,
       eventCount: totalEventCount,
       estimatedBytes: totalBytes,
+      byDetail,
       byResidency: {
         unarchived: unarchivedBucket,
         archived: archivedBucket,
@@ -503,6 +530,7 @@ export function formatMemoryReport(report: MemoryDiagnosticsReport): string {
     `    shell:    ${mb(b.shell)} (${pct(b.shell, b.total)})`,
     `    content:  ${mb(b.content)} (${pct(b.content, b.total)})`,
     `    events:   ${mb(b.events)} (${pct(b.events, b.total)}) [tool ${mb(b.toolEvents)}, subagent ${mb(b.subagentEvents)}, thinking ${mb(b.thinkingEvents)}, other ${mb(b.otherEvents)}]`,
+    `      detail: summary ${mb(messages.byDetail.summarized.eventsBytes)} (${messages.byDetail.summarized.messages} msgs) | full ${mb(messages.byDetail.full.eventsBytes)} (${messages.byDetail.full.messages} msgs)`,
   ];
   if (messages.topWorkspaces.length) {
     lines.push("", `Top ${messages.topWorkspaces.length} Resident Workspaces:`);

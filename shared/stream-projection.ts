@@ -105,7 +105,7 @@ export function attachToolProgress<E extends StreamEvent>(events: readonly E[], 
   const index = events.findIndex(toolCallFor(progress.toolUseId));
   if (index < 0) return;
   const call = events[index];
-  if (call.toolResult != null) return;
+  if (call.toolResult != null || call.resultLength != null) return;
   if (call.liveOutput === progress.content) return;
   return { index, event: { ...call, liveOutput: progress.content } };
 }
