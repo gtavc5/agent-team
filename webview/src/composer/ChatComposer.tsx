@@ -575,12 +575,7 @@ export const ChatComposer = memo(function ChatComposer({
   };
 
   const ghost = !activeCmd && !mentionAgents.length ? route?.suggestion : undefined;
-  const chip = ghost ?? (route?.locked ? targetAgent : null);
-  const chipAction = ghost
-    ? `Switch to ${ghost.name} (Tab)`
-    : chip
-      ? `Remove recipient ${chip.name}`
-      : undefined;
+  const chipAction = ghost ? `Switch to ${ghost.name} (Tab)` : undefined;
   const dismissRecipient = () =>
     setDismissed({ draft: draftTarget, quote: quotedMsg, annotations });
   const toggleRecipient = () => {
@@ -1297,19 +1292,19 @@ export const ChatComposer = memo(function ChatComposer({
               onSelectTarget={(id) => draftTarget && handleSelectTarget(draftTarget, id)}
             />
           )}
-          {chip && (
+          {ghost && (
             <button
               type="button"
-              className={`recipient-chip${ghost ? " ghost" : ""}`}
+              className="recipient-chip ghost"
               title={chipAction}
               aria-label={chipAction}
               onMouseDown={(e) => e.preventDefault()}
               onClick={toggleRecipient}
             >
-              {ghost && <Icon name="arrowLeft" />}
-              <AgentAvatar agent={chip} size={18} inline />
-              <span className="clip">{chip.name}</span>
-              {ghost ? <kbd>Tab</kbd> : <Icon name="close" />}
+              <Icon name="arrowLeft" />
+              <AgentAvatar agent={ghost} size={18} inline />
+              <span className="clip">{ghost.name}</span>
+              <kbd>Tab</kbd>
             </button>
           )}
           <textarea

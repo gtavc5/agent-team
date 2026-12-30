@@ -278,17 +278,18 @@ it("keeps the inline recipient and busy composer controls usable at phone width"
   mountSocketApp(ws.id, initFrame([ws]));
   const input = get<HTMLTextAreaElement>(".chat-input");
   await userEvent.type(input, "@Per{Tab}hello");
-  const chip = button("Remove recipient Perseus");
-  await expect.element(chip).toBeVisible();
-  await expect.element(chip.getByText("Perseus")).toBeVisible();
+  // The locked recipient is shown by the send-target selector; the composer no
+  // longer renders a second recipient chip for it.
+  expect(get(".recipient-chip")).toBeNull();
+  const target = button("Send target: Perseus (click to switch)");
+  await expect.element(target).toBeVisible();
   const center = (el: Element) =>
     el.getBoundingClientRect().top + el.getBoundingClientRect().height / 2;
-  expect(Math.abs(center(chip.element()) - center(input))).toBeLessThan(2);
+  expect(Math.abs(center(target.element()) - center(input))).toBeLessThan(2);
   await themedViewport(360, 800, "dark");
-  await expect.element(chip.getByText("Perseus")).not.toBeVisible();
   const row = get(".input-row");
   for (const el of [
-    chip.element(),
+    target.element(),
     input,
     get(".btn-pick-toggle"),
     button("Voice input").element(),
@@ -306,7 +307,8 @@ it("keeps the inline recipient and busy composer controls usable at phone width"
   await page.elementLocator(input).fill("Review this plan");
   expect(input.value).toBe("Review this plan");
   expect(input.scrollHeight).toBe(input.clientHeight);
-  await chip.click();
+  await target.click();
+  get(".target-select-option").click();
   await expect.element(button("Send")).toBeEnabled();
 });
 
