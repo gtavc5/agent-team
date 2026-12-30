@@ -87,7 +87,7 @@ body[data-motion-off] {
   padding-block: 5px calc(var(--float-inset) + env(safe-area-inset-bottom, 0px));
 }
 .chat-lane > .input-area {
-  margin: -4px 10px 10px;
+  margin: 6px 10px 10px;
 }
 .ws-report-btn {
   anchor-name: --report-trigger;
@@ -350,12 +350,12 @@ body[data-motion-off] {
   }
   &.agent-status-busy {
     background: var(--accent);
-    animation: var(--motion-animation, pulse) 1.5s infinite;
+    animation: var(--idle-animation, pulse) 1.5s infinite;
   }
   &.agent-status-waiting {
     background: transparent;
     box-shadow: var(--waiting-ring);
-    animation: var(--motion-animation, pulse) 1.5s infinite;
+    animation: var(--idle-animation, pulse) 1.5s infinite;
   }
 }
 .chat-meta-zone {
@@ -484,7 +484,7 @@ body[data-motion-off] {
 }
 .pr-checks-pending {
   background: var(--warning);
-  animation: var(--motion-animation, pulse) 1.5s infinite;
+  animation: var(--idle-animation, pulse) 1.5s infinite;
 }
 .pr-checks-unknown {
   flex-shrink: 0;
@@ -511,7 +511,8 @@ body[data-motion-off] {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.archived-banner {
+.archived-banner,
+.perf-notice {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -540,6 +541,38 @@ body[data-motion-off] {
       border-color: var(--focus-ring);
     }
   }
+}
+.perf-notice {
+  position: relative;
+  flex: none;
+  align-self: center;
+  max-width: calc(100% - 16px);
+  margin-bottom: 6px;
+  padding: 3px 5px 3px 12px;
+  border-radius: 20px;
+  & .btn-inline {
+    min-height: var(--hit-row);
+    border-radius: inherit;
+    @media (max-width: 768px), (max-height: 500px) {
+      position: relative;
+      min-height: 32px;
+      &::after {
+        content: "";
+        position: absolute;
+        inset: -6px 0;
+      }
+    }
+  }
+}
+/* The search and jump controls normally float at the same top edge.
+   Reserve their own row while Restore is present, including at phone widths. */
+.perf-notice ~ :is(.search-stepper, .jump-loading-pill) {
+  position: relative;
+  inset: auto;
+  transform: none;
+  order: -1;
+  align-self: center;
+  margin-top: var(--space-2);
 }
 .empty-state {
   flex: 1;
@@ -776,7 +809,8 @@ body[data-motion-off] {
       display: none;
     }
   }
-  .archived-banner {
+  .archived-banner,
+  .perf-notice {
     font-size: var(--fs-meta);
   }
   .mobile-menu-btn {
@@ -813,7 +847,7 @@ body[data-motion-off] {
     }
   }
   .chat-lane > .input-area {
-    margin: -4px 6px 6px;
+    margin: 6px;
   }
 }
 

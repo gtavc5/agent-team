@@ -84,8 +84,12 @@
   overflow-y: auto;
   overflow-x: hidden;
   scrollbar-gutter: stable;
-  padding: 4px 0 16px;
-  mask-image: linear-gradient(transparent, black 10px, black calc(100% - 20px), transparent);
+  padding: 4px 0 6px;
+  /* Clip scroll paints locally without a full-size alpha mask. Only the
+     scroller gets a stacking context, leaving the glass behind it static. */
+  contain: paint;
+  border-start-start-radius: calc(var(--island-radius) - 1px);
+  border-start-end-radius: calc(var(--island-radius) - 1px);
   display: flex;
   flex-direction: column;
 }
@@ -278,7 +282,7 @@
   height: 6px;
   border-radius: 50%;
   background: var(--accent);
-  animation: var(--motion-animation, pulse) 1s infinite;
+  animation: var(--idle-animation, pulse) 1s infinite;
   flex-shrink: 0;
   align-self: center;
 }

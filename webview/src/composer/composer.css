@@ -913,8 +913,8 @@
   border: 1px solid var(--island-border);
   border-radius: var(--composer-radius);
   box-shadow: var(--island-shadow);
+  /* The lane already blurs the wallpaper underneath this inset surface. */
   background: var(--island-strong);
-  backdrop-filter: var(--glass-filter);
   transition:
     border-color var(--motion-fast) var(--ease-out),
     box-shadow var(--motion-fast) var(--ease-out);

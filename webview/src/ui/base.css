@@ -245,6 +245,31 @@ body[data-wallpaper] {
   }
 }
 
+/* Keep the saved image and glass choice mounted. An explicit peek can
+   still show the original image without turning the filters back on. */
+body[data-perf-degraded] {
+  --glass-filter: none;
+  --overlay-filter: none;
+  --island-bg: var(--bg-primary);
+  --island-strong: var(--bg-primary);
+  --chrome-bg: var(--bg-secondary);
+  --overlay-fill: var(--bg-elevated);
+  --idle-animation: none;
+  &:not([data-peek]) {
+    background-image: none;
+  }
+  &::before {
+    content: none;
+  }
+  /* Scrims also use literal blur values outside the glass tokens. */
+  & :is(.sidebar-overlay, .palette-overlay, .sheet-scrim) {
+    backdrop-filter: none !important;
+  }
+  & .toast {
+    background: var(--overlay-fill);
+  }
+}
+
 @media (max-width: 768px), (max-height: 500px) {
   :root {
     --island-radius: 16px;
@@ -268,6 +293,7 @@ body[data-wallpaper] {
     --motion-std: 0ms;
     --motion-slow: 0ms;
     --motion-animation: none;
+    --idle-animation: none;
   }
 }
 

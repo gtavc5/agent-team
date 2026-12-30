@@ -119,7 +119,7 @@
 .turn-track .turn-preview {
   position: absolute;
 }
-body[data-wallpaper] .time-machine .turn-preview {
+body[data-wallpaper]:not([data-perf-degraded]) .time-machine .turn-preview {
   background: color-mix(in srgb, var(--glass-color) 80%, transparent);
 }
 .time-machine .turn-position {

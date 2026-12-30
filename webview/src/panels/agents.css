@@ -122,12 +122,12 @@
   background: var(--text-muted);
   &.ss-working {
     background: var(--accent);
-    animation: var(--motion-animation, pulse) 1.5s infinite;
+    animation: var(--idle-animation, pulse) 1.5s infinite;
   }
   &.ss-waiting {
     background: transparent;
     box-shadow: var(--waiting-ring);
-    animation: var(--motion-animation, pulse) 1.5s infinite;
+    animation: var(--idle-animation, pulse) 1.5s infinite;
   }
 }
 .ap-session-name {
@@ -420,7 +420,7 @@
     height: 6px;
     border-radius: 50%;
     background: var(--accent);
-    animation: var(--motion-animation, pulse) 1.5s infinite;
+    animation: var(--idle-animation, pulse) 1.5s infinite;
   }
 }
 @container (max-width: 40ch) {

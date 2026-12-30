@@ -248,6 +248,27 @@ function agentsPanelSessions(
   return scopeSessions(active, workspaces, overview ? project : undefined);
 }
 
+const loadPerformanceNotice = () => import("./PerformanceNotice");
+function subscribeWallpaper(sync: () => void) {
+  const observer = new MutationObserver(sync);
+  observer.observe(document.body, { attributeFilter: ["data-wallpaper"] });
+  return () => observer.disconnect();
+}
+
+function WallpaperMonitor({ scroller }: { scroller: RefObject<HTMLDivElement | null> }) {
+  const enabled = useSyncExternalStore(subscribeWallpaper, () =>
+    document.body.hasAttribute("data-wallpaper"),
+  );
+  return enabled ? (
+    <LazyOverlay
+      loader={loadPerformanceNotice}
+      properties={{ scroller }}
+      loading={null}
+      error={() => null}
+    />
+  ) : null;
+}
+
 const loadAgentsPanel = () =>
   import("../panels/AgentsPanel").then(({ AgentsPanel }) => ({ default: AgentsPanel }));
 
@@ -1359,6 +1380,7 @@ export const WorkspaceView = memo(function WorkspaceView({
                 }}
               >
                 <div ref={chatLaneRef} className="chat-lane">
+                  <WallpaperMonitor scroller={messagesContainerRef} />
                   <div
                     className="messages"
                     data-transcript-scroller

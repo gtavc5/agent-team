@@ -84,6 +84,7 @@ export const domains = {
   reader: [
     /\/(chat|viewport|documents|media)\/|history|transcript|\/RawTextPanel\.tsx$/i,
     browser("chat-step-skip"),
+    browser("perf-degrade"),
     markdownImages,
     boardFiles,
     e2e("journey-mermaid"),
