@@ -62,7 +62,6 @@ export function setupProjects(onSaveNow?: WorkspaceCallbacks["onSaveNow"]) {
         manager.recovery.terminal(event.workspace, event.agentId, event.reply, event.interrupted);
       else if (event.type === "lead_stop") {
         manager.recovery.stop(event.workspace, event.agentId);
-        manager.userStopped(event.workspace);
       } else if (event.type === "agent_idle")
         manager.workerIdle(workspaces.get(event.workspaceId)!);
       else if (event.type === "agent_state" && event.state === "idle")
@@ -122,6 +121,7 @@ export function setupProjects(onSaveNow?: WorkspaceCallbacks["onSaveNow"]) {
       void frames.push({
         type: "workspace_updated",
         id: w.id,
+        ...(w.reviewAssignments && { reviewAssignments: w.reviewAssignments }),
         ...(manager.awaitsUser(w) && { awaitsUser: true }),
       }),
     broadcast: (m) => void frames.push(m as Record<string, unknown>),

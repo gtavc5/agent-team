@@ -55,6 +55,7 @@ export const domains = {
   sidebar: [
     /\/sidebar\/|SidebarPane|\/quota\/|\/workspace\/attention\.tsx|\/palette\/CommandPalette\.tsx/,
     browser("work-attention"),
+    browser("review-controls"),
     browser("sidebar-project-actions"),
     demo,
     telemetryBrowser,
@@ -73,7 +74,15 @@ export const domains = {
     "webview/tests/multi-select.test.tsx",
     e2e("journey-memory"),
   ],
-  board: [/\/project\//, browser("board-page"), demo, markdownImages, boardFiles, pageLoading],
+  board: [
+    /\/project\//,
+    browser("board-page"),
+    browser("review-report"),
+    demo,
+    markdownImages,
+    boardFiles,
+    pageLoading,
+  ],
   usage: [/usage/i, "service/tests/unit/usage-sqlite-snapshot.test.ts", pageLoading],
   memory: [
     /\/memory\//i,
@@ -85,6 +94,7 @@ export const domains = {
     /\/(chat|viewport|documents|media)\/|history|transcript|\/RawTextPanel\.tsx$/i,
     browser("chat-step-skip"),
     browser("perf-degrade"),
+    browser("review-report"),
     markdownImages,
     boardFiles,
     e2e("journey-mermaid"),

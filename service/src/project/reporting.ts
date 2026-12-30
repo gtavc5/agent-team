@@ -1,7 +1,14 @@
+import { isDeepStrictEqual } from "node:util";
 import { randomUUID } from "node:crypto";
 import { stripInterruptedReplyMarker } from "../../../shared/aside";
-import { gitReviewSnapshot, type GitReviewSnapshotResult } from "../repo/git";
-import type { Assignment, Message, MessageOrigin, ReviewStatus } from "../workspace/types";
+import { gitReviewSnapshot, reviewCandidate, type GitReviewSnapshotResult } from "../repo/git";
+import type {
+  Assignment,
+  Message,
+  MessageOrigin,
+  ReviewBinding,
+  WorkspaceInfo,
+} from "../workspace/types";
 import type { Workspace } from "../workspace/workspace";
 import type { ProjectBoard } from "./board";
 import type { ProjectCommitLock } from "./commit-lock";
@@ -20,6 +27,7 @@ import {
 import {
   applyWorkAction,
   describeWork,
+  isInspection,
   outstandingAssignments,
   resolveFinish,
   reviewableReports,
@@ -70,11 +78,6 @@ export interface ProjectReportingDeps {
     authorReport: ReportJournalEntry,
     evidenceReport: ReportJournalEntry,
   ): "applied" | "pending" | "skipped";
-  gitReviewSnapshot?: (
-    cwd: string,
-    previousHeadSha?: string,
-    previousBaseSha?: string,
-  ) => Promise<GitReviewSnapshotResult>;
 }
 
 export class ProjectReporting {
@@ -170,56 +173,60 @@ export class ProjectReporting {
     const journal = this.journals.get(id);
     if (!journal) return;
     const reviewable = reviewableReports(this.deps.board, id, journal);
-    const pending = new Set(reviewable.map((r) => r.workerId));
-    const activeByWorker = new Map<string, ReviewStatus>();
-    const cancelledByWorker = new Map<string, ReviewStatus>();
-    const entries = journal.list();
-    const actions = journal.workActions();
-    for (const entry of entries) {
-      const route = entry.reviewRoute;
-      if (!route || route.role !== "author") continue;
-      const reviewerName =
-        this.deps.host.workspace(route.binding.sessionId)?.name ?? route.binding.sessionId;
-      if (entry.leadDelivery.state === "held_for_review") {
-        activeByWorker.set(entry.workerWsId, {
-          state: "active",
-          round: route.round,
-          maxRounds: route.binding.maxRounds,
-          reviewerName,
-        });
-      } else if (route.cancelledReason === "user_stop") {
-        const hasBoardItems = !!(
-          entry.assignment?.taskIds.length || entry.assignment?.issueIds.length
-        );
-        const stillOpen = hasBoardItems
-          ? reviewable.some((r) => r.reportId === entry.reportId)
-          : !entries.some((e) => e.workerWsId === entry.workerWsId && e.seq > entry.seq) &&
-            !actions.some(
-              (a) =>
-                a.workerWsId === entry.workerWsId &&
-                (a.seq ?? 0) > entry.seq &&
-                a.state !== "skipped",
-            );
-        if (stillOpen) {
-          cancelledByWorker.set(entry.workerWsId, {
-            state: "cancelled",
-            round: route.round,
-            maxRounds: route.binding.maxRounds,
-            reviewerName,
-          });
-        }
-      }
-    }
+    const lead = this.leadOf(id);
+    const held = journal.list().filter(isHeldAuthorReport);
     for (const w of this.workers(id)) {
-      const unreported = !!w.projectLink?.unreported;
-      const reviewStatus = unreported
-        ? undefined
-        : (activeByWorker.get(w.id) ?? cancelledByWorker.get(w.id));
-      const review = !unreported && !activeByWorker.has(w.id) && pending.has(w.id);
-      if (review === w.pendingLeadReview && sameReviewStatus(reviewStatus, w.reviewStatus))
+      const visible = lead && !w.projectLink?.unreported && !w.aside;
+      const pending = visible
+        ? reviewable
+            .filter((r) => r.workerId === w.id)
+            .map(({ reportId, taskIds, issueIds }) => ({ reportId, taskIds, issueIds }))
+        : [];
+      const assignments: NonNullable<WorkspaceInfo["reviewAssignments"]> = [];
+      if (visible && !w.isArchived) {
+        const add = (a: Assignment, review?: ReviewBinding, round?: number, reportId?: string) => {
+          const row = w.findMessage(a.assignmentId);
+          assignments.push({
+            assignmentId: a.assignmentId,
+            title: describeWork(a) || oneLine(row?.content ?? w.name, 100),
+            queued: !reportId && row?.status !== "done",
+            reportId,
+            round,
+            review: review && {
+              sessionId: review.sessionId,
+              mode: review.mode,
+              maxRounds: review.maxRounds,
+            },
+          });
+        };
+        for (const r of held)
+          if (r.workerWsId === w.id && r.assignment)
+            add(r.assignment, r.reviewRoute.binding, r.reviewRoute.round, r.reportId);
+        for (const a of outstandingAssignments(w, lead.id, journal, true))
+          add(a, a.review, a.reviewRound);
+      }
+      const active = assignments.find((a) => a.review);
+      const binding = active?.review;
+      const reviewStatus: WorkspaceInfo["reviewStatus"] = binding
+        ? {
+            state: "active",
+            round: active?.round ?? 0,
+            maxRounds: binding.maxRounds,
+            mode: binding.mode,
+            reviewerName: this.deps.host.workspace(binding.sessionId)?.name ?? binding.sessionId,
+          }
+        : undefined;
+      if (
+        w.pendingLeadReview === !!pending.length &&
+        isDeepStrictEqual(w.reviewStatus, reviewStatus) &&
+        isDeepStrictEqual(w.reviewAssignments ?? [], assignments) &&
+        isDeepStrictEqual(w.pendingReviewItems ?? [], pending)
+      )
         continue;
-      w.pendingLeadReview = review;
+      w.pendingLeadReview = !!pending.length;
       w.reviewStatus = reviewStatus;
+      w.reviewAssignments = assignments.length ? assignments : undefined;
+      w.pendingReviewItems = pending.length ? pending : undefined;
       this.deps.host.workspaceChanged(w);
     }
   }
@@ -276,7 +283,7 @@ export class ProjectReporting {
       const owed = w
         .lastDelivered()
         .some((d) => fromLead(asked(messages, d.input), lead) && !d.answered);
-      if (!owed && !w.pendingTurnFailures().length) continue;
+      if (!owed && !w.pendingTurnFailures().length && !supersededSilentReviews(w).length) continue;
       this.settleAfter(w, delay);
       delay += this.deps.startSpacingMs;
     }
@@ -358,7 +365,7 @@ export class ProjectReporting {
             w.markAnswered(inputId);
             committed = true;
             if (input.assignment?.reviewRoute) {
-              this.cancelReviewLoopsLocked(id, w.id, "reviewer_failed");
+              this.releaseFailedCommission(id, input, "reviewer_failed");
             }
           }
           w.clearTurnFailure(replyId);
@@ -380,6 +387,20 @@ export class ProjectReporting {
       return;
     const messages = w.getMessages();
     const task = taskOf(messages);
+    const silent = supersededSilentReviews(w);
+    if (silent.length) {
+      const released = await this.deps.commitLock.run(id, () => {
+        if (!stillQuiet()) return false;
+        let changed = false;
+        for (const input of silent) {
+          if (fromLead(input, lead) && this.releaseFailedCommission(id, input, "reviewer_silent"))
+            changed = true;
+        }
+        return changed;
+      });
+      if (released) await this.drainInbox(id);
+      if (!stillQuiet()) return;
+    }
     for (const { input: got, replies, stopped, answered, since } of w.lastDelivered()) {
       const input = asked(messages, got);
       if (!fromLead(input, lead) || answered) continue;
@@ -413,7 +434,12 @@ export class ProjectReporting {
       w.markAnswered(got.id);
       this.deps.host.persistWorkspace(w);
       if (input.assignment?.reviewRoute) {
-        await this.cancelReviewLoops(w, "reviewer_silent");
+        if (
+          await this.deps.commitLock.run(id, () =>
+            this.releaseFailedCommission(id, input, "reviewer_silent"),
+          )
+        )
+          await this.drainInbox(id);
       }
     }
   }
@@ -453,11 +479,16 @@ export class ProjectReporting {
     );
   }
 
-  markAnswered(w: Workspace): void {
+  markAnswered(w: Workspace, preserveCommissions = false): void {
     // Lead Stop and loss of reporting rights retire delivered work, including
     // assignments followed by supplemental messages. Keep queued user input.
     for (const m of w.messages) {
-      if (m.assignment && !m.assignment.stopped && m.status === "done") {
+      if (
+        m.assignment &&
+        !m.assignment.stopped &&
+        m.status === "done" &&
+        !(preserveCommissions && m.assignment.reviewRoute)
+      ) {
         m.assignment.stopped = true;
         w.touch([m.id]);
       }
@@ -469,8 +500,13 @@ export class ProjectReporting {
   // What the lead said that has not run yet (a task still waiting for its
   // start slot, follow-ups queued behind a turn or steered into it unread),
   // and the panel's word to carry on.
-  dropQueuedFromLead(w: Workspace, evenSteered = true): void {
-    const queued = w.messages.filter((m) => m.status === "queued" && isLeadInput(m));
+  dropQueuedFromLead(w: Workspace, evenSteered = true, preserveCommissions = false): void {
+    const queued = w.messages.filter(
+      (m) =>
+        m.status === "queued" &&
+        isLeadInput(m) &&
+        !(preserveCommissions && m.assignment?.reviewRoute),
+    );
     for (const m of queued) {
       if (w.cancelQueued(m.id, evenSteered ? true : "unclaimed")) {
         this.deps.host.broadcast({
@@ -483,80 +519,180 @@ export class ProjectReporting {
     }
   }
 
-  // Permanently cancels active host-routed review loops involving `sessionId`
-  // (whether currently held for review, before R1, or mid-rework) and returns
-  // any held report to ordinary Lead review. Runs under commitLock.
-  cancelReviewLoopsLocked(
-    id: string,
-    sessionId: string,
-    reason:
-      | "user_stop"
-      | "author_progress"
-      | "lead_intervention"
-      | "reviewer_failed"
-      | "reviewer_silent"
-      | "session_unavailable",
-  ): boolean {
+  private removeCommission(route: ReviewRouteMeta) {
+    const reviewer = this.deps.host.workspace(route.binding.sessionId);
+    if (!reviewer || !route.inspectInputId) return;
+    if (reviewer.cancelQueued(route.inspectInputId, "unclaimed")) {
+      this.deps.host.broadcast({
+        type: "message_removed",
+        workspaceId: reviewer.id,
+        messageId: route.inspectInputId,
+        queued: reviewer.hasQueuedInput,
+      });
+    }
+  }
+
+  private releaseFailedCommission(id: string, input: Message, reason: string) {
+    const target = input.assignment?.reviewRoute;
+    const report = target && this.journal(id).getByReportId(target.reportId);
+    if (!isHeldAuthorReport(report) || report.reviewRoute.inspectInputId !== input.id) return false;
+    this.releaseReview(id, report, reason);
+    return true;
+  }
+
+  private releaseReview(id: string, entry: HeldAuthorReport, reason: string) {
+    const route = entry.reviewRoute;
+    // Persist the transition before removing the old input. A crash can
+    // leave stale work on the reviewer but cannot strand the author.
+    this.journal(id).releaseHeldReport(entry.reportId, {
+      cancelledReason: reason,
+      leadDigest: `Review ended at round ${route.round}/${route.binding.maxRounds} (${reason}). Returned to Lead review.`,
+    });
+    this.removeCommission(route);
+  }
+
+  // Only loss of the session affects every binding naming it. A failed
+  // turn, user Stop or an ordinary message says nothing about other work.
+  sessionUnavailableLocked(id: string, sessionId: string) {
     for (const member of this.workers(id)) {
       if (!member.messagesLoaded && !this.deps.host.loadWorkspace(member)) continue;
       let touched = false;
       for (const m of member.messages) {
-        const binding = m.assignment?.review;
-        if (!binding || m.assignment?.reviewCancelled || m.assignment?.stopped) continue;
-        if (member.id !== sessionId && binding.sessionId !== sessionId) continue;
-        m.assignment!.reviewCancelled = reason;
+        if (!m.assignment?.review || m.assignment.stopped || m.workerInput?.finished) continue;
+        if (member.id !== sessionId && m.assignment.review.sessionId !== sessionId) continue;
+        delete m.assignment.review;
         member.touch([m.id]);
         touched = true;
       }
       if (touched) this.deps.host.persistWorkspace(member);
     }
-    const journal = this.journal(id);
-    let released = false;
-    for (const entry of journal.list()) {
-      if (!isHeldAuthorReport(entry)) continue;
-      const route = entry.reviewRoute;
-      if (entry.workerWsId !== sessionId && route.binding.sessionId !== sessionId) continue;
-      // Persist cancellation before removing the queued reviewer input so a
-      // crash between the two never strands the author report held without input.
-      journal.releaseHeldReport(entry.reportId, {
-        cancelledReason: reason,
-        leadDigest: cancelDigest(reason, route.round, route.binding.maxRounds),
-      });
-      if (route.inspectInputId) {
-        const reviewer = this.deps.host.workspace(route.binding.sessionId);
-        if (reviewer?.cancelQueued(route.inspectInputId, "unclaimed")) {
-          this.deps.host.broadcast({
-            type: "message_removed",
-            workspaceId: reviewer.id,
-            messageId: route.inspectInputId,
-            queued: reviewer.hasQueuedInput,
-          });
-        }
-      }
-      released = true;
+    for (const entry of this.journal(id).list()) {
+      if (
+        isHeldAuthorReport(entry) &&
+        (entry.workerWsId === sessionId || entry.reviewRoute.binding.sessionId === sessionId)
+      )
+        this.releaseReview(id, entry, "session_unavailable");
     }
-    if (released) this.refreshReviews(id);
-    return released;
+    this.refreshReviews(id);
   }
 
-  async cancelReviewLoops(
-    w: Workspace,
-    reason: "user_stop" | "lead_intervention" | "reviewer_silent" | "session_unavailable",
-  ): Promise<void> {
-    const link = w.projectLink;
-    if (!link || link.role !== "worker") return;
-    const id = link.projectId;
-    const project = this.deps.store.get(id);
-    if (!project || project.status !== "active") return;
-    const released = await this.deps.commitLock.run(id, () => {
-      if (this.deps.store.get(id)?.status !== "active") return false;
-      return this.cancelReviewLoopsLocked(id, w.id, reason);
+  async sessionUnavailable(id: string, sessionId: string) {
+    await this.deps.commitLock.run(id, () => {
+      if (this.deps.store.get(id)?.status === "active")
+        this.sessionUnavailableLocked(id, sessionId);
     });
-    if (released && this.deps.leadOnline(this.deps.store.require(id))) {
-      await this.drainInbox(id).catch((error) =>
-        console.error(`[projects] ${id}: cancelled review drain failed`, error),
-      );
+    if (this.deps.store.get(id)?.status === "active") await this.drainInbox(id);
+  }
+
+  async editReview(
+    id: string,
+    sid: string,
+    assignmentId: string,
+    reportId: string | undefined,
+    resolve: () => ReviewBinding | undefined,
+  ) {
+    const binding = resolve();
+    const journal = this.journal(id);
+    const before = reportId ? journal.getByReportId(reportId) : undefined;
+    let git = before?.reviewRoute?.git;
+    if (binding?.mode === "code_blind" && isHeldAuthorReport(before) && !git) {
+      const candidate = before.reviewRoute.candidate;
+      if (!candidate) throw new Error("Submitted Git candidate unavailable for Code Blind");
+      const snapshot = await gitReviewSnapshot(candidate, undefined, before.assignment?.startSha);
+      if (!snapshot.ok) throw new Error(snapshot.error);
+      git = snapshot;
     }
+    await this.deps.commitLock.run(id, () => {
+      this.deps.assertDispatchAllowed();
+      this.deps.requireActive(id);
+      resolve();
+      const worker = this.deps.host.workspace(sid);
+      const lead = this.leadOf(id);
+      if (
+        !worker ||
+        worker.aside ||
+        worker.projectLink?.projectId !== id ||
+        worker.projectLink.role !== "worker" ||
+        worker.projectLink.unreported ||
+        worker.isArchived ||
+        !lead ||
+        !this.deps.host.loadWorkspace(worker)
+      )
+        throw new Error("Worker unavailable");
+      const input = worker.findMessage(assignmentId);
+      if (!input?.assignment || isInspection(input.assignment, journal))
+        throw new Error("Select an implementation assignment");
+      if (reportId !== undefined) {
+        const entry = journal.getByReportId(reportId);
+        if (
+          !isHeldAuthorReport(entry) ||
+          entry.workerWsId !== sid ||
+          entry.assignment?.assignmentId !== assignmentId ||
+          entry.reviewRoute !== before?.reviewRoute
+        )
+          throw new Error("Review changed or closed");
+        if (
+          journal
+            .list()
+            .some(
+              (r) =>
+                r.reviewRoute?.targetReportId === reportId &&
+                r.leadDelivery.state === "held_for_review",
+            )
+        )
+          throw new Error("Verdict settlement pending");
+        const route = entry.reviewRoute;
+        if (binding) {
+          if (binding.maxRounds < route.round)
+            throw new Error("max_rounds is below the current round");
+          if (
+            route.binding.sessionId === binding.sessionId &&
+            route.binding.mode === binding.mode &&
+            route.binding.maxRounds === binding.maxRounds
+          )
+            return;
+          journal.updateReviewRoute(reportId, {
+            binding,
+            inspectInputId: undefined,
+            commissionId: randomUUID(),
+            git: binding.mode === "code_blind" ? git : undefined,
+          });
+          this.removeCommission(route);
+        } else this.releaseReview(id, entry, "released");
+      } else {
+        const assignment = input.assignment;
+        if (
+          !outstandingAssignments(worker, lead.id, journal, true).some(
+            (a) => a.assignmentId === assignmentId,
+          )
+        )
+          throw new Error("Assignment closed or submitted. Select a held report_id.");
+        if (binding?.mode === "code_blind" && !assignment.startSha && !assignment.review?.baseSha)
+          throw new Error("Original Git range unavailable at assignment start");
+        if (binding && binding.maxRounds <= (assignment.reviewRound ?? 0))
+          throw new Error("max_rounds must include the next round");
+        const previous = assignment.review;
+        assignment.startSha ??= previous?.baseSha;
+        assignment.review = binding;
+        worker.touch([input.id]);
+        try {
+          this.deps.host.saveWorkspaceNow(worker);
+        } catch (error) {
+          assignment.review = previous;
+          worker.touch([input.id]);
+          throw error;
+        }
+      }
+      this.refreshReviews(id);
+    });
+    if (reportId) {
+      await this.drainInbox(id);
+      if (binding && !isHeldAuthorReport(journal.getByReportId(reportId)))
+        return "Review was not routed. Report released to Lead.";
+    }
+    return binding
+      ? `Review bound to ${binding.sessionId} (${binding.mode}, max ${binding.maxRounds} rounds).`
+      : "Review released.";
   }
 
   mirrorReportDelivery(
@@ -598,22 +734,33 @@ export class ProjectReporting {
     const current = [...inputs].reverse().find((m) => m.workerInput?.agentId === actor);
     const receivedAt = Date.now();
     const stamp = final && finish.context ? await this.deps.stamp(id, w.id) : undefined;
-    // Capture Git snapshot outside commitLock when finishing a code_blind assignment.
+    // Capture outside the project lock. Recheck assignment identity when
+    // committing so a concurrent edit cannot attach another job's range.
     let gitSnapshot: GitReviewSnapshotResult | undefined;
+    let candidate: ReviewRouteMeta["candidate"];
+    let capturedId: string | undefined;
     if (final && owner) {
       const journal = this.journal(id);
-      const candidates = outstandingAssignments(w, owner.workspaceId, journal).filter(
+      const matches = outstandingAssignments(w, owner.workspaceId, journal).filter(
         (a) =>
-          (finish.assignmentId === undefined || a.assignmentId === finish.assignmentId) &&
-          a.review?.mode === "code_blind" &&
-          !a.reviewCancelled,
+          a.review &&
+          (finish.assignmentId === undefined || finish.assignmentId === a.assignmentId) &&
+          (finish.objectiveId === undefined || finish.objectiveId === a.objectiveId) &&
+          finish.taskIds?.every((t) => a.taskIds.includes(t)) !== false &&
+          finish.issueIds?.every((t) => a.issueIds.includes(t)) !== false,
       );
-      if (candidates.length === 1) {
-        const prior = reviewChain(journal, candidates[0]);
-        const prevGit = prior.at(-1)?.reviewRoute?.git;
-        const baseSha = prevGit?.baseSha ?? candidates[0].review?.baseSha;
-        const capture = this.deps.gitReviewSnapshot ?? gitReviewSnapshot;
-        gitSnapshot = await capture(w.cwd, prevGit?.headSha, baseSha);
+      if (matches.length === 1) {
+        const [a] = matches;
+        capturedId = a.assignmentId;
+        candidate = await reviewCandidate(w.cwd);
+        if (a.review?.mode === "code_blind") {
+          const prev = reviewChain(journal, a).at(-1)?.reviewRoute?.git;
+          gitSnapshot = await gitReviewSnapshot(
+            candidate,
+            prev?.headSha,
+            prev?.baseSha ?? a.startSha ?? a.review.baseSha,
+          );
+        }
       }
     }
     const {
@@ -652,11 +799,19 @@ export class ProjectReporting {
           reportId: duplicate.reportId,
         };
       }
-      if (!final) {
-        this.cancelReviewLoopsLocked(id, w.id, "author_progress");
-      }
       const reportId = randomUUID();
       const currentScope = current?.workerInput && w.findMessage(current.workerInput.scopeId);
+      // Never default a late, unqualified verdict to a different live job.
+      const commission = (finish.assignmentId ? w.findMessage(finish.assignmentId) : currentScope)
+        ?.assignment;
+      if (finish.verdict && commission?.reviewRoute) {
+        const target = journal.getByReportId(commission.reviewRoute.reportId);
+        if (
+          !isHeldAuthorReport(target) ||
+          target.reviewRoute.inspectInputId !== commission.assignmentId
+        )
+          throw new Error("No active commission for this verdict");
+      }
       const delivery = final
         ? resolveFinish(
             w,
@@ -684,30 +839,23 @@ export class ProjectReporting {
           );
         }
         const target = journal.getByReportId(assignment.reviewRoute.reportId);
-        if (isHeldAuthorReport(target)) {
-          initialDelivery = "held_for_review";
-          reviewRoute = {
-            role: "reviewer",
-            binding: target.reviewRoute.binding,
-            round: assignment.reviewRoute.round,
-            targetReportId: target.reportId,
-            verdict: finish.verdict,
-          };
-        } else {
-          reviewRoute = {
-            role: "reviewer",
-            binding: {
-              sessionId: w.id,
-              mode: assignment.reviewRoute.mode,
-              maxRounds: assignment.reviewRoute.maxRounds,
-            },
-            round: assignment.reviewRoute.round,
-            targetReportId: assignment.reviewRoute.reportId,
-            verdict: finish.verdict,
-            leadDigest: CLOSED_REVIEW_DIGEST,
-          };
-        }
-      } else if (final && assignment?.review && !assignment.reviewCancelled) {
+        if (
+          !isHeldAuthorReport(target) ||
+          target.reviewRoute.inspectInputId !== assignment.assignmentId ||
+          target.reviewRoute.binding.sessionId !== w.id
+        )
+          throw new Error("No active commission for this verdict");
+        initialDelivery = "held_for_review";
+        reviewRoute = {
+          role: "reviewer",
+          binding: target.reviewRoute.binding,
+          round: assignment.reviewRoute.round,
+          targetReportId: target.reportId,
+          verdict: finish.verdict,
+        };
+      } else if (final && assignment?.review) {
+        if (capturedId !== assignment.assignmentId)
+          throw new Error("Review binding changed during submission. Retry finish_task.");
         if (assignment.review.mode === "code_blind") {
           if (!gitSnapshot) {
             throw new Error(
@@ -722,19 +870,21 @@ export class ProjectReporting {
           role: "author",
           binding: assignment.review,
           round,
-          ...(gitSnapshot?.ok && {
-            git: {
-              cwd: gitSnapshot.cwd,
-              baseSha: gitSnapshot.baseSha,
-              headSha: gitSnapshot.headSha,
-              ...(gitSnapshot.previousHeadSha && {
-                previousHeadSha: gitSnapshot.previousHeadSha,
-              }),
-              ...(gitSnapshot.rebased && { rebased: true }),
-              ...(gitSnapshot.diffStat && { diffStat: gitSnapshot.diffStat }),
-              ...(gitSnapshot.diffExcerpt && { diffExcerpt: gitSnapshot.diffExcerpt }),
-            },
-          }),
+          candidate,
+          ...(assignment.review.mode === "code_blind" &&
+            gitSnapshot?.ok && {
+              git: {
+                cwd: gitSnapshot.cwd,
+                baseSha: gitSnapshot.baseSha,
+                headSha: gitSnapshot.headSha,
+                ...(gitSnapshot.previousHeadSha && {
+                  previousHeadSha: gitSnapshot.previousHeadSha,
+                }),
+                ...(gitSnapshot.rebased && { rebased: true }),
+                ...(gitSnapshot.diffStat && { diffStat: gitSnapshot.diffStat }),
+                ...(gitSnapshot.diffExcerpt && { diffExcerpt: gitSnapshot.diffExcerpt }),
+              },
+            }),
         };
       }
       const scope = assignment?.assignmentId ?? current?.workerInput?.scopeId;
@@ -960,13 +1110,18 @@ export class ProjectReporting {
       const authorReport = route.targetReportId
         ? journal.getByReportId(route.targetReportId)
         : undefined;
-      if (!isHeldAuthorReport(authorReport)) {
+      if (
+        !isHeldAuthorReport(authorReport) ||
+        entry.assignment?.assignmentId !== authorReport.reviewRoute.inspectInputId ||
+        authorReport.reviewRoute.binding.sessionId !== entry.workerWsId
+      ) {
         journal.releaseHeldReport(entry.reportId, { leadDigest: CLOSED_REVIEW_DIGEST });
         continue;
       }
       const releaseWithDigest = (outcome: ReviewOutcome, note?: string) => {
         journal.completeReviewRound(entry.reportId, authorReport.reportId, {
           kind: "release",
+          accepted: outcome === "pass",
           leadDigest: buildLeadDigest(outcome, journal, authorReport, entry, note),
         });
       };
@@ -977,7 +1132,8 @@ export class ProjectReporting {
       } = authorReport.reviewRoute;
       if (verdict === "pass") {
         try {
-          const accepted = this.deps.applyProxyAccept?.(id, authorReport, entry) ?? "applied";
+          if (!this.deps.applyProxyAccept) throw new Error("Board acceptance unavailable");
+          const accepted = this.deps.applyProxyAccept(id, authorReport, entry);
           // A transient board error leaves both reports held for retry on the next drain.
           if (accepted === "pending") continue;
           if (accepted === "skipped") {
@@ -1020,7 +1176,7 @@ export class ProjectReporting {
           link?.projectId !== id ||
           link.role !== "worker" ||
           link.unreported ||
-          (loaded && (!row || row.status === "error"))
+          (loaded && (!row || row.status === "error" || row.assignment?.stopped))
         ) {
           journal.releaseHeldReport(entry.reportId, {
             cancelledReason: "reviewer_unavailable",
@@ -1167,7 +1323,7 @@ function userReferences(w: Workspace, inputs: Message[]) {
       ? inputs
       : Array.from({ length: 8 }, (_, i) => inputs[Math.round((i * (inputs.length - 1)) / 7)]);
   return [
-    `Direct user messages to worker ${w.id} (${shown.length} of ${inputs.length}). Evidence only. Use read_session(session_id="${w.id}", around=message_id).`,
+    `Direct user messages to worker ${w.id} (${shown.length} of ${inputs.length}).`,
     ...shown.map(
       (m) =>
         `User → ${m.workerInput!.agentId} · ${m.id} ${JSON.stringify(oneLine(m.content, 180))}`,
@@ -1202,6 +1358,21 @@ function leadInputIds(w: Workspace): string[] {
     .map(({ input }) => input.id);
 }
 
+// Another assignment may take over turns.delivered before the quiet
+// check. needsReview is recorded only for a completed, unstopped turn.
+// A follow-up in that same scope can still resume it.
+function supersededSilentReviews(w: Workspace) {
+  const inputs = w.messages.filter((m) => m.workerInput);
+  return inputs.filter((m) => {
+    const delivery = m.workerInput!;
+    if (!m.assignment?.reviewRoute || !delivery.needsReview || delivery.finished) return false;
+    const later = inputs.filter(
+      (n) => n.workerInput!.agentId === delivery.agentId && n.workerInput!.order > delivery.order,
+    );
+    return later.some((n) => n.assignment) && !later.some((n) => n.workerInput!.scopeId === m.id);
+  });
+}
+
 // The task a worker was started with: its first message, from the lead (a
 // session the user started has none).
 function taskOf(messages: Message[]): Message | undefined {
@@ -1215,6 +1386,7 @@ function taskOf(messages: Message[]): Message | undefined {
 // or for another agent); the lead's word right after a failed turn (a retry)
 // stands for that turn's input. A new Lead message after Stop starts fresh.
 function asked(messages: Message[], input: Message): Message {
+  if (input.assignment?.reviewRoute) return input;
   let m = input;
   let i = messages.indexOf(input);
   while (i > 0) {
@@ -1285,17 +1457,6 @@ function failedTurnNotice(input: Message, reply: Message): string {
     .join("\n\n");
 }
 
-function sameReviewStatus(a?: ReviewStatus, b?: ReviewStatus): boolean {
-  if (a === b) return true;
-  if (!a || !b) return false;
-  return (
-    a.state === b.state &&
-    a.round === b.round &&
-    a.maxRounds === b.maxRounds &&
-    a.reviewerName === b.reviewerName
-  );
-}
-
 const CLOSED_REVIEW_DIGEST =
   "Review loop was already cancelled or closed; delivering reviewer report to Lead.";
 type ReviewOutcome = "pass" | "escalate" | "budget_exhausted";
@@ -1324,22 +1485,6 @@ function reviewChain(
     ref = prev.assignment?.reviewedReportId;
   }
   return chain.reverse();
-}
-
-function cancelDigest(reason: string, round: number, maxRounds: number): string {
-  switch (reason) {
-    case "user_stop":
-      return `Review loop cancelled at round ${round}/${maxRounds} — user stepped in. Returned to Lead review; leave the session alone until the user finishes or asks you to act.`;
-    case "author_progress":
-      return `Review loop cancelled at round ${round}/${maxRounds} — author sent report_progress requiring Lead judgment. Returned to Lead review.`;
-    case "lead_intervention":
-      return `Review loop cancelled at round ${round}/${maxRounds} — Lead intervened directly. Returned to Lead review.`;
-    case "reviewer_failed":
-    case "reviewer_silent":
-      return `Review loop cancelled at round ${round}/${maxRounds} — reviewer turn ended without a verdict. Returned to Lead review.`;
-    default:
-      return `Review loop cancelled at round ${round}/${maxRounds} (${reason}). Returned to Lead review.`;
-  }
 }
 
 function buildLeadDigest(
@@ -1384,21 +1529,27 @@ function reviewRouteAck(entry: ReportJournalEntry, host: ProjectHost): string | 
       const name = host.workspace(route.binding.sessionId)?.name ?? route.binding.sessionId;
       return `Submitted for host review (round ${route.round}/${route.binding.maxRounds} by "${name}").`;
     }
+    if (route.resolvedInternally)
+      return `Rework requested in round ${route.round}/${route.binding.maxRounds}.`;
     if (route.cancelledReason === "reviewer_unavailable") {
       return `Reported to the lead (review fallback: reviewer ${route.binding.sessionId} unavailable).`;
     }
     return undefined;
   }
-  if (route.role === "reviewer") {
-    const v = route.verdict ?? "escalate";
-    if (route.resolvedInternally) {
-      return v === "pass"
-        ? `Recorded review verdict: pass (round ${route.round}/${route.binding.maxRounds}); accepted and reported to Lead.`
-        : v === "rework" && route.round < route.binding.maxRounds
-          ? `Recorded review verdict: rework (round ${route.round}/${route.binding.maxRounds}); returned directly to author.`
-          : `Recorded review verdict: ${v} (round ${route.round}/${route.binding.maxRounds}); escalated to Lead.`;
-    }
-    return `Recorded review verdict (${v}) and reported to the lead.`;
+  const verdict = `Recorded review verdict: ${route.verdict} (round ${route.round}/${route.binding.maxRounds})`;
+  switch (route.settlement) {
+    case "accepted":
+      return verdict + "; accepted and reported to Lead.";
+    case "returned":
+      return verdict + "; returned directly to author.";
+    case "escalated":
+      return verdict + "; escalated to Lead.";
+    default:
+      return (
+        verdict +
+        (entry.leadDelivery.state === "held_for_review"
+          ? "; settlement pending."
+          : "; no active commission.")
+      );
   }
-  return undefined;
 }

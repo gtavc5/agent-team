@@ -2,6 +2,7 @@ import { createContext, useContext, useEffect, useState } from "react";
 import type { WorkActivity, WorkLink } from "../../../shared/workspace-types";
 import type { Project } from "../domain/client";
 import type { SessionInfo } from "./board";
+import { ReportReader } from "../chat/ReportReader";
 import { Icon } from "../ui/Icon";
 
 export const WorkContext = createContext<{
@@ -52,7 +53,9 @@ const labels = {
 };
 
 export function describeActivity(item: WorkActivity) {
-  const status = item.links[0]?.state;
+  const source = item.links[0];
+  const status =
+    source?.state === "unavailable" && source.journalProjectId ? undefined : source?.state;
   if (item.skipped) return verbs[item.kind] + " · Not applied";
   return (
     verbs[item.kind] +
@@ -66,6 +69,29 @@ export function SourceLink({ link }: { link: WorkLink }) {
   const { open } = useContext(WorkContext)!;
   const { workspaceId, messageId } = link;
   const label = labels[link.kind];
+  if (link.journalProjectId && link.reportId) {
+    const jump = messageId ? "Open receipt" : "Open session";
+    return (
+      <ReportReader
+        projectId={link.journalProjectId}
+        reportId={link.reportId}
+        label={label}
+        showAuthor
+      >
+        {workspaceId && (
+          <button
+            type="button"
+            className="btn-inline icon-btn bp-source"
+            title={jump}
+            aria-label={`${jump} · ${label}`}
+            onClick={() => open(workspaceId, messageId)}
+          >
+            <Icon name="external" />
+          </button>
+        )}
+      </ReportReader>
+    );
+  }
   if (!workspaceId || !messageId)
     return (
       <span className="bp-none">

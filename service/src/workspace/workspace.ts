@@ -220,6 +220,8 @@ export class Workspace {
   projectedAttention = { pendingDecision: false, needsReview: false };
   pendingLeadReview = false;
   reviewStatus?: import("../../../shared/workspace-types").ReviewStatus;
+  reviewAssignments?: import("../../../shared/workspace-types").WireWorkspaceInfo["reviewAssignments"];
+  pendingReviewItems?: import("../../../shared/workspace-types").WireWorkspaceInfo["pendingReviewItems"];
   // False once the history has been unloaded (archived workspace). Every
   // path that touches `messages` must call ensureLoaded via the server first.
   messagesLoaded = true;

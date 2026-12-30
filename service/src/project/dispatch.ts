@@ -23,6 +23,7 @@ import { WorkContext } from "./work-context";
 import {
   applyWorkAction,
   describeWork,
+  isInspection,
   planAssignment,
   planVerdict,
   reviewableReports,
@@ -66,7 +67,7 @@ export interface ProjectDispatchDeps {
   requireActive(id: string): Project;
   onQueuedMessage(w: Workspace): void;
   onStopWorker(w: Workspace): void;
-  onLeadIntervention?(projectId: string, sessionId: string): void;
+  onSessionUnavailable?(projectId: string, sessionId: string): void;
 }
 
 interface ScheduledTimer {
@@ -366,10 +367,9 @@ export class ProjectDispatch {
     return w;
   }
 
-  private resolveReviewBinding(
+  resolveReviewBinding(
     projectId: string,
     workerId: string | undefined,
-    cwd: string,
     args: ReviewDispatchArgs & { inspectReportId?: string },
   ): ReviewBinding | undefined {
     if (args.reviewSessionId === undefined) {
@@ -382,12 +382,11 @@ export class ProjectDispatch {
     this.managed(projectId, args.reviewSessionId);
     if (workerId !== undefined && args.reviewSessionId === workerId)
       throw new Error("review_session_id must be a different worker session");
-    const mode = args.reviewMode ?? "code_blind";
+    const mode = args.reviewMode ?? "report_challenge";
     const maxRounds = args.maxRounds ?? (mode === "code_blind" ? 2 : 4);
     if (!Number.isInteger(maxRounds) || maxRounds < 1 || maxRounds > 10)
       throw new Error("max_rounds must be an integer between 1 and 10");
-    const baseSha = mode === "code_blind" ? gitHeadFullSync(cwd) : undefined;
-    return { sessionId: args.reviewSessionId, mode, maxRounds, ...(baseSha && { baseSha }) };
+    return { sessionId: args.reviewSessionId, mode, maxRounds };
   }
 
   startSession(projectId: string, a: StartSessionArgs, callId: string = randomUUID()): string {
@@ -435,7 +434,7 @@ export class ProjectDispatch {
       taskIds: a.taskId === undefined ? a.taskIds : [a.taskId],
     });
     if (a.inspectReportId !== undefined) this.context.resolve(projectId, a.inspectReportId);
-    const review = this.resolveReviewBinding(projectId, undefined, cwd, a);
+    const review = this.resolveReviewBinding(projectId, undefined, a);
     // A named preset's effort prevails over the project default; a model
     // override with a preset does not implicitly inherit the project's effort.
     // A legacy effort-qualified ACP model supplies its implied effort when no
@@ -513,7 +512,19 @@ export class ProjectDispatch {
         : status === "error"
           ? "rejected"
           : (status ?? "cancelled or unavailable");
-    return `Already recorded ${action} for ${w.id} ${saved.reportId ?? ""} (${describeWork(saved)}). ${delivery}. Board: ${state}.`;
+    return `Already recorded ${action} for ${w.id} ${saved.reportId ?? ""} (${describeWork(saved)}). ${delivery}. Board: ${state}.${this.remainingReview(id, saved)}`;
+  }
+
+  private remainingReview(id: string, action: WorkAction) {
+    if (action.action !== "accept") return "";
+    const [rest] = reviewableReports(
+      this.deps.board,
+      id,
+      this.deps.journal(id),
+      action.workerWsId,
+      action.reportId,
+    );
+    return rest ? ` Still pending Lead review: ${describeWork(rest)}.` : "";
   }
 
   private dispatchWork(
@@ -521,7 +532,11 @@ export class ProjectDispatch {
     w: Workspace,
     action: WorkAction,
     text?: string,
-    extra?: { reviewRoute?: ReviewRouteContext; reviewRound?: number; leadIntervention?: boolean },
+    extra?: {
+      reviewRoute?: ReviewRouteContext;
+      reviewRound?: number;
+      reviewProxy?: Assignment["reviewProxy"];
+    },
   ) {
     const { inputId, objectiveId, taskIds, issueIds, reportId } = action;
     if (inputId) {
@@ -542,7 +557,13 @@ export class ProjectDispatch {
           reviewedReportId: reportId,
           inspectReportId: action.inspectReportId,
           evidenceReportId: action.evidenceReportId,
+          startSha: action.inspectReportId
+            ? undefined
+            : action.reportId
+              ? journal.getByReportId(action.reportId)?.assignment?.startSha
+              : gitHeadFullSync(w.cwd),
           review: action.review,
+          reviewProxy: extra?.reviewProxy,
           reviewRoute: extra?.reviewRoute,
           reviewRound: extra?.reviewRound,
         }
@@ -559,8 +580,6 @@ export class ProjectDispatch {
       ? this.context.prompt(w, w.resolveAgent()!.info.id, assignment, text!)
       : undefined;
     if (assignment) this.prepareDelivery(w);
-    // Cancel only after validation, but before a new review binding is delivered.
-    if (extra?.leadIntervention) this.deps.onLeadIntervention?.(id, w.id);
     journal.saveAction(action);
     let delay = 0;
     if (assignment) {
@@ -572,6 +591,7 @@ export class ProjectDispatch {
       const state = applyWorkAction(this.deps.board, journal, id, w, action);
       return {
         delay,
+        state,
         warning:
           state === "skipped"
             ? " Board update skipped. Check the worker input and board separately."
@@ -580,6 +600,7 @@ export class ProjectDispatch {
     } catch (error) {
       return {
         delay,
+        state: "pending",
         warning: ` Action recorded, board update pending: ${String(error)}. Do not resend.`,
       };
     }
@@ -592,7 +613,7 @@ export class ProjectDispatch {
     const lead = projectLead(this.deps.host, this.deps.store.require(projectId));
     if (!lead) throw new Error("Project lead unavailable");
     const reviewer = this.managed(projectId, route.binding.sessionId);
-    const callId = `review-inspect:${authorReport.reportId}`;
+    const callId = `review-inspect:${route.commissionId ?? authorReport.reportId}`;
     const existing = journal.workActions().find((a) => a.callId === callId);
     if (existing) {
       if (!this.deps.host.loadWorkspace(reviewer)) throw new Error("Reviewer history unavailable");
@@ -619,9 +640,23 @@ export class ProjectDispatch {
     const text =
       route.binding.mode === "code_blind"
         ? `Code blind review (round ${route.round}/${route.binding.maxRounds}) of "${authorReport.workerName}".`
-        : `Review and challenge (round ${route.round}/${route.binding.maxRounds}) of "${authorReport.workerName}".`;
+        : `Acceptance review (round ${route.round}/${route.binding.maxRounds}) of "${authorReport.workerName}".`;
     this.dispatchWork(projectId, reviewer, action, text, {
+      reviewProxy: {
+        projectId,
+        role: "author",
+        workerId: authorReport.workerWsId,
+        workerName: authorReport.workerName,
+        round: route.round,
+        mode: route.binding.mode,
+        maxRounds: route.binding.maxRounds,
+        ...(route.binding.mode === "code_blind" && route.round === 1
+          ? {}
+          : { reportId: authorReport.reportId }),
+      },
       reviewRoute: {
+        candidate: route.candidate,
+        priorEvidenceReportId: authorReport.assignment?.evidenceReportId,
         reportId: authorReport.reportId,
         authorWsId: authorReport.workerWsId,
         authorName: authorReport.workerName,
@@ -661,6 +696,7 @@ export class ProjectDispatch {
       authorReport.reportId,
       true,
     );
+    if (!coversSubmission(authorReport, reviewable[0])) throw new Error("Reviewed scope changed");
     const scope = reviewable.length
       ? planVerdict(
           this.deps.board,
@@ -690,8 +726,21 @@ export class ProjectDispatch {
       by: { reviewWsId: evidenceReport.workerWsId, round: route.round },
       state: "pending",
     };
-    const text = `Review round ${route.round}/${route.binding.maxRounds} from "${evidenceReport.workerName}" requested rework. Address or refute each finding with evidence, then call finish_task.`;
-    this.dispatchWork(projectId, author, action, text, { reviewRound: route.round });
+    const text = `Review round ${route.round}/${route.binding.maxRounds} from "${evidenceReport.workerName}" requested rework.`;
+    const { state } = this.dispatchWork(projectId, author, action, text, {
+      reviewRound: route.round,
+      reviewProxy: {
+        projectId,
+        role: "reviewer",
+        workerId: evidenceReport.workerWsId,
+        workerName: evidenceReport.workerName,
+        reportId: evidenceReport.reportId,
+        mode: route.binding.mode,
+        round: route.round,
+        maxRounds: route.binding.maxRounds,
+      },
+    });
+    if (state === "skipped") throw new Error("Rework delivery or board update skipped");
   }
 
   applyProxyAccept(
@@ -724,6 +773,7 @@ export class ProjectDispatch {
       authorReport.reportId,
       true,
     );
+    if (!coversSubmission(authorReport, reviewable[0])) return "skipped";
     if (!reviewable.length) {
       journal.saveAction({
         objectiveId: authorReport.assignment?.objectiveId,
@@ -782,8 +832,7 @@ export class ProjectDispatch {
         args.maxRounds !== undefined)
     )
       throw new Error("accept does not take review binding parameters");
-    const review =
-      args.action === "accept" ? undefined : this.resolveReviewBinding(id, sid, w.cwd, args);
+    const review = args.action === "accept" ? undefined : this.resolveReviewBinding(id, sid, args);
     const scope =
       args.action === "message"
         ? planAssignment(this.deps.board, id, args, w)
@@ -800,8 +849,15 @@ export class ProjectDispatch {
       inputId: args.action === "accept" ? undefined : randomUUID(),
       state: "pending",
     };
-    const { warning } = this.dispatchWork(id, w, action, args.message, { leadIntervention: true });
-    return `Recorded ${action.action} for ${sid} ${action.reportId ?? ""} (${describeWork(action)}).${warning}${action.inputId ? " " + WORKER_REPORT_NOTICE : ""}`;
+    const journal = this.deps.journal(id);
+    if (
+      review &&
+      action.reportId &&
+      isInspection(journal.getByReportId(action.reportId)?.assignment, journal)
+    )
+      throw new Error("Cannot bind a reviewer to an inspection");
+    const { warning } = this.dispatchWork(id, w, action, args.message);
+    return `Recorded ${action.action} for ${sid} ${action.reportId ?? ""} (${describeWork(action)}).${warning}${this.remainingReview(id, action)}${action.inputId ? " " + WORKER_REPORT_NOTICE : ""}`;
   }
 
   messageSession(projectId: string, sessionId: string, text: string): string {
@@ -810,7 +866,6 @@ export class ProjectDispatch {
     // A real dialog blocks new messages; the inferred “Your turn” badge does not.
     if (w.hasPendingDialogs) throw new Error(`"${w.name}" is waiting for the user in a dialog`);
     this.prepareDelivery(w);
-    this.deps.onLeadIntervention?.(projectId, sessionId);
     const { delay, outcome } = this.deliverFromLead(projectId, w, text);
     // A queued follow-up clears “Your turn” before the agent starts its next turn.
     if (outcome === "queued") this.deps.onQueuedMessage(w);
@@ -828,7 +883,6 @@ export class ProjectDispatch {
 
   stopSession(projectId: string, sessionId: string): string {
     const w = this.managed(projectId, sessionId);
-    this.deps.onLeadIntervention?.(projectId, sessionId);
     this.deps.onStopWorker(w);
     w.abortAll("lead");
     this.deps.host.saveWorkspaceNow(w);
@@ -846,7 +900,7 @@ export class ProjectDispatch {
     if (!this.deps.host.archiveWorkspace(w, "lead")) {
       throw new Error(`"${w.name}" is still working or has queued messages; stop it first`);
     }
-    this.deps.onLeadIntervention?.(projectId, sessionId);
+    this.deps.onSessionUnavailable?.(projectId, sessionId);
     return `Archived "${w.name}".`;
   }
 
@@ -916,4 +970,16 @@ export class ProjectDispatch {
 
 function unreportedError(w: Workspace): string {
   return `"${w.name}" does not report to the lead: it is the user's own session, not yours to message, stop or archive`;
+}
+
+// Automatic verdicts cover the whole submission. An empty remaining scope
+// can mean a stale task, as well as a genuine free-form delivery.
+function coversSubmission(
+  report: ReportJournalEntry,
+  remaining: ReturnType<typeof reviewableReports>[number] | undefined,
+) {
+  return (
+    (report.assignment?.taskIds.length ?? 0) === (remaining?.taskIds.length ?? 0) &&
+    (report.assignment?.issueIds.length ?? 0) === (remaining?.issueIds.length ?? 0)
+  );
 }

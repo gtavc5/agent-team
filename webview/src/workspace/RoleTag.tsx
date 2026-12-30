@@ -1,4 +1,4 @@
-import type { ProjectLink } from "../domain/client";
+import { reviewTagLabel, type ProjectLink, type Workspace } from "../domain/client";
 
 const GIRL =
   "M15 60 Q22 54 16 49 Q11 46 10 40 Q9 51 2 52 C4 45 0 33 11 33 Q13 28 18 26 Q17 18 23 18 Q26 18 29 21 Q21 19 22 24 C30 24 34 27 37 32 L34 32 Q35 35 39 36 Q41 37 38 39 C39 45 37 47 32 48 L31 60 Z";
@@ -50,6 +50,17 @@ export function RoleTag({ link, name }: { link?: ProjectLink; name?: string }) {
           </g>
         )}
       </svg>
+    </span>
+  );
+}
+
+export function ReviewTag({ session }: { session: Workspace }) {
+  const title = reviewTagLabel(session);
+  if (!title) return null;
+  const status = session.reviewStatus;
+  return (
+    <span className="review-tag clip" title={title}>
+      {status ? (status.round ? `Review ${status.round}/${status.maxRounds}` : "Review") : title}
     </span>
   );
 }

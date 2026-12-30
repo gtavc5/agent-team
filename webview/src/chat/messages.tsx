@@ -20,6 +20,7 @@ import { agentNameColor } from "../workspace/agents";
 import { AgentAvatar, Avatar } from "../workspace/avatar";
 import { AgentHeading, MessageStatus, ReplyAvatar } from "./AgentMessageHeader";
 import { PendingDeliveryStatus, QueuedBadge } from "./QueuedDelivery";
+import { LazyOverlay } from "../workspace/LazyOverlay";
 import { SessionLinkContext } from "./TimelineBanners";
 import { timelineBlocks } from "./events";
 import { LocalDayContext, parseLocalDayKey } from "./localDay";
@@ -138,6 +139,7 @@ function systemAvatar(content: string): [string | null, string] {
 }
 
 const noComposerDraft = () => false;
+const loadReview = () => import("./ReportReader");
 
 // Only legacy rows need to look outside the row for the matching reply.
 function LegacyRecipient({
@@ -246,7 +248,14 @@ export const MessageItem = memo(function MessageItem({
   const to = showRecipient ? recipientOf(msg, []) : undefined;
   const recipient = to && agents.find((a) => a.id === to);
   const agent = !isUser ? agents.find((a) => a.id === msg.agentId) : undefined;
-  const sender = isUser ? (from ? originLabel(from) : user.name) : (agent?.name ?? "Agent");
+  const proxy = isUser ? msg.reviewProxy : undefined;
+  const sender = proxy
+    ? `${proxy.role === "reviewer" ? "Reviewer" : "Author"} · ${proxy.workerName}`
+    : isUser
+      ? from
+        ? originLabel(from)
+        : user.name
+      : (agent?.name ?? "Agent");
   const time = formatMessageTime(
     msg.timestamp,
     localDayKey ? parseLocalDayKey(localDayKey) : Date.now(),
@@ -340,7 +349,7 @@ export const MessageItem = memo(function MessageItem({
         >
           <div className="message-gutter">
             {compact ? null : from ? (
-              <div className="avatar-from">{ORIGIN_GLYPH[from.role]}</div>
+              <div className="avatar-from">{ORIGIN_GLYPH[proxy ? "worker" : from.role]}</div>
             ) : isUser ? (
               <Avatar avatar={user.avatar} name={user.name} color="var(--accent-solid)" size={32} />
             ) : (
@@ -351,16 +360,18 @@ export const MessageItem = memo(function MessageItem({
             {!compact && (
               <div className="message-header">
                 {isUser ? (
-                  from && onOpenWorkspace ? (
+                  from && onOpenWorkspace && !proxy ? (
                     <button
                       className="message-author from-author"
                       title="Open that session"
                       onClick={() => onOpenWorkspace(from.workspaceId)}
                     >
-                      {originLabel(from)}
+                      {sender}
                     </button>
                   ) : from ? (
-                    <span className="message-author from-author">{originLabel(from)}</span>
+                    <span className="message-author from-author" title={sender}>
+                      {sender}
+                    </span>
                   ) : (
                     <span className="message-author user-author" title={user.name}>
                       {user.name}
@@ -391,6 +402,12 @@ export const MessageItem = memo(function MessageItem({
                 ) : showRecipient && !to && hasReply && workspaceId ? (
                   <LegacyRecipient msg={msg} workspaceId={workspaceId} agents={agents} />
                 ) : null}
+                {proxy && (
+                  <span className="message-time">
+                    {proxy.mode === "report_challenge" ? "Acceptance" : "Code Blind"} ·{" "}
+                    {proxy.round}/{proxy.maxRounds}
+                  </span>
+                )}
                 {reportLabel && (
                   <span className="worker-report-prefix">
                     {reportAuthor && (
@@ -472,8 +489,21 @@ export const MessageItem = memo(function MessageItem({
 
             <MessageAttachments msg={msg} />
 
+            {proxy && (
+              <LazyOverlay
+                loader={loadReview}
+                properties={{ proxy, failed: msg.status === "error" }}
+                loading={body}
+                error={(retry) => (
+                  <button type="button" className="btn-inline" onClick={retry}>
+                    Retry review
+                  </button>
+                )}
+              />
+            )}
             {isUser
-              ? body && (
+              ? !proxy &&
+                body && (
                   <div className="message-content" onCopy={copySelectionAsMarkdown}>
                     {renderMentionContent(body, agents, openMessageRaw)}
                   </div>

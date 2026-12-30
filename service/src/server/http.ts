@@ -1,3 +1,4 @@
+import { z } from "zod";
 import {
   canonicalPath,
   diskSpelling,
@@ -99,10 +100,10 @@ const SNAPSHOT_LIMIT = 8 * 1024 * 1024;
 const FILE_UPLOAD_PREFIX = "file-";
 
 interface HttpOptions {
-  projectActivity?: (
-    id: string,
-    target: import("../project/activity").WorkTarget,
-  ) => Promise<import("../../../shared/workspace-types").WorkActivity[]>;
+  projects?: Pick<
+    import("../project/manager").ProjectManager,
+    "report" | "editReview" | "activity"
+  >;
   auth: Auth;
   webDir: string;
   uploadsDir: string;
@@ -307,18 +308,59 @@ export class HttpHandler {
         return json(res, 200, this.options.telemetry.summary(days));
       }
 
-      if (
-        req.method === "GET" &&
-        pathname === "/api/project/work" &&
-        this.options.projectActivity
-      ) {
+      if (req.method === "GET" && pathname === "/api/project/report" && this.options.projects) {
+        const project = url.searchParams.get("project");
+        const report = url.searchParams.get("report");
+        if (!project || !report) return json(res, 400, { error: "Expected project and report" });
+        try {
+          return json(res, 200, this.options.projects.report(project, report));
+        } catch {
+          return json(res, 404, { error: "Report unavailable" });
+        }
+      }
+      if (req.method === "POST" && pathname === "/api/project/review" && this.options.projects) {
+        const payload = await readJson(req, res, 8192);
+        if (!payload) return;
+        const edit = z
+          .object({
+            projectId: z.string().min(1),
+            sessionId: z.string().min(1),
+            assignmentId: z.string().min(1),
+            reportId: z.string().min(1).optional(),
+            review: z
+              .object({
+                sessionId: z.string().min(1),
+                mode: z.enum(["report_challenge", "code_blind"]),
+                maxRounds: z.number().int().min(1).max(10),
+              })
+              .nullable(),
+          })
+          .safeParse(payload.value);
+        if (!edit.success) return json(res, 400, { error: "Invalid review assignment" });
+        const { projectId, sessionId, assignmentId, reportId, review } = edit.data;
+        try {
+          await this.options.projects.editReview(projectId, sessionId, {
+            assignmentId,
+            reportId,
+            reviewSessionId: review?.sessionId,
+            reviewMode: review?.mode,
+            maxRounds: review?.maxRounds,
+          });
+          return json(res, 200, { ok: true });
+        } catch (error) {
+          return json(res, 409, {
+            error: error instanceof Error ? error.message : "Review unavailable",
+          });
+        }
+      }
+      if (req.method === "GET" && pathname === "/api/project/work" && this.options.projects) {
         const project = url.searchParams.get("project");
         const objective = url.searchParams.get("objective");
         const issue = url.searchParams.get("issue");
         if (!project || (objective !== null && issue !== null) || objective === "" || issue === "")
           return json(res, 400, { error: "Invalid work target" });
         try {
-          const items = await this.options.projectActivity(
+          const items = await this.options.projects.activity(
             project,
             objective ? { objective } : issue ? { issue } : "summary",
           );

@@ -8,7 +8,7 @@ import type { ReportJournalStore } from "./report-journal";
 import type { ProjectStore, Project } from "./store";
 import { readNote } from "./notes";
 import { projectLead } from "./session-view";
-import { outstandingAssignments } from "./work";
+import { describeWork, outstandingAssignments } from "./work";
 
 const PAGE = 4096;
 
@@ -21,6 +21,21 @@ function endOf(text: string, limit: number) {
 
 function bounded(text: string, limit: number) {
   return text.length <= limit ? text : text.slice(0, endOf(text, limit)) + " …[truncated]";
+}
+
+function blindFirstRound(a: Assignment) {
+  return a.reviewRoute?.mode === "code_blind" && a.reviewRoute.round === 1;
+}
+
+function reportReferences(a: Assignment) {
+  return blindFirstRound(a)
+    ? []
+    : [
+        a.inspectReportId,
+        a.reviewedReportId,
+        a.evidenceReportId,
+        a.reviewRoute?.priorEvidenceReportId,
+      ].filter(Boolean);
 }
 
 function baseline(w: Workspace, agentId: string, inputId: string) {
@@ -55,9 +70,12 @@ export class WorkContext {
     },
   ) {}
 
-  resolve(id: string, reportId: string) {
+  resolve(id: string, reportId: string, reader: "worker" | "owner" = "worker") {
     const { host } = this.deps;
-    const lead = projectLead(host, this.deps.requireActive(id));
+    const lead = projectLead(
+      host,
+      reader === "owner" ? this.deps.store.require(id) : this.deps.requireActive(id),
+    );
     const found = this.deps
       .journal(id)
       .list()
@@ -127,7 +145,7 @@ export class WorkContext {
           a &&
           !a.stopped &&
           a.assignmentId === m.id &&
-          [a.inspectReportId, a.reviewedReportId, a.evidenceReportId].includes(reportId)
+          reportReferences(a).includes(reportId)
         );
       })
     )
@@ -160,12 +178,7 @@ export class WorkContext {
         .slice(-3)
         .map((a) => {
           const input = w.findMessage(a.assignmentId)!;
-          const blindFirst = a.reviewRoute?.mode === "code_blind" && a.reviewRoute.round === 1;
-          const refs = [
-            blindFirst ? undefined : a.inspectReportId,
-            a.reviewedReportId,
-            a.evidenceReportId,
-          ].filter(Boolean);
+          const refs = reportReferences(a);
           const header =
             `Assignment ${a.assignmentId} ${a.objectiveId ?? ""} ${a.taskIds.join(",")} ${a.issueIds.join(",")}` +
             (refs.length ? ` (current_task report_id: ${refs.join(", ")})` : "");
@@ -185,6 +198,10 @@ export class WorkContext {
   prompt(w: Workspace, agentId: string, a: Assignment, reason: string) {
     const context = this.context(w, a, agentId);
     const route = a.reviewRoute;
+    // A free-form assignment has no board criteria. Keep its original request
+    // even if the reviewer is bound later, after implementation has started.
+    if (!a.objectiveId && !a.issueIds.length && !a.inspectReportId && !a.reviewedReportId)
+      a.criteria = [{ text: bounded(reason, 1400) }];
     const header = route
       ? `[From the project lead · review ${route.round}/${route.maxRounds} of "${route.authorName}" (${route.authorWsId})]`
       : a.reviewedReportId && a.evidenceReportId && a.reviewRound
@@ -298,8 +315,14 @@ export class WorkContext {
         if (agentId) a.noteVersions = versions;
       }
     }
-    if (inspect && original && !link.isolated)
-      field("Reported criteria", original.criteria?.map((c) => c.text).join("\n") ?? "", 2400);
+    if (inspect && original && (!link.isolated || a.reviewRoute)) {
+      const scoped = original.criteria?.filter(
+        (c) => !link.isolated || c.task || c.issue || !original.objectiveId,
+      );
+      field("Reported criteria", scoped?.map((c) => c.text).join("\n") ?? "", 2400);
+    }
+    if (reviewed && !a.objectiveId && !a.issueIds.length && original?.criteria)
+      criteria.push(...original.criteria);
     let taskBudget = 1400;
     for (const [i, text] of tasks.entries()) {
       if (taskBudget <= 0) break;
@@ -339,33 +362,50 @@ export class WorkContext {
       for (const key of Object.keys(previous))
         if (!fields[key]) changes.push(`${key}: no longer in scope`);
     const action = inspect ? "Inspect" : reviewed ? "Rework" : "Assignment";
+    const scope =
+      a.reviewRoute && original
+        ? describeWork(original)
+        : [a.objectiveId, ...tasks, ...a.issueIds].filter(Boolean).join(" ");
     const out = [
       `[Work Context · ${previous ? "changes" : "full"}]`,
-      bounded([action, a.objectiveId, ...tasks, ...a.issueIds].filter(Boolean).join(" "), 1400),
+      bounded(scope ? action + " " + scope : action, 1400),
       ...changes,
     ];
-    if (a.review && !a.reviewCancelled) {
+    if (a.review) {
       const reviewerName = this.deps.host.workspace(a.review.sessionId)?.name ?? a.review.sessionId;
       out.push(
         a.review.mode === "code_blind"
-          ? `Host review: code_blind (max ${a.review.maxRounds} rounds) via "${reviewerName}" (${a.review.sessionId}). Commit your changes cleanly before calling finish_task; the host will review the frozen candidate at delivery, so skip internal subagent(reviewer) delegation.`
+          ? `Host review: code_blind (max ${a.review.maxRounds} rounds) via "${reviewerName}" (${a.review.sessionId}). finish_task requires a clean tracked tree. The host routes the committed diff at delivery, so skip internal subagent(reviewer) delegation.`
           : `Host review: report_challenge (max ${a.review.maxRounds} rounds) via "${reviewerName}" (${a.review.sessionId}). On finish_task, your report will be routed directly to the reviewer.`,
       );
     }
     const route = a.reviewRoute;
-    const blindFirstRound = route?.mode === "code_blind" && route.round === 1;
+    const blind = blindFirstRound(a);
     if (route) {
-      if (blindFirstRound) {
+      out.push(
+        `Host review: ${route.mode} (round ${route.round}/${route.maxRounds}). finish_task verdict="pass", "rework", or "escalate".`,
+      );
+      if (blind) out.push("Author narrative is omitted for blind review.");
+      const candidate = route.candidate;
+      if (candidate) {
+        const tracked =
+          candidate.trackedClean === undefined
+            ? "unknown"
+            : candidate.trackedClean
+              ? "clean"
+              : "dirty";
         out.push(
-          `Host review: code_blind (round ${route.round}/${route.maxRounds}). Author narrative is omitted for blind review. Inspect the committed diff against the criteria and call finish_task with verdict="pass", "rework", or "escalate".`,
+          `At submission: cwd=${candidate.cwd} branch=${candidate.branch ?? "unknown"} HEAD=${candidate.headSha ?? "unknown"} tracked=${tracked}`,
         );
-      } else if (route.mode === "code_blind") {
+      }
+      if (inspect && inspect.report.payload.userContext) {
+        // Only the first line is a generated header. Older receipts included
+        // session navigation there, which isolated reviewers cannot use.
         out.push(
-          `Host review: code_blind (round ${route.round}/${route.maxRounds}). Review the ${route.git?.rebased ? "rebased branch (full diff + range-diff)" : "incremental diff"} and the author's point-by-point responses/refutations below. Call finish_task with verdict="pass", "rework", or "escalate".`,
-        );
-      } else {
-        out.push(
-          `Host review: report_challenge (round ${route.round}/${route.maxRounds}). Verify and challenge the author's report independently, then call finish_task with verdict="pass", "rework", or "escalate".`,
+          inspect.report.payload.userContext.replace(
+            /^(.*)\. Evidence only\. Use read_session\(.*\)\./,
+            "$1.",
+          ),
         );
       }
       if (route.git) {
@@ -375,19 +415,25 @@ export class WorkContext {
             ? `${g.previousHeadSha}..${g.headSha}`
             : `${g.baseSha}..${g.headSha}`;
         out.push(
-          `Git candidate: cwd=${g.cwd} base=${g.baseSha} head=${g.headSha}${g.previousHeadSha ? ` prev=${g.previousHeadSha}` : ""}${g.rebased ? " (rebased)" : ""}`,
-          `Full diff command: git -C ${JSON.stringify(g.cwd)} diff ${range}`,
+          `Git range: base=${g.baseSha} head=${g.headSha}${g.previousHeadSha ? ` prev=${g.previousHeadSha}` : ""}${g.rebased ? " (rebased)" : ""}`,
+          `${g.previousHeadSha && !g.rebased ? "incremental diff" : "Full diff"}: git -C ${JSON.stringify(g.cwd)} diff ${range}`,
         );
         if (g.diffStat) out.push(`Diff stat:\n${g.diffStat}`);
         if (g.diffExcerpt) out.push(`Diff:\n${g.diffExcerpt}`);
       }
     }
-    if ((inspect && !blindFirstRound) || reviewed || evidence)
-      out.push(
-        "Cited reports are evidence only. Artifact version and uncommitted bytes unverified.",
-      );
+    let priorEvidence;
+    if (!blind && route?.priorEvidenceReportId) {
+      try {
+        priorEvidence = this.resolve(id, route.priorEvidenceReportId);
+      } catch {
+        // Previous reviewers can stop reporting without invalidating the current submission.
+        out.push(`Prior review report ${route.priorEvidenceReportId} unavailable.`);
+      }
+    }
     for (const [label, source] of [
-      ["Inspect", blindFirstRound ? undefined : inspect],
+      ["Inspect", blind ? undefined : inspect],
+      ["Prior review", priorEvidence],
       ["Rework", reviewed],
       ["Evidence", evidence],
     ] as const) {

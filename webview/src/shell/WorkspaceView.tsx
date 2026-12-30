@@ -223,10 +223,9 @@ function sameAgentsPanelSessions(a: Workspace[], b: Workspace[]): boolean {
           w.pendingDecision === other.pendingDecision &&
           w.needsReview === other.needsReview &&
           w.pendingLeadReview === other.pendingLeadReview &&
-          w.reviewStatus?.state === other.reviewStatus?.state &&
-          w.reviewStatus?.round === other.reviewStatus?.round &&
-          w.reviewStatus?.maxRounds === other.reviewStatus?.maxRounds &&
-          w.reviewStatus?.reviewerName === other.reviewStatus?.reviewerName &&
+          w.reviewAssignments === other.reviewAssignments &&
+          w.pendingReviewItems === other.pendingReviewItems &&
+          w.reviewStatus === other.reviewStatus &&
           w.lastMessageAt === other.lastMessageAt &&
           w.createdAt === other.createdAt &&
           (w.agents === other.agents ||

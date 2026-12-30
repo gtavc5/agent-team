@@ -106,6 +106,8 @@ export class WorkspaceHub {
     if (needsReview) info.needsReview = true;
     if (pendingLeadReview) info.pendingLeadReview = true;
     if (reviewStatus) info.reviewStatus = reviewStatus;
+    if (w.reviewAssignments) info.reviewAssignments = w.reviewAssignments;
+    if (w.pendingReviewItems) info.pendingReviewItems = w.pendingReviewItems;
     return info;
   }
 
@@ -1110,7 +1112,6 @@ export class WorkspaceHub {
       case "lead_stop":
         if (!event.workspace.aside) {
           this.deps.projects().recovery.stop(event.workspace, event.agentId);
-          this.deps.projects().userStopped(event.workspace);
         }
         return;
     }

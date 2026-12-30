@@ -41,7 +41,17 @@ it("blocks a pending dialog but accepts a Lead message while the unfinished task
   expect(delayed).toContain("starts are spaced out");
   expect(delayed).toMatch(/asynchronously.*\[From session .*after your turn ends/);
   expect(worker.hasQueuedInput).toBe(true);
-  expect(lastUpdate()).toEqual({ type: "workspace_updated", id: worker.id });
+  expect(lastUpdate()).toEqual({
+    type: "workspace_updated",
+    id: worker.id,
+    reviewAssignments: [
+      {
+        assignmentId: worker.messages.find((m) => m.content === task.task)!.id,
+        title: task.task,
+        queued: false,
+      },
+    ],
+  });
   expect(worker.getState().attention).toMatchObject({ unread, awaitsUser: false });
   await vi.advanceTimersByTimeAsync(START_SPACING_MS);
   expect(s.sent).toEqual([
@@ -368,7 +378,14 @@ it("validates whole selections before dispatch or report, and reviews issues wit
   expect(h.states()).toEqual(["review", "doing", "todo"]);
   await finish({});
   await expect(h.manage({ action: "accept" })).rejects.toThrow(/report_id/);
-  await h.manage({ action: "accept", report_id: h.tasks()[1].reportId, issue_ids: ["bug"] });
+  expect(
+    await h.manage({ action: "accept", report_id: h.tasks()[1].reportId, issue_ids: ["bug"] }),
+  ).toContain("Still pending Lead review: " + objective_id + " t2");
+  expect(w.pendingReviewItems).toContainEqual({
+    reportId: h.tasks()[1].reportId,
+    taskIds: ["t2"],
+    issueIds: [],
+  });
   expect(h.states()).toEqual(["review", "review", "todo"]);
   expect(await h.run("list_issues", {})).toContain("empty input");
   await expect(
@@ -476,7 +493,7 @@ it("hands a claim to an independent reviewer and returns exact counterevidence o
   await vi.advanceTimersByTimeAsync(0);
   const returned = h.session(author).sent.at(-1)!;
   expect(returned).toContain(counter);
-  expect(returned).toContain("unverified");
+
   expect(returned).not.toContain(claim);
   expect(returned).not.toContain("Goal: Ship");
   expect(

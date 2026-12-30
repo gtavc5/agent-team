@@ -13,6 +13,7 @@ import {
   type Workspace,
 } from "../domain/client";
 import { useConnectionStatus, useServerClient, useServerSelector } from "../state/serverContext";
+import { SessionReviews } from "../panels/SessionReviews";
 import { visibleAsideReplies } from "../viewport/jumpLatest";
 import { PeekRow, usesSessionPreview, type RowDetail, type ActivityRowsProps } from "./PeekRow";
 
@@ -278,7 +279,7 @@ export default function ActivityRows({ rows, onPeek, onClose, searchHitIds }: Ac
 
   return (
     <>
-      {rows.map(({ sessionId, agent: portraitAgent, details }) => (
+      {rows.map(({ sessionId, agent: portraitAgent, details }, index) => (
         <div key={sessionId + "/" + portraitAgent.id} className="activity-agent">
           {details.map((detail, i) => {
             const { session, agent, ring, working, waiting, missedLabel, advisor } = detail;
@@ -371,6 +372,9 @@ export default function ActivityRows({ rows, onPeek, onClose, searchHitIds }: Ac
               />
             );
           })}
+          {!searchHitIds && rows.findIndex((row) => row.sessionId === sessionId) === index && (
+            <SessionReviews session={details[0].session} />
+          )}
         </div>
       ))}
     </>

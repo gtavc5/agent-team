@@ -178,7 +178,7 @@ function wireFields(m: Message, opts?: WireMessageOptions): Message {
   // Strip server-only fields (including legacy persisted piForkAnchor paths).
   const {
     workerInput: _workerInput,
-    assignment: _assignment,
+    assignment,
     reportBatch: _reportBatch,
     pendingSubmission: _submission,
     queuedEnvelope: _queued,
@@ -189,6 +189,7 @@ function wireFields(m: Message, opts?: WireMessageOptions): Message {
   } = m as Message & { piForkAnchor?: unknown };
   return {
     ...wire,
+    ...(assignment?.reviewProxy && { reviewProxy: assignment.reviewProxy }),
     ...(canPromoteQueued(m, opts) && { canPromote: true }),
   };
 }

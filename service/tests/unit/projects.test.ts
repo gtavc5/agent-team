@@ -1210,7 +1210,7 @@ describe("a worker that goes idle without reporting", () => {
     const shown = () =>
       h.frames
         .filter((f) => f.type === "workspace_updated" && f.id === w.id)
-        .map((f) => f.awaitsUser === true);
+        .map((f) => [f.awaitsUser === true, !!f.reviewAssignments]);
     return {
       ...h,
       w,
@@ -1279,7 +1279,12 @@ describe("a worker that goes idle without reporting", () => {
     say("Here is my plan. Thoughts?");
     endTurn(w);
     expect(awaitsUser(w)).toBe(true);
-    expect(shown()).toEqual([true]);
+    // Assignment admission and delivery also publish workspace updates.
+    expect(shown()).toEqual([
+      [false, true],
+      [false, true],
+      [true, true],
+    ]);
 
     await w.sendMessage("@Allen review this");
     allen.emit("event", { kind: "text_delta", content: "Looks solid." });
@@ -1290,7 +1295,13 @@ describe("a worker that goes idle without reporting", () => {
     await reportFinish("ft1", "done");
     await endAndSettle();
     expect(awaitsUser(w)).toBe(false);
-    expect(shown()).toEqual([true, false]);
+    expect(shown()).toEqual([
+      [false, true],
+      [false, true],
+      [true, true],
+      [false, true],
+      [false, false],
+    ]);
 
     // A targeted local slash command (@Allen /usage) after finish_task is not
     // mistaken for a new user turn after restart.

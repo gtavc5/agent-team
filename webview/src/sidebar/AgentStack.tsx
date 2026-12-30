@@ -1,8 +1,5 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
-import { createPortal } from "react-dom";
+import { useState } from "react";
 import type { AgentInfo, Workspace } from "../domain/client";
-import { Icon } from "../ui/Icon";
-import { useManagedPopover } from "../ui/selectionOverlay";
 import { agentState, isAgentWorking } from "../workspace/agents";
 import { AgentAvatar } from "../workspace/avatar";
 import { LazyOverlay } from "../workspace/LazyOverlay";
@@ -67,7 +64,12 @@ function PeekRows({ rows, ...actions }: ActivityRowsProps) {
   const needsActivity = displayedRows.some(({ details }) =>
     details.some(
       ({ ring, agent, session }) =>
-        ring !== "idle" || session.lastExchange === undefined || agent.goal || agent.activity,
+        ring !== "idle" ||
+        session.lastExchange === undefined ||
+        agent.goal ||
+        agent.activity ||
+        (!actions.searchHitIds &&
+          (session.reviewAssignments?.length || session.pendingReviewItems?.length)),
     ),
   );
   return (
@@ -372,6 +374,8 @@ export function RowPeekButton({
   );
 }
 
+const loadMobilePeek = () => import("./MobilePeekPopover");
+
 // Controlled bottom Peek sheet used by mobile long-press on any sidebar row.
 // Resolves session IDs against the live store so on-demand tail loads and status
 // updates populate immediately while the sheet is open.
@@ -398,32 +402,6 @@ export function MobilePeekSheet({
   onPeek: Peek;
   onClose: () => void;
 }) {
-  const id = useId();
-  const panel = useRef<HTMLElement>(null);
-  const trigger = useRef<HTMLElement>(null);
-  const syncManagedPopover = useManagedPopover(panel, trigger, {
-    restoreFocusOnEscape: false,
-    onDismiss: onClose,
-  });
-
-  useLayoutEffect(() => {
-    const el = panel.current;
-    if (!target) {
-      syncManagedPopover(false);
-      return;
-    }
-    if (el && typeof el.showPopover === "function") {
-      try {
-        if (!el.matches(":popover-open")) el.showPopover();
-      } catch {}
-    }
-    syncManagedPopover(true);
-  }, [target, syncManagedPopover]);
-
-  useEffect(() => {
-    if (!sidebarOpen && target) onClose();
-  }, [sidebarOpen, target, onClose]);
-
   if (!target) return null;
   const liveById = new Map(workspaces.map((w) => [w.id, w]));
   const liveSessions = target.sessionIds
@@ -437,38 +415,21 @@ export function MobilePeekSheet({
     includeIdle: true,
   });
 
-  return createPortal(
-    <section
-      id={id}
-      ref={panel}
-      className="activity-popover mobile-peek-sheet"
-      aria-label={`Peek ${target.label}`}
-      popover="manual"
-      data-popover-surface=""
-      onClick={(e) => e.stopPropagation()}
-      onToggle={(event) => {
-        if (event.newState === "closed") {
-          syncManagedPopover(false);
-          onClose();
-        }
+  return (
+    <LazyOverlay
+      loader={loadMobilePeek}
+      properties={{
+        label: target.label,
+        sidebarOpen,
+        onClose,
+        children: <PeekRows rows={rows} onPeek={onPeek} onClose={onClose} />,
       }}
-    >
-      <header>
-        <h2>{target.label}</h2>
-        <button
-          type="button"
-          aria-label={`Close peek ${target.label.toLowerCase()}`}
-          title="Close"
-          onClick={() => {
-            panel.current?.hidePopover?.();
-            onClose();
-          }}
-        >
-          <Icon name="close" />
+      loading={null}
+      error={(retry) => (
+        <button type="button" className="btn-inline" onClick={retry}>
+          Retry preview
         </button>
-      </header>
-      <PeekRows rows={rows} onPeek={onPeek} onClose={onClose} />
-    </section>,
-    document.body,
+      )}
+    />
   );
 }

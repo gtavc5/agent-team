@@ -1197,10 +1197,33 @@ it("refreshes board work for a silent verdict and serves the same verified recei
     task_id: "t1",
     message: "Check",
   });
+  const assignmentId = (await reconnectSnapshot(port, session_id)).reviewAssignments![0]
+    .assignmentId;
+  const edit = async (review: unknown) =>
+    fetch(`http://127.0.0.1:${port}/api/project/review`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ projectId: "proj-1", sessionId: session_id, assignmentId, review }),
+    });
+  const binding = { sessionId: "ws-w", mode: "report_challenge", maxRounds: 3 };
+  expect((await edit({ ...binding, sessionId: session_id })).status).toBe(409);
+  expect((await edit(binding)).status).toBe(200);
+  expect(await reconnectSnapshot(port, session_id)).toMatchObject({
+    reviewAssignments: [{ assignmentId, review: binding }],
+    reviewStatus: { round: 0, maxRounds: 3 },
+  });
+  expect((await edit(null)).status).toBe(200);
+  expect((await reconnectSnapshot(port, session_id)).reviewStatus).toBeUndefined();
   await worker.projectTool("finish_task").handler({ summary: "Checked" });
   worker.emit("event", { kind: "result", content: "" });
   const [report] = await read();
   expect(report.kind).toBe("report");
+  const endpoint = `http://127.0.0.1:${port}/api/project/report?project=proj-1&report=`;
+  expect(await (await fetch(endpoint + report.links[0].reportId)).json()).toMatchObject({
+    workerId: session_id,
+    text: "Checked",
+  });
+  expect((await fetch(endpoint + "missing")).status).toBe(404);
   expect(report.links[0]).toMatchObject({ workspaceId: "ws-lead", state: "delivered" });
   const latest = () =>
     framesOfType(frames, "project_updated").at(-1)

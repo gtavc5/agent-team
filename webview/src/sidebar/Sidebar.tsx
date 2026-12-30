@@ -12,7 +12,7 @@ import {
   useRef,
   type ReactNode,
 } from "react";
-import { reviewTagLabel, type Workspace, type Project, type SystemStatus } from "../domain/client";
+import type { Workspace, Project, SystemStatus } from "../domain/client";
 import { archivedFolderLabel, groupWorkspaces, type WorkspaceGroup } from "./groups";
 import { CopyButton } from "../ui/CopyButton";
 import { Icon, type IconName } from "../ui/Icon";
@@ -28,7 +28,7 @@ import {
 } from "./AgentStack";
 import { DEFAULT_BRANCH, workspaceStatus } from "../workspace/agents";
 import { formatRelative } from "../ui/format";
-import { RoleTag } from "../workspace/RoleTag";
+import { ReviewTag, RoleTag } from "../workspace/RoleTag";
 import { NameInput } from "../project/NameInput";
 import { ConfirmDialog } from "../workspace/ConfirmDialog";
 import { DialogFrame } from "../workspace/DialogFrame";
@@ -617,15 +617,7 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
                 {ws.name}
               </span>
             </span>
-            {!archived &&
-              (() => {
-                const label = reviewTagLabel(ws);
-                return label ? (
-                  <span className="review-tag" title={label}>
-                    {label}
-                  </span>
-                ) : null;
-              })()}
+            {!archived && <ReviewTag session={ws} />}
             {archived ? (
               <span className="task-time">{time}</span>
             ) : (

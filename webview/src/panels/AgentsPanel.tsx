@@ -1,6 +1,6 @@
 import { Fragment, memo, useId, useLayoutEffect, useRef, useState } from "react";
+import { SessionReviews } from "./SessionReviews";
 import {
-  reviewTagLabel,
   type AgentInfo,
   type CodexAuthState,
   type ExpiredDialogNotice,
@@ -52,7 +52,7 @@ import { ActionMenu } from "../ui/ActionMenu";
 import { isSelectionOverlayTarget, useManagedPopover } from "../ui/selectionOverlay";
 import { ContextRing, contextPercent } from "../ui/ContextRing";
 import { InlineMd } from "../chat/markdown";
-import { RoleTag } from "../workspace/RoleTag";
+import { ReviewTag, RoleTag } from "../workspace/RoleTag";
 import { ReportSwitch } from "../workspace/ReportSwitch";
 
 export interface AgentsPanelActions extends TaskActions {
@@ -256,16 +256,12 @@ function SessionCard({
   const branch = w.git?.branch;
   const questions = dialogs.filter((d) => d.method === "questions" && d.questions?.length);
   const decision = dialogs.length > 0 || w.pendingDecision;
-  const reviewTag = reviewTagLabel(w);
+  const reviewTag = w.pendingLeadReview || w.reviewStatus;
   const tag = ((decision && !questions.length) || w.needsReview || !!reviewTag) && (
     <>
       {decision && !questions.length && <span className="decision-tag">decision</span>}
       {w.needsReview && <span className="review-tag">Your review</span>}
-      {reviewTag && (
-        <span className="review-tag" title={reviewTag}>
-          {reviewTag}
-        </span>
-      )}
+      <ReviewTag session={w} />
     </>
   );
   function endSessionWork() {
@@ -453,6 +449,7 @@ function SessionCard({
                   ))}
                 </div>
               )}
+              <SessionReviews session={w} />
               <footer className="ap-session-foot">
                 {(w.cwd || branch) && (
                   <CheckoutDetails cwd={w.cwd} branch={branch} dirty={w.git?.dirty} />

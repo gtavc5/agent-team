@@ -19,6 +19,11 @@ export interface ReviewDispatchArgs {
   maxRounds?: number;
 }
 
+export interface ReviewEdit extends ReviewDispatchArgs {
+  assignmentId: string;
+  reportId?: string;
+}
+
 export interface ManageWork extends WorkSelection, WorkReferences, ReviewDispatchArgs {
   action: "message" | "accept" | "rework";
   message?: string;
@@ -97,6 +102,7 @@ export type PanelCaller = string | { workspaceId: string };
 export interface PanelApi {
   projectStatus(projectId: string, dispatch?: string): Promise<string>;
   startSession(projectId: string, args: StartSessionArgs, callId?: string): ToolResult;
+  editReview(projectId: string, sessionId: string, args: ReviewEdit): ToolResult;
   manageWork(projectId: string, sessionId: string, args: ManageWork, callId?: string): ToolResult;
   readSession(
     caller: PanelCaller,

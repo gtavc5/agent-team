@@ -128,6 +128,8 @@ export interface ReviewBinding {
 }
 
 export interface ReviewRouteContext {
+  candidate?: { cwd: string; branch?: string; headSha?: string; trackedClean?: boolean };
+  priorEvidenceReportId?: string;
   reportId: string;
   authorWsId: string;
   authorName: string;
@@ -153,7 +155,8 @@ export interface Assignment extends WorkScope, WorkReferences {
   assignmentId: string;
   reviewedReportId?: string;
   review?: ReviewBinding;
-  reviewCancelled?: string;
+  startSha?: string;
+  reviewProxy?: WireMessage["reviewProxy"];
   reviewRoute?: ReviewRouteContext;
   reviewRound?: number;
   stopped?: true;

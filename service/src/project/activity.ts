@@ -137,6 +137,7 @@ export async function projectActivity(
       const r = reportId && reports.get(reportId);
       if (!r || r.source?.projectId !== id || r.source.leadWsId !== leadId || !member(r.workerWsId))
         return;
+      if (typeof r.payload.text === "string") link.journalProjectId = id;
       if (r.reviewRoute?.resolvedInternally) {
         link.state = "delivered";
         link.workspaceId = r.workerWsId;
@@ -187,10 +188,13 @@ export async function projectActivity(
     throw new Error("Work changed");
   for (const [i, { probe, link, actor }] of checks.entries()) {
     if (!member(actor) || !member(probe.workerId)) {
+      delete link.journalProjectId;
       link.state = "unavailable";
       continue;
     }
     if (states[i] === "unavailable") continue;
+    // A verified legacy receipt is readable through the same report resolver.
+    if (probe.receipt && states[i] === "delivered") link.journalProjectId = id;
     link.state = states[i];
     link.workspaceId = probe.receipt ? probe.leadId : probe.workerId;
     link.messageId = probe.messageId;

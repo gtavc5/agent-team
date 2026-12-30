@@ -34,7 +34,8 @@ export type ReviewMode = "code_blind" | "report_challenge";
 export type ReviewVerdict = "pass" | "rework" | "escalate";
 
 export interface ReviewStatus {
-  state: "active" | "cancelled";
+  state: "active";
+  mode?: ReviewMode;
   round: number;
   maxRounds: number;
   reviewerName: string;
@@ -44,8 +45,9 @@ export function reviewTagLabel(
   ws: Pick<WireWorkspaceInfo, "pendingLeadReview" | "reviewStatus">,
 ): string | null {
   const s = ws.reviewStatus;
-  if (s?.state === "active") return `Review ${s.round}/${s.maxRounds} · ${s.reviewerName}`;
-  if (s?.state === "cancelled") return "Review cancelled — you stepped in";
+  if (s?.state === "active")
+    return `Review ${s.round}/${s.maxRounds} · ${s.reviewerName}${s.mode ? " · " + (s.mode === "code_blind" ? "Code Blind" : "Acceptance") : ""}`;
+
   return ws.pendingLeadReview ? "Lead review" : null;
 }
 
@@ -132,6 +134,16 @@ export interface MessageQuote {
 }
 
 export interface WireMessage {
+  reviewProxy?: {
+    projectId: string;
+    reportId?: string;
+    workerId: string;
+    workerName: string;
+    mode: ReviewMode;
+    round: number;
+    maxRounds: number;
+    role: "author" | "reviewer";
+  };
   id: string;
   kind: MessageKind;
   agentId: string | null;
@@ -287,6 +299,15 @@ export interface WireWorkspaceInfo extends SessionPreview {
   needsReview?: boolean;
   pendingLeadReview?: boolean;
   reviewStatus?: ReviewStatus;
+  reviewAssignments?: Array<{
+    assignmentId: string;
+    title: string;
+    queued: boolean;
+    review?: { sessionId: string; mode: ReviewMode; maxRounds: number };
+    round?: number;
+    reportId?: string;
+  }>;
+  pendingReviewItems?: Array<{ reportId: string; taskIds: string[]; issueIds: string[] }>;
   hasPendingQuestions?: boolean;
   hasTerminalFailure?: boolean;
   unread?: number;
@@ -395,6 +416,7 @@ export interface ProjectLead {
 }
 
 export interface WorkLink {
+  journalProjectId?: string;
   kind: "dispatch" | "report" | "reviewed" | "evidence" | "inspection";
   reportId?: string;
   state: "delivered" | "queued" | "rejected" | "unknown" | "unavailable" | "pending";
