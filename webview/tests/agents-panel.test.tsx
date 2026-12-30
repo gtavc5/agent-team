@@ -213,3 +213,80 @@ describe("switching an agent's model", () => {
     expect(actions.onSetModel).not.toHaveBeenCalled();
   });
 });
+
+describe("worker and lead role tags in AgentsPanel", () => {
+  const ISOLATED_LABEL =
+    "Isolated — sees only its own task: none of the board, notes, issues or other sessions";
+  const UNREPORTED_LABEL = "Not reporting to lead";
+  const COMBINED_LABEL = "Isolated and not reporting to lead — sees only its own task";
+
+  it("keeps lead text unchanged, normal worker blank, and renders monochrome SVG icons for isolated/unreported states", () => {
+    const sessions = [
+      ws("lead-plain", {
+        name: "Coordinator",
+        projectLink: { projectId: project.id, role: "lead" },
+        agents: [agent("a-lead")],
+      }),
+      ws("lead-named", {
+        name: "clice · lead",
+        projectLink: { projectId: project.id, role: "lead" },
+        agents: [agent("a-lead2")],
+      }),
+      ws("normal-worker", {
+        name: "Normal worker",
+        projectLink: { projectId: project.id, role: "worker" },
+        agents: [agent("a-norm")],
+      }),
+      ws("isolated-worker", {
+        name: "Sandbox worker",
+        projectLink: { projectId: project.id, role: "worker", isolated: true },
+        agents: [agent("a-iso")],
+      }),
+      ws("unreported-worker", {
+        name: "Private worker",
+        projectLink: { projectId: project.id, role: "worker", unreported: true },
+        agents: [agent("a-unrep")],
+      }),
+      ws("both-worker", {
+        name: "Private sandbox",
+        projectLink: { projectId: project.id, role: "worker", isolated: true, unreported: true },
+        agents: [agent("a-both")],
+      }),
+    ];
+    const { container } = renderAgents(sessions, { overview: true, project });
+    const card = (name: string) => within(container).getByRole("region", { name });
+
+    const leadPlain = card("Coordinator");
+    const leadTag = leadPlain.querySelector(".ap-session-name .task-role-tag");
+    expect(leadTag?.textContent).toBe("lead");
+    expect(leadTag?.querySelector("svg")).toBeNull();
+
+    const leadNamed = card("clice · lead");
+    expect(leadNamed.querySelector(".ap-session-name .task-role-tag")).toBeNull();
+
+    const normal = card("Normal worker");
+    expect(normal.querySelector(".ap-session-name .task-role-tag")).toBeNull();
+
+    const cases = [
+      ["Sandbox worker", ISOLATED_LABEL, "task-role-isolated"],
+      ["Private worker", UNREPORTED_LABEL, "task-role-unreported"],
+      ["Private sandbox", COMBINED_LABEL, "task-role-isolated-unreported"],
+    ] as const;
+
+    for (const [name, label, kindClass] of cases) {
+      const region = card(name);
+      const icon = within(region).getByRole("img", { name: label });
+      expect(icon.classList.contains("task-role-icon")).toBe(true);
+      expect(icon.classList.contains(kindClass)).toBe(true);
+      expect(icon.getAttribute("title")).toBe(label);
+      expect(icon.textContent).toBe("");
+      const svg = icon.querySelector("svg");
+      expect(svg).not.toBeNull();
+      expect(svg?.getAttribute("aria-hidden")).toBe("true");
+      expect(svg?.getAttribute("viewBox")).toBe("0 0 64 64");
+      expect(svg?.getAttribute("fill")).toBe("currentColor");
+      expect(svg?.querySelector("mask")).toBeNull();
+      expect(svg?.innerHTML).not.toMatch(/#[0-9a-f]{3,8}|rgb\(/i);
+    }
+  });
+});

@@ -787,3 +787,89 @@ it("caps crowded project Peek to 3 entries with Show more and updates live on mo
     .toContain("Cold long-press reply loaded live.");
   expect(get(".mobile-peek-sheet").textContent).toContain("Check cold long-press prompt");
 });
+
+it("keeps isolated, unreported, and combined worker role icons visible in narrow 216px sidebar and Agents panel", async () => {
+  const ISOLATED_LABEL =
+    "Isolated — sees only its own task: none of the board, notes, issues or other sessions";
+  const UNREPORTED_LABEL = "Not reporting to lead";
+  const COMBINED_LABEL = "Isolated and not reporting to lead — sees only its own task";
+
+  await themedViewport(1280, 800, "dark");
+  localStorage.setItem("sidebarWidth", "216");
+
+  const lead = workspace("ws-role-lead", {
+    name: "Coordinator",
+    project: "yaat",
+    cwd: "/repo/yaat",
+    agents: [agent("a-lead", { name: "Lead", isDefault: true })],
+    projectLink: { projectId: "p-roles", role: "lead" },
+  });
+  const normal = workspace("ws-role-normal", {
+    name: "Normal worker",
+    project: "yaat",
+    cwd: "/repo/yaat",
+    agents: [agent("a-normal", { name: "Worker", isDefault: true })],
+    projectLink: { projectId: "p-roles", role: "worker" },
+  });
+  const isolated = workspace("ws-role-iso", {
+    name: "Isolated worker",
+    project: "yaat",
+    cwd: "/repo/yaat",
+    agents: [agent("a-iso", { name: "Iso", isDefault: true })],
+    projectLink: { projectId: "p-roles", role: "worker", isolated: true },
+  });
+  const unreported = workspace("ws-role-unrep", {
+    name: "Unreported worker",
+    project: "yaat",
+    cwd: "/repo/yaat",
+    agents: [agent("a-unrep", { name: "Own", isDefault: true })],
+    projectLink: { projectId: "p-roles", role: "worker", unreported: true },
+  });
+  const combined = workspace("ws-role-both", {
+    name: "Isolated private",
+    project: "yaat",
+    cwd: "/repo/yaat",
+    agents: [agent("a-both", { name: "Both", isDefault: true })],
+    projectLink: { projectId: "p-roles", role: "worker", isolated: true, unreported: true },
+  });
+  const proj = project("p-roles", { name: "yaat", root: "/repo/yaat" });
+
+  mountSocketApp(
+    lead.id,
+    initFrame([lead, normal, isolated, unreported, combined], { projects: [proj] }),
+  );
+
+  // Confirm sidebar is strictly inside @container sidebar (max-width: 228px).
+  expect(get("#workspace-sidebar").offsetWidth).toBe(216);
+
+  const sidebar = page.elementLocator(get("#workspace-sidebar"));
+  const normalRow = [...document.querySelectorAll<HTMLElement>(".task-item")].find((el) =>
+    el.textContent?.includes("Normal worker"),
+  )!;
+  expect(normalRow.querySelector(".task-role-tag")).toBeNull();
+
+  for (const label of [ISOLATED_LABEL, UNREPORTED_LABEL, COMBINED_LABEL]) {
+    const icon = sidebar.getByRole("img", { name: label });
+    await expect.element(icon).toBeVisible();
+  }
+  expect(sidebar.getByText("isolated", { exact: true }).query()).toBeNull();
+
+  // Agents panel overview shows Lead text unchanged, normal blank, and all 3 icons.
+  await page.getByRole("button", { name: "Agents and sessions" }).click();
+  const panel = page.getByRole("dialog", { name: "Agents" });
+  const leadRegion = panel.getByRole("region", { name: "Coordinator" });
+  await expect.element(leadRegion.getByText("lead", { exact: true })).toBeVisible();
+  expect(
+    panel.getByRole("region", { name: "Normal worker" }).element().querySelector(".task-role-tag"),
+  ).toBeNull();
+  for (const label of [ISOLATED_LABEL, UNREPORTED_LABEL, COMBINED_LABEL]) {
+    await expect.element(panel.getByRole("img", { name: label })).toBeVisible();
+  }
+
+  // Opening a worker detail shows its role icon inside .ap-header-actions.
+  await sidebar.getByText("Isolated private", { exact: true }).click();
+  await page.getByRole("button", { name: "Agents and sessions" }).click();
+  const detailPanel = page.getByRole("dialog", { name: "Agents" });
+  await expect.element(detailPanel.getByRole("img", { name: COMBINED_LABEL })).toBeVisible();
+  expect(get(".ap-header-actions .task-role-icon")).not.toBeNull();
+});
