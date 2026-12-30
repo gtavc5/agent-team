@@ -1,6 +1,7 @@
 import { appendLiveToolOutput } from "../../../shared/stream-events";
 import { CODEX_TERMINAL_SPEND_LIMITS, classifyNetworkFailure } from "./network-failure";
 import type { RateLimitWindow, ThreadItem, TurnError } from "./codex-rpc";
+import { panelInvocation } from "./codex-panel";
 import { normalizePanelToolArgs } from "./panel-schema";
 import type { PanelTool } from "./panel-tools";
 import {
@@ -390,11 +391,14 @@ export class CodexStreamProjector {
       case "dynamicToolCall": {
         if (started) {
           const isPanel = item.namespace === PANEL_NAMESPACE;
-          const name = isPanel ? `mcp__panel__${item.tool}` : item.tool;
-          const raw = (item.arguments ?? {}) as Record<string, unknown>;
-          const tool = isPanel ? this.findPanelTool?.(item.tool) : undefined;
+          const call = isPanel ? panelInvocation(item.tool, item.arguments) : undefined;
+          const target = call && !call.describe ? call : undefined;
+          const toolName = target?.name ?? item.tool;
+          const name = isPanel ? `mcp__panel__${toolName}` : item.tool;
+          const raw = (target?.args ?? item.arguments ?? {}) as Record<string, unknown>;
+          const tool = isPanel ? this.findPanelTool?.(toolName) : undefined;
           const input = tool ? normalizePanelToolArgs(tool.shape, raw) : raw;
-          const toolInput = isPanel ? panelToolInput(item.tool, input) : undefined;
+          const toolInput = isPanel ? panelToolInput(toolName, input) : undefined;
           return use(name, formatToolUse({ name, input }), toolInput);
         }
         const text = (item.contentItems ?? []).map((c) => c.text ?? "").join("\n");

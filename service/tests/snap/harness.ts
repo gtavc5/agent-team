@@ -44,6 +44,7 @@ import {
   PAIRED_RECORD_CWD,
   RECORD_CWD,
   panelTools,
+  tapeTrim,
 } from "./fixture.ts";
 
 export * from "./fixture.ts";
@@ -244,7 +245,7 @@ export async function replay(
     effort: fixture.effort,
     dataDir: lifecycleDir,
   });
-  const tools = fixture.tools ? panelTools(fixture.tools, fixture.instructions) : null;
+  let tools = fixture.tools ? panelTools(fixture.tools, fixture.instructions) : null;
   for (const entry of ws.agents.values()) entry.session.setPanelTools?.(tools);
   const events: StreamEvent[] = [];
   const states: string[] = [];
@@ -299,7 +300,10 @@ export async function replay(
         else if (op === "compact") running.push(ws.sendMessage("/compact"));
         else if (op === "interrupt" || op === "abort") running.push(ws.interruptAll());
         else if (op === "end") restart(ws, host, tools);
-        else if (op === "model") {
+        else if (op === "panelTools") {
+          tools = panelTools(e.step.tools, e.step.instructions);
+          for (const entry of ws.agents.values()) entry.session.setPanelTools?.(tools);
+        } else if (op === "model") {
           for (const entry of ws.agents.values()) {
             entry.session.setModel?.(e.step.model, e.step.effort, false);
             entry.info.model = e.step.model;
@@ -338,6 +342,13 @@ export async function replay(
     await Promise.all(running);
     await flush();
     player.finish();
+    // Toolset changes depend on precise schemas and developer context, not
+    // just RPC order. Compare both declarations and replies with the live run.
+    if (fixture.steps.some((step) => step.op === "panelTools")) {
+      expect(player.sent.map(tapeTrim)).toEqual(
+        rec.entries.flatMap((e) => ("sent" in e ? [e.sent] : [])),
+      );
+    }
   } finally {
     ws.cancelAllRetries();
     CodexSession.hooks = null;

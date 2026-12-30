@@ -637,6 +637,7 @@ describe("codex-paired-sanitize", () => {
             { name: "read_issue" },
             { name: "search_history", deferLoading: true },
             { name: "schedule_message", deferLoading: true },
+            { name: "invoke_tool", type: "function" },
           ],
         },
       ],

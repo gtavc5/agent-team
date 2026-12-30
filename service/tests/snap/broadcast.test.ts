@@ -203,6 +203,7 @@ function expectLiveNotice(frames: Frame[], reply: ClientMessage, mode: "each" | 
 
 const FIXTURES: Array<[Backend, string]> = [
   ["codex", "tools"],
+  ["codex", "panel-refresh"],
   ["codex", "session-lifecycle"],
   ["pi", "basic-turn"],
   ["pi", "antigravity-acp-turn"],
@@ -536,6 +537,7 @@ describe("broadcast parity", () => {
             "panel-tools-roundtrip",
             "panel-question-roundtrip",
             "session-lifecycle",
+            "panel-refresh",
           ].includes(name); // No reasoning block on these tapes.
         if (hasThinking) expect(deltas.length).toBeGreaterThan(0);
         else expect(deltas).toHaveLength(0);

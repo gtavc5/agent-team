@@ -1,12 +1,21 @@
 // @module-tag mixed-tier
-import { expect, it } from "vitest";
+import { copyFileSync, mkdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { PassThrough } from "node:stream";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { appServerConnection } from "../snap/app-server-connection";
+import { CodexSession } from "../../src/session/codex";
 import {
   readAppServerMessages,
   type RpcMessage,
   type ThreadTokenUsage,
+  type Transport,
 } from "../../src/session/codex-rpc";
+import type { StreamEvent } from "../../src/session/types";
+import { questionOnlyToolset } from "../../src/project/tools";
 import { codexFrames, loadHarness } from "./fixtures/codex-wire";
+import { setupProjects } from "./projectHarness";
+import { testDirectory } from "./helpers/temp-directory";
 
 it("delivers completed commands with Unicode separators and the final turn before stdout closes", async () => {
   const frames = codexFrames("steer-late-command");
@@ -63,4 +72,331 @@ it("excludes reasoning tokens from the active Codex context", { tags: ["fast"] }
   } finally {
     await workspace.dispose();
   }
+});
+
+type Fields = Record<string, unknown>;
+const recordedSamples = new Map<string, Fields>();
+for (const fixture of ["panel-refresh", "session-lifecycle"]) {
+  const file = join(__dirname, "../snap/codex", `${fixture}.jsonl`);
+  const rows = readFileSync(file, "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line) as { sent?: RpcMessage; frame?: RpcMessage });
+  const pending = new Map<RpcMessage["id"], string>();
+  for (const { sent, frame } of rows) {
+    if (sent?.method && sent.id != null) pending.set(sent.id, sent.method);
+    if (!frame) continue;
+    const key = frame.method ?? pending.get(frame.id);
+    const fields = frame.method ? frame.params : frame.result;
+    if (key && fields && !recordedSamples.has(key)) recordedSamples.set(key, fields as Fields);
+    if (!frame.method) pending.delete(frame.id);
+  }
+}
+
+function codexFields(method: string): Fields {
+  const sample = recordedSamples.get(method);
+  if (!sample) throw new Error(`Missing recorded Codex method: ${method}`);
+  return structuredClone(sample);
+}
+
+function withId(method: string, field: "thread" | "turn", id: unknown, extra: Fields = {}) {
+  const sample = codexFields(method);
+  return { ...sample, [field]: { ...(sample[field] as Fields), id, ...extra } };
+}
+
+class FakeServer {
+  written: RpcMessage[] = [];
+  connections = 0;
+  private peer?: ReturnType<typeof appServerConnection>;
+  private nextId = 0;
+  private answers = new Map<number, (reply: unknown) => void>();
+  handlers: Record<string, (params: Record<string, unknown>) => unknown> = {
+    initialize: () => codexFields("initialize"),
+    "thread/start": () => withId("thread/start", "thread", "thr_1"),
+    "thread/resume": (p) => withId("thread/resume", "thread", p.threadId),
+    "turn/start": () => withId("turn/start", "turn", `turn_${this.turns()}`),
+  };
+
+  transport(): Transport {
+    this.connections++;
+    const peer = appServerConnection((m) => {
+      this.written.push(m);
+      if (m.method && m.id != null) void this.answer(m, peer.deliver);
+      else if (m.id != null) this.answers.get(m.id)?.(m.error ?? m.result);
+    });
+    this.peer = peer;
+    return peer.transport;
+  }
+
+  private async answer(m: RpcMessage, deliver: (m: RpcMessage) => void) {
+    const handler = this.handlers[m.method!];
+    let reply: RpcMessage;
+    try {
+      reply = {
+        id: m.id,
+        result: handler ? await handler((m.params ?? {}) as Record<string, unknown>) : {},
+      };
+    } catch (e) {
+      reply = { id: m.id, error: { code: -32600, message: (e as Error).message } };
+    }
+    deliver(reply);
+  }
+
+  turns(): number {
+    return this.written.filter((m) => m.method === "turn/start").length;
+  }
+
+  notify(method: string, params: Record<string, unknown>): void {
+    this.peer!.deliver({ method, params: { ...codexFields(method), ...params } });
+  }
+
+  request(method: string, params: Record<string, unknown>): Promise<unknown> {
+    const id = ++this.nextId;
+    return new Promise((resolve) => {
+      this.answers.set(id, resolve);
+      this.peer!.deliver({ id, method, params });
+    });
+  }
+
+  sent(method: string): Array<Record<string, unknown>> {
+    return this.written
+      .filter((m) => m.method === method)
+      .map((m) => (m.params ?? {}) as Record<string, unknown>);
+  }
+
+  startTurn(id = `turn_${this.turns()}`): void {
+    this.notify("turn/started", { ...withId("turn/started", "turn", id), threadId: "thr_1" });
+  }
+
+  turnCompletedLine(status = "completed", error: unknown = null, id = "turn_1") {
+    return {
+      method: "turn/completed",
+      params: {
+        ...withId("turn/completed", "turn", id, { status, error }),
+        threadId: "thr_1",
+      },
+    };
+  }
+
+  completeTurn(status = "completed", error: unknown = null, id = `turn_${this.turns()}`): void {
+    this.notify("turn/completed", this.turnCompletedLine(status, error, id).params);
+  }
+}
+
+describe("codex panel tool refresh", () => {
+  let server: FakeServer;
+
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    server = new FakeServer();
+    CodexSession.hooks = { transport: () => server.transport() };
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    CodexSession.hooks = null;
+  });
+
+  function captureEvents(session: CodexSession): StreamEvent[] {
+    const values: StreamEvent[] = [];
+    session.on("event", (value: StreamEvent) => values.push(value));
+    return values;
+  }
+
+  function makeSession() {
+    return new CodexSession({
+      cwd: "/tmp",
+      backend: "codex",
+      model: "gpt-6-astra",
+    });
+  }
+
+  async function sendAndStart(session: CodexSession, text: string) {
+    await session.send(text);
+    server.startTurn();
+  }
+
+  const toolCall = (tool: string, args: unknown) =>
+    server.request("item/tool/call", {
+      ...codexFields("item/tool/call"),
+      threadId: "thr_1",
+      turnId: `turn_${server.turns()}`,
+      tool,
+      arguments: args,
+    });
+
+  it.each(["idle", "busy"])(
+    "applies Reports to Lead changes while %s at the next turn",
+    { tags: ["fast"] },
+    async (when) => {
+      const h = setupProjects();
+      const worker = h.manager.createSession("Worker", h.root);
+      const agent = worker.addAgent("Worker", "gpt-6-luna", "W", "blue", { backend: "codex" });
+      const session = makeSession();
+      worker.agents.get(agent.id)!.session = session;
+      h.manager.applyPanelTools(worker);
+      await sendAndStart(session, "read");
+      const finish = { summary: "orchid-472" };
+      const denied = {
+        success: false,
+        contentItems: [{ text: "finish_task is not available to this session." }],
+      };
+      for (const reports of [true, false]) {
+        if (when === "idle") server.completeTurn();
+        h.manager.setReporting(worker.id, reports);
+        if (when === "busy") {
+          expect(session.isRunning).toBe(true);
+          await expect(toolCall("finish_task", finish)).resolves.toMatchObject(denied);
+          await expect(
+            toolCall("invoke_tool", { name: "finish_task", args: finish }),
+          ).resolves.toMatchObject(denied);
+          server.completeTurn();
+        }
+        await sendAndStart(session, "next");
+        const turn = server.sent("turn/start").at(-1)!;
+        const context = (turn.additionalContext as { yaat_panel?: { value: string } } | undefined)
+          ?.yaat_panel?.value;
+        expect(context).toContain(h.manager.toolsFor(worker).instructions);
+        if (reports) {
+          for (const name of ["finish_task", "report_progress", "write_objective", "write_issues"])
+            expect(context).toContain(name);
+          await expect(toolCall("invoke_tool", { name: "finish_task" })).resolves.toMatchObject({
+            success: true,
+            contentItems: [{ text: expect.stringContaining("summary") as string }],
+          });
+          await expect(
+            toolCall("invoke_tool", { name: "finish_task", args: finish }),
+          ).resolves.toMatchObject({
+            success: true,
+            contentItems: [{ text: "Reported to the lead." }],
+          });
+        } else {
+          expect(context).not.toContain("finish_task");
+          await expect(
+            toolCall("invoke_tool", { name: "finish_task", args: finish }),
+          ).resolves.toMatchObject(denied);
+        }
+      }
+      expect(server.connections).toBe(1);
+      expect(server.sent("turn/interrupt")).toHaveLength(0);
+      server.completeTurn();
+    },
+  );
+
+  it(
+    "warns and preserves a legacy thread without advertising undeclared tools",
+    { tags: ["fast"] },
+    async () => {
+      const session = CodexSession.fromState({
+        ...makeSession().getState(),
+        sessionId: "thr_1",
+      });
+      const events = captureEvents(session);
+      session.setPanelTools(questionOnlyToolset());
+      await sendAndStart(session, "continue");
+      expect(server.sent("thread/start")).toHaveLength(0);
+      expect(server.sent("thread/resume")[0]).toMatchObject({ threadId: "thr_1" });
+      expect(server.sent("thread/resume")[0]).not.toHaveProperty("dynamicTools");
+      expect(server.sent("thread/resume")[0]).not.toHaveProperty("developerInstructions");
+      expect(events).toContainEqual(
+        expect.objectContaining({
+          kind: "notice",
+          level: "warning",
+          content: expect.stringContaining("ask_questions") as string,
+        }),
+      );
+    },
+  );
+
+  it.each([false, true])(
+    "recovers direct tools from the resume path of a legacy thread with declaration flag %s",
+    { tags: ["fast"] },
+    async (declared) => {
+      const home = testDirectory("codex-legacy-");
+      const sessionId = "00000000-0000-4000-8000-000000000001";
+      const codexRollout = `sessions/rollout-${sessionId}.jsonl`;
+      mkdirSync(join(home, "sessions"));
+      copyFileSync(
+        join(__dirname, "../snap/codex/session-lifecycle.rollout.jsonl"),
+        join(home, codexRollout),
+      );
+      vi.stubEnv("CODEX_HOME", home);
+      try {
+        const session = CodexSession.fromState({
+          ...makeSession().getState(),
+          sessionId,
+          ...(declared && { panelToolsDeclared: true }),
+        });
+        const events = captureEvents(session);
+        const h = setupProjects();
+        const worker = h.manager.createSession("Worker", h.root);
+        h.manager.setReporting(worker.id, true);
+        const tools = h.manager.toolsFor(worker);
+        await tools.tools
+          .find((t) => t.name === "write_note")!
+          .handler({ slug: "alpha", content: "marker", expected_version: null });
+        session.setPanelTools(tools);
+        server.handlers["thread/resume"] = () =>
+          withId("thread/resume", "thread", sessionId, { path: join(home, codexRollout) });
+        for (const n of [1, 2]) {
+          await session.send("continue");
+          await expect(
+            server.request("item/tool/call", {
+              ...codexFields("item/tool/call"),
+              threadId: sessionId,
+              turnId: `turn_${n}`,
+              tool: "read_note",
+              arguments: { slug: "alpha" },
+            }),
+          ).resolves.toMatchObject({ success: true });
+          server.notify("turn/completed", {
+            ...server.turnCompletedLine("completed", null, `turn_${n}`).params,
+            threadId: sessionId,
+          });
+        }
+        const context = server.sent("turn/start")[0].additionalContext as {
+          yaat_panel: { value: string };
+        };
+        expect(context.yaat_panel.value).toContain(
+          "Currently allowed panel tools: read_issue, read_note, search_history.",
+        );
+        expect(context.yaat_panel.value).not.toContain("panel.invoke_tool");
+        expect(events).toContainEqual(
+          expect.objectContaining({
+            kind: "notice",
+            level: "warning",
+            content: expect.stringContaining("finish_task") as string,
+          }),
+        );
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    },
+  );
+
+  it(
+    "refuses direct and routed writes in a read-only advisor even with a reporting toolset",
+    { tags: ["fast"] },
+    async () => {
+      const h = setupProjects();
+      const worker = h.manager.createSession("Worker", h.root);
+      h.manager.setReporting(worker.id, true);
+      const session = new CodexSession({ backend: "codex", cwd: h.root, readOnly: true });
+      session.setPanelTools(h.manager.toolsFor(worker));
+      await sendAndStart(session, "advise");
+      expect(server.sent("thread/start")[0].sandbox).toBe("read-only");
+      const finish = { summary: "orchid-472" };
+      await expect(toolCall("finish_task", finish)).resolves.toMatchObject({ success: false });
+      await expect(
+        toolCall("invoke_tool", { name: "finish_task", args: finish }),
+      ).resolves.toMatchObject({ success: false });
+      await expect(toolCall("invoke_tool", { name: "ask_questions" })).resolves.toMatchObject({
+        success: false,
+      });
+      await expect(toolCall("invoke_tool", { name: "read_board" })).resolves.toMatchObject({
+        success: true,
+      });
+      server.completeTurn();
+    },
+  );
 });

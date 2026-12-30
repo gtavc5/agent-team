@@ -13,6 +13,12 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
+import {
+  panelContext,
+  panelInvocation,
+  panelInvoke,
+  resumedPanelInstructions,
+} from "../../service/src/session/codex-panel.ts";
 import { codexBinary } from "../../service/src/config/codex-binary.ts";
 import { codexContextWindow, codexModelId } from "../../service/src/config/presets.ts";
 import {
@@ -57,8 +63,16 @@ class Tape {
 }
 
 // What a non-paired recording must not carry: the account's identity and the machine's.
-const REDACT = new Set(["email", "accountId", "installationId", "serverName"]);
+const REDACT = new Set([
+  "email",
+  "accountId",
+  "installationId",
+  "serverName",
+  "codexHome",
+  "instructionSources",
+]);
 function redact(v: unknown): unknown {
+  if (typeof v === "string") return v.replaceAll(os.homedir(), "<home>");
   if (Array.isArray(v)) return v.map(redact);
   if (v && typeof v === "object") {
     const o: Record<string, unknown> = {};
@@ -122,7 +136,10 @@ function codexDriver(
         `model_providers.capture={ name = "capture", base_url = "${api.url}", wire_api = "responses", requires_openai_auth = true, supports_websockets = false }`,
       ]
     : [];
-  const tools = fixture.tools ?? [];
+  let tools = fixture.tools ?? [];
+  let instructions = fixture.instructions ?? "Panel tools of a recorded fixture.";
+  let changed = false;
+  const refresh = fixture.steps.some((step) => step.op === "panelTools");
   const namespaces = new Map<string, typeof tools>();
   for (const t of tools) {
     if (!t.namespace) continue;
@@ -140,8 +157,11 @@ function codexDriver(
     ...[...namespaces].map(([name, ts]) => ({
       type: "namespace",
       name,
-      description: `The ${name} tools.`,
-      tools: ts.map(spec),
+      description:
+        name === "panel"
+          ? "The agent-team panel: its projects, sessions and board."
+          : `The ${name} tools.`,
+      tools: [...ts.map(spec), ...(refresh && name === "panel" ? [panelInvoke] : [])],
     })),
   ];
 
@@ -179,8 +199,14 @@ function codexDriver(
         "features.apps": false,
         "features.sleep_tool": false,
       },
-      ...(tools.length && {
-        developerInstructions: fixture.instructions ?? "Panel tools of a recorded fixture.",
+      ...((tools.length || refresh) && {
+        developerInstructions:
+          refresh && threadId
+            ? resumedPanelInstructions(
+                instructions,
+                tools.map((t) => t.name),
+              )
+            : instructions,
       }),
       ...fixture.options,
     };
@@ -203,12 +229,16 @@ function codexDriver(
     if (method !== "item/tool/call") {
       throw new Error(`the recorder does not handle ${method}`);
     }
+    const call = panelInvocation(String(p.tool), p.arguments);
     const tool = tools.find(
-      (t) => t.name === p.tool && (t.namespace ?? null) === (p.namespace ?? null),
+      (t) =>
+        p.threadId === threadId &&
+        t.name === call?.name &&
+        (t.namespace ?? null) === (p.namespace ?? null),
     );
     const toolArgs =
-      p.arguments && typeof p.arguments === "object" && !Array.isArray(p.arguments)
-        ? (p.arguments as Record<string, unknown>)
+      call?.args && typeof call.args === "object" && !Array.isArray(call.args)
+        ? (call.args as Record<string, unknown>)
         : {};
 
     if (tool?.reversePair) {
@@ -239,8 +269,16 @@ function codexDriver(
     }
 
     const reply = tool
-      ? resolveToolReply(tool, toolArgs)
-      : { text: "unknown tool", success: false };
+      ? call?.describe
+        ? {
+            text: JSON.stringify({ description: tool.description, inputSchema: tool.inputSchema }),
+            success: true,
+          }
+        : resolveToolReply(tool, toolArgs)
+      : {
+          text: `${call?.name ?? String(p.tool)} is not available to this session.`,
+          success: false,
+        };
 
     if (tool) {
       for (const waiter of [...peerWaiters]) {
@@ -330,6 +368,11 @@ function codexDriver(
   };
 
   return {
+    setPanelTools(step: Extract<Step, { op: "panelTools" }>) {
+      tools = step.tools;
+      instructions = step.instructions;
+      changed = true;
+    },
     async send(text: string) {
       const client = await ensure();
       const input = [{ type: "text", text, text_elements: [] }];
@@ -347,11 +390,18 @@ function codexDriver(
       const res = await client.request<{ turn: { id: string } }>("turn/start", {
         threadId,
         input,
+        ...(changed && {
+          additionalContext: panelContext(
+            instructions,
+            tools.map((t) => t.name),
+          ),
+        }),
         model: codexModelId(activeModel),
         summary: "detailed",
         ...(activeEffort && { effort: activeEffort }),
         serviceTier: "default",
       });
+      changed = false;
       if (completed === 0) turnId = res.turn.id;
     },
     async wait(until: Extract<Step, { op: "wait" }>["for"]) {
@@ -505,6 +555,8 @@ async function record(name: string): Promise<void> {
         return driver.interrupt();
       case "compact":
         return driver.compact();
+      case "panelTools":
+        return driver.setPanelTools(step);
       case "model":
         return driver.setModel(step.model, step.effort);
       case "effort":

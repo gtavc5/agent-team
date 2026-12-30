@@ -18,6 +18,7 @@ export type Step =
   | { op: "image"; text: string; seed: number }
   | { op: "uiDialogResponse"; requestId: string; confirmed: boolean }
   | { op: "answerQuestions"; answers: QuestionAnswer[] }
+  | { op: "panelTools"; tools: CodexTool[]; instructions: string }
   | { op: "panelCall"; callId: string }
   | { op: "check"; name: string };
 
