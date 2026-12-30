@@ -1,5 +1,7 @@
 import {
   TELEMETRY_BATCH_MAX,
+  TELEMETRY_BODY_MAX,
+  type SearchDetail,
   type NeedsDismissalDetail,
   type TelemetryAction,
   type TelemetryBatch,
@@ -33,16 +35,21 @@ export function configureTelemetry(next: boolean): void {
   }
 }
 
+export function telemetryId() {
+  if (!enabled) return;
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) =>
+    byte.toString(16).padStart(2, "0"),
+  ).join("");
+}
+
 export function recordTelemetry(
   action: TelemetryAction,
   outcome: TelemetryOutcome = "trigger",
-  detail?: NeedsDismissalDetail,
+  detail?: NeedsDismissalDetail | SearchDetail,
 ): void {
   if (!enabled || pending.length >= TELEMETRY_BATCH_MAX) return;
   try {
-    tabRunId ??= Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) =>
-      byte.toString(16).padStart(2, "0"),
-    ).join("");
+    tabRunId ??= telemetryId();
     // Distinct timestamps keep the visit ordered even if the final beacon
     // arrives before an outstanding POST, or the wall clock is adjusted.
     lastTimestamp = Math.max(lastTimestamp + 1, Date.now());
@@ -51,7 +58,7 @@ export function recordTelemetry(
       layout: matchMedia(PHONE).matches ? "narrow" : "wide",
       action,
       outcome,
-      ...(detail ? { detail } : {}),
+      ...(detail && ("visit" in detail ? { search: detail } : { detail })),
     });
     if (pending.length >= FLUSH_SIZE) void flush();
     else if (timer === undefined)
@@ -76,24 +83,12 @@ async function flush(final = false): Promise<void> {
   pending = [];
   if (!final) sending = true;
   try {
-    const body = JSON.stringify(batch);
-    // A hidden or frozen page cannot rely on the earlier POST completing
-    // before it is suspended, so send this batch without waiting.
-    if (final) {
-      try {
-        if (navigator.sendBeacon?.(URL, new Blob([body], { type: CONTENT_TYPE }))) return;
-      } catch {
-        // Fall back to a keepalive POST if the browser rejects the beacon.
-      }
-    }
-    await fetch(URL, {
-      method: "POST",
-      headers: { "Content-Type": CONTENT_TYPE },
-      redirect: "error",
-      referrerPolicy: "no-referrer",
-      keepalive: true,
-      body,
-    });
+    // Older servers reject unknown actions for the entire batch.
+    const regular = batch.events.filter((e) => !e.search);
+    const searches = batch.events.filter((e) => e.search);
+    await Promise.all(
+      [regular, searches].map((events) => sendBatch(batch.tab_run_id, events, final)),
+    );
   } catch {
     // Best effort: don't retry ambiguous writes or surface network failures.
   } finally {
@@ -106,6 +101,64 @@ async function flush(final = false): Promise<void> {
         void flush();
     }
   }
+}
+
+async function sendBatch(
+  tab_run_id: string,
+  events: TelemetryEvent[],
+  final: boolean,
+): Promise<void> {
+  if (!events.length) return;
+  const body = JSON.stringify({ tab_run_id, events });
+  // Size is in UTF-8 bytes; a few searches can exceed the HTTP limit before
+  // reaching the event-count limit. Keep adjacent events deliverable.
+  if (new Blob([body]).size > TELEMETRY_BODY_MAX) {
+    if (events.length === 1) {
+      const [event] = events;
+      if (!event.search || event.search.truncated) return;
+      // Keep the original choice and rank even when a paste alone
+      // exceeds the request limit. Clip only after measuring the full event.
+      const { query, selected, ...rest } = event.search;
+      const search = {
+        ...rest,
+        truncated: true,
+        query: query.slice(0, 4096),
+        top: undefined,
+        origin: undefined,
+        scope: undefined,
+        preview: undefined,
+        selected: selected && {
+          kind: selected.kind,
+          rank: selected.rank,
+          title: selected.title.slice(0, 512),
+        },
+      };
+      return sendBatch(tab_run_id, [{ ...event, search }], final);
+    }
+    const mid = events.length >> 1;
+    await Promise.all([
+      sendBatch(tab_run_id, events.slice(0, mid), final),
+      sendBatch(tab_run_id, events.slice(mid), final),
+    ]);
+    return;
+  }
+  // A hidden or frozen page cannot rely on the earlier POST completing
+  // before it is suspended, so send this batch without waiting.
+  if (final) {
+    try {
+      if (navigator.sendBeacon?.(URL, new Blob([body], { type: CONTENT_TYPE }))) return;
+    } catch {
+      // Fall back to a keepalive POST if the browser rejects the beacon.
+    }
+  }
+  await fetch(URL, {
+    method: "POST",
+    headers: { "Content-Type": CONTENT_TYPE },
+    redirect: "error",
+    referrerPolicy: "no-referrer",
+    keepalive: true,
+    body,
+  });
 }
 
 function visibilityChanged(): void {

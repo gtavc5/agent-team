@@ -1,8 +1,10 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { expect, it } from "vitest";
 import type { NeedsDismissalDetail, TelemetryEvent } from "../../../shared/telemetry";
+import { yaatLayout } from "../../src/storage/layout";
 import { telemetryBatchSchema, TelemetryStore } from "../../src/storage/telemetry";
 
 const run = "a".repeat(32);
@@ -45,6 +47,50 @@ it("keeps exactly-60-second ties together and retains only the latest ten action
         .reverse()
         .map((step) => [step]),
     ]);
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
+  }
+});
+
+it("keeps palette queries and ranked choices with their events through reopen and pruning", () => {
+  const dir = mkdtempSync(join(tmpdir(), "yaat-telemetry-search-"));
+  const now = Date.now();
+  const ts = now - 2 * 86_400_000;
+  const selected = { kind: "session", title: "手机侧栏", id: "ws-a", rank: 2 };
+  const search = {
+    visit: "b".repeat(32),
+    mode: "All",
+    query: "侧栏",
+    elapsed_ms: 475,
+    ready_ms: 163,
+    results: 2,
+    top: [{ kind: "issue", title: "侧栏布局", rank: 1 }, selected],
+    selected,
+    via: "peek",
+  };
+  const choice = { ts, layout: "narrow", action: "search.palette", outcome: "activate", search };
+  const parse = (item: unknown) =>
+    telemetryBatchSchema.safeParse({ tab_run_id: run, events: [item] });
+  expect(parse({ ...choice, action: "panel.board" }).success).toBe(false);
+  expect(parse({ ...choice, search: undefined }).success).toBe(false);
+  expect(
+    parse({ ...choice, search: { ...search, selected: { ...selected, rank: 0 } } }).success,
+  ).toBe(false);
+
+  const store = new TelemetryStore(dir, { enabled: true, retention_days: 7 });
+  try {
+    store.append(telemetryBatchSchema.parse({ tab_run_id: run, events: [choice, event(ts)] }), now);
+    store.close();
+    expect(store.summary(7).searches).toEqual([]);
+    store.configure({ enabled: true, retention_days: 7 });
+    expect(store.summary(7).searches).toEqual([
+      { ts, layout: "narrow", outcome: "activate", ...search },
+    ]);
+    store.configure({ enabled: true, retention_days: 1 });
+    // A summary JOIN would also hide orphaned detail rows without deleting them.
+    using db = new DatabaseSync(yaatLayout(dir).telemetryFile, { readOnly: true });
+    expect(db.prepare("SELECT 1 FROM search_events").get()).toBeUndefined();
   } finally {
     store.close();
     rmSync(dir, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });

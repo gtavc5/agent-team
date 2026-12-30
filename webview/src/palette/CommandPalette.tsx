@@ -33,6 +33,12 @@ import {
 import { fuzzyScore } from "../ui/fuzzy";
 import { Icon } from "../ui/Icon";
 import { isImeKeyEvent } from "../ui/ime";
+import {
+  cleanSearchText,
+  type SearchResultDetail,
+  type SearchDetail,
+} from "../../../shared/telemetry";
+import { useSearchTelemetry } from "./useSearchTelemetry";
 import { recordTelemetry } from "../ui/telemetry";
 import { formatRelative } from "../ui/format";
 import { searchBoard, type BoardTarget } from "../project/board";
@@ -54,7 +60,14 @@ interface Props {
   focusSearch: boolean;
   onWorkspaces?: () => void;
   initialScope?: SearchScope;
-  initial: { text: string; move: number; enter: boolean; focused: boolean; compositionEnd: number };
+  initial: {
+    openedAt: number;
+    text: string;
+    move: number;
+    enter: boolean;
+    focused: boolean;
+    compositionEnd: number;
+  };
   picker?: Picker;
   setPicker: (mode?: Picker) => void;
   activeWsId: string | null;
@@ -75,6 +88,23 @@ type Row = { group: string; key: string; score?: number } & (
   | { agent: AgentInfo }
   | { loadMore: true }
 );
+
+function searchResult(row: Row, index: number): SearchResultDetail {
+  function describe(kind: string, title: string, id?: string) {
+    return { kind, title: cleanSearchText(title), id: id && cleanSearchText(id), rank: index + 1 };
+  }
+  if ("action" in row) return describe("action", row.action.label, row.action.id);
+  if ("session" in row) return describe("session", row.session.name, row.session.id);
+  if ("target" in row) return describe(row.target.kind, row.text, row.target.id);
+  if ("hit" in row) {
+    const h = row.hit;
+    return describe(h.kind ?? "said", h.path ?? h.targetId ?? h.workspaceName, h.messageId);
+  }
+  if ("scope" in row) return describe("project", row.name, row.scope);
+  if ("agent" in row) return describe("agent", row.agent.name, row.agent.id);
+  if ("fromAuthor" in row) return describe("author", row.fromAuthor);
+  return describe("more", "Show more");
+}
 
 const groups = {
   said: "Messages",
@@ -413,6 +443,7 @@ export default function CommandPalette({
       ? results.query
       : parsePaletteQuery(results.query, projects).query
     : term;
+  const localCount = rows.length;
   const messageHits = new Map<string, Set<string>>();
   if (remote && compatible) {
     const previous = waiting ? parseSearchQuery(remoteTerm) : parsedTerm;
@@ -499,6 +530,20 @@ export default function CommandPalette({
     currentRow &&
     "session" in currentRow &&
     currentRow.session.agents.length > 0;
+  const { trackChoice, previewElement, beginQuery } = useSearchTelemetry({
+    openedAt: initial.openedAt,
+    mode: picker ? "pick-" + picker : within ? "in-session" : home ? "home" : (category ?? "All"),
+    query: picker ? filter : value,
+    scope: within
+      ? [room?.name ?? within.workspaceId, author?.name].filter(Boolean).join(" · ")
+      : prefix || undefined,
+    origin: within ? workspaces.find((w) => w.id === activeWsId)?.name : activeWs?.name,
+    pending: waiting,
+    composing,
+    count: waiting ? localCount : resultCount,
+    previewRank: preview ? index + 1 : undefined,
+    result: (i) => searchResult(rows[i], i),
+  });
   const active = currentRow ? `${list}-${index}` : undefined;
   const selectedKey = currentRow?.key;
   useLayoutEffect(() => {
@@ -538,6 +583,7 @@ export default function CommandPalette({
     // Cancelling composition can emit both compositionend and input with the
     // unchanged value. Keep the selected destination, even if it disappeared.
     if (nextTyped === (picker ? filter : typed)) return;
+    beginQuery();
     if (picker) {
       setSelected("");
       setFilter(nextTyped);
@@ -573,6 +619,7 @@ export default function CommandPalette({
     resetSelection();
   }
   function selectTab(next: Category | undefined) {
+    if (next !== category) beginQuery();
     setCategory(next);
     resetSelection();
   }
@@ -605,25 +652,30 @@ export default function CommandPalette({
     setWithin(within?.agentId ? { workspaceId: within.workspaceId } : undefined);
     pick();
   }
-  function choose(row: Row) {
+  function choose(row: Row, via: SearchDetail["via"] = "keyboard") {
     if (stale && ("hit" in row || "loadMore" in row)) return;
+    const track = (closes = false) => trackChoice(via, rows.indexOf(row), closes);
     if ("agent" in row) {
       if (!room) return;
+      track();
       setWithin({ workspaceId: room.id, agentId: row.agent.id });
       return pick();
     }
     if ("session" in row && picker) {
+      track();
       setCategory(undefined);
       setWithin({ workspaceId: row.session.id });
       setValue(term);
       return pick();
     }
     if ("scope" in row) {
+      track();
       const keep = picker ? term : "";
       setValue(`${row.scope} ${keep}`);
       return pick();
     }
     if ("fromAuthor" in row) {
+      track();
       const token = /\s/.test(row.fromAuthor)
         ? `from:"${row.fromAuthor}"`
         : `from:${row.fromAuthor}`;
@@ -635,10 +687,12 @@ export default function CommandPalette({
     if ("loadMore" in row) {
       if (loadingMore || !hasMoreResults || request === null || !connected || !snapshotReady)
         return;
+      track();
       if (client.searchServer(request, within, wantFiles, activeProjectId, nextOffset))
         setLoadingMoreOffset(nextOffset);
       return;
     }
+    track(true);
     onClose();
     if ("action" in row) return row.action.run();
     if ("target" in row) return onBoard(row.projectId, row.target);
@@ -770,6 +824,7 @@ export default function CommandPalette({
               e.currentTarget.selectionEnd === e.currentTarget.value.length
             ) {
               e.preventDefault();
+              trackChoice("shortcut", index, false);
               drillIntoSession(currentRow.session);
               return;
             }
@@ -933,7 +988,7 @@ export default function CommandPalette({
                 if (e.pointerType === "mouse" && i !== index && "session" in row)
                   setSelected(row.key);
               }}
-              onClick={() => choose(row)}
+              onClick={() => choose(row, "row")}
             >
               {"loadMore" in row ? (
                 <span className="palette-more-label">
@@ -1037,13 +1092,14 @@ export default function CommandPalette({
         // Each selection gets its own Peek request budget, including after reconnect.
         <div
           key={`${connectionEpoch}:${currentRow.session.id}`}
+          ref={previewElement}
           className="palette-peek"
           role="region"
           aria-label="Session preview"
         >
           {renderPreview(
             currentRow.session,
-            () => choose(currentRow),
+            () => choose(currentRow, "peek"),
             messageHits.get(currentRow.session.id) ?? new Set(),
           )}
         </div>
@@ -1090,7 +1146,14 @@ export default function CommandPalette({
       )}
       <footer>
         {onWorkspaces && (
-          <button type="button" className="btn-inline btn-quiet" onClick={onWorkspaces}>
+          <button
+            type="button"
+            className="btn-inline btn-quiet"
+            onClick={() => {
+              trackChoice("workspaces");
+              onWorkspaces();
+            }}
+          >
             <Icon name="sidebar" /> Workspaces
           </button>
         )}

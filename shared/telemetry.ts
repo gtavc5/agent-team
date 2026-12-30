@@ -1,4 +1,4 @@
-// Semantic UI actions only. Never add free text or entity identifiers here.
+// Keep the action names stable. Palette text belongs only in the search payload.
 export const TELEMETRY_LAYOUTS = ["narrow", "wide"] as const;
 export const TELEMETRY_OUTCOMES = [
   "trigger",
@@ -61,6 +61,7 @@ export const ACTIVE_TELEMETRY_ACTIONS = [
   "trace.tool_toggle",
   "trace.load_details",
   "search.start",
+  "search.palette",
   "search.jump",
   "usage.open",
   "sidebar.archive_toggle",
@@ -83,6 +84,7 @@ export const TELEMETRY_ACTIONS = [
   ...LEGACY_TELEMETRY_ACTIONS,
 ] as const;
 export const TELEMETRY_BATCH_MAX = 50;
+export const TELEMETRY_BODY_MAX = 32 * 1024;
 export const TELEMETRY_MAX_ACTION_GAP = 60_000;
 
 export const NEEDS_DISMISS_ROLES = [
@@ -143,9 +145,53 @@ export interface TelemetryEvent {
   action: TelemetryAction;
   outcome: TelemetryOutcome;
   detail?: NeedsDismissalDetail;
+  search?: SearchDetail;
 }
 
 export interface TelemetryBatch {
   tab_run_id: string;
   events: TelemetryEvent[];
+}
+
+export interface SearchResultDetail {
+  kind: string;
+  title: string;
+  id?: string;
+  rank: number;
+}
+
+export interface SearchDetail {
+  visit: string;
+  mode: string;
+  query: string;
+  scope?: string;
+  origin?: string;
+  elapsed_ms: number;
+  results?: number;
+  ready_ms?: number;
+  pending?: boolean;
+  truncated?: boolean;
+  top?: SearchResultDetail[];
+  preview?: SearchResultDetail;
+  selected?: SearchResultDetail;
+  via?: "row" | "keyboard" | "peek" | "workspaces" | "shortcut";
+}
+
+// Preserve the literal search syntax, titles and paths. Strip credential
+// material before sending, including credentials embedded in pasted URLs.
+export function cleanSearchText(value: string) {
+  return value
+    .replace(
+      /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g,
+      "[redacted]",
+    )
+    .replace(
+      /\bBearer\s+\S+|\b(?:sk-|AIza|ghp_|github_pat_|xox[baprs]-)[\w-]{12,}|\beyJ[\w-]*\.[\w-]+\.[\w-]+/gi,
+      "[redacted]",
+    )
+    .replace(
+      /(\b(?:password|passwd|access_token|api[_-]?key|token)\s*=\s*)(?:"[^"]*"|'[^']*'|[^&\s]+)/gi,
+      "$1[redacted]",
+    )
+    .replace(/(https?:\/\/[^\s/:]+:)[^\s/@]+@/gi, "$1[redacted]@");
 }

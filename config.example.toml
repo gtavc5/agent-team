@@ -94,7 +94,8 @@ max_live_backends = 4
 
 # ---------------------------------------------------------------------------
 # [telemetry] — Local self-hosted UI interaction telemetry (opt-in)
-# Stored only on your YAAT instance (ui_events + needs_dismissals); nothing is uploaded.
+# Stored on your YAAT instance. Includes palette search text, result titles,
+# selections, timings and dismissal details.
 # ---------------------------------------------------------------------------
 [telemetry]
 enabled = false

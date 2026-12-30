@@ -3,6 +3,7 @@ import { yaatLayout, type YaatLayout, openPrivateDatabase } from "./layout";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import {
+  cleanSearchText,
   NEEDS_DISMISS_DIALOG_METHODS,
   NEEDS_DISMISS_REASONS,
   NEEDS_DISMISS_ROLES,
@@ -16,6 +17,7 @@ import {
   type NeedsDismissReason,
   type NeedsDismissRole,
   type NeedsDismissWorkspaceState,
+  type SearchDetail,
   type TelemetryBatch,
 } from "../../../shared/telemetry";
 
@@ -53,7 +55,42 @@ const needsDismissalDetailSchema = z.strictObject({
   idle_ms: z.number().int().min(0).max(315_360_000_000),
 });
 
-function validOutcome({ action, outcome, detail }: TelemetryBatch["events"][number]): boolean {
+const searchText = z.string().transform(cleanSearchText);
+const searchResult = z.strictObject({
+  kind: z.string().min(1).transform(cleanSearchText),
+  title: searchText,
+  id: searchText.optional(),
+  rank: z.int().positive(),
+});
+const searchDetail = z.strictObject({
+  visit: z.string().regex(/^[a-f0-9]{32}$/),
+  mode: z.string().min(1).transform(cleanSearchText),
+  query: searchText,
+  scope: searchText.optional(),
+  origin: searchText.optional(),
+  elapsed_ms: z.int().nonnegative(),
+  results: z.int().nonnegative().optional(),
+  ready_ms: z.int().nonnegative().optional(),
+  pending: z.boolean().optional(),
+  truncated: z.boolean().optional(),
+  top: z.array(searchResult).max(5).optional(),
+  preview: searchResult.optional(),
+  selected: searchResult.optional(),
+  via: z.enum(["row", "keyboard", "peek", "workspaces", "shortcut"]).optional(),
+});
+
+function validOutcome({
+  action,
+  outcome,
+  detail,
+  search,
+}: TelemetryBatch["events"][number]): boolean {
+  if (action === "search.palette") {
+    if (!search || detail) return false;
+    if (outcome === "activate") return !!search.selected || search.via === "workspaces";
+    return outcome === "open" || outcome === "trigger" || outcome === "cancel";
+  }
+  if (search !== undefined) return false;
   if (action === "needs.dismiss") return outcome === "trigger" && detail !== undefined;
   if (detail !== undefined) return false;
   switch (action) {
@@ -89,6 +126,7 @@ export const telemetryBatchSchema = z.strictObject({
           action: z.enum(TELEMETRY_ACTIONS),
           outcome: z.enum(TELEMETRY_OUTCOMES),
           detail: needsDismissalDetailSchema.optional(),
+          search: searchDetail.optional(),
         })
         .refine(validOutcome),
     )
@@ -137,6 +175,10 @@ export class TelemetryStore {
           outcome TEXT NOT NULL
         );
         CREATE INDEX IF NOT EXISTS ui_events_ts ON ui_events(ts);
+        CREATE TABLE IF NOT EXISTS search_events (
+          event_id INTEGER PRIMARY KEY REFERENCES ui_events(id) ON DELETE CASCADE,
+          detail TEXT NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS needs_dismissals (
           id INTEGER PRIMARY KEY AUTOINCREMENT,
           ts INTEGER NOT NULL,
@@ -187,6 +229,7 @@ export class TelemetryStore {
     const insert = db.prepare(
       "INSERT INTO ui_events (ts, tab_run_id, layout, action, outcome) VALUES (?, ?, ?, ?, ?)",
     );
+    const insertSearch = db.prepare("INSERT INTO search_events (event_id, detail) VALUES (?, ?)");
     const insertDismiss = db.prepare(`
       INSERT INTO needs_dismissals (
         ts, tab_run_id, layout, workspace_id, project_id, role, reasons,
@@ -197,9 +240,11 @@ export class TelemetryStore {
     `);
     db.exec("BEGIN");
     try {
-      for (const { ts, layout, action, outcome, detail } of batch.events) {
+      for (const { ts, layout, action, outcome, detail, search } of batch.events) {
         if (ts >= now - this.config.retention_days * DAY && ts <= now + MAX_CLOCK_SKEW) {
-          insert.run(ts, batch.tab_run_id, layout, action, outcome);
+          const row = insert.run(ts, batch.tab_run_id, layout, action, outcome);
+          if (action === "search.palette" && search)
+            insertSearch.run(row.lastInsertRowid, JSON.stringify(search));
           if (action === "needs.dismiss" && detail) {
             insertDismiss.run(
               ts,
@@ -240,6 +285,7 @@ export class TelemetryStore {
         transitions: [],
         triples: [],
         recentChains: [],
+        searches: [],
         needsDismissals: { byPattern: [], recent: [] },
       };
     const query = (sql: string) => db.prepare(sql).all(cutoff);
@@ -295,6 +341,15 @@ export class TelemetryStore {
         currentByTab.delete(tab_run_id);
       }
     }
+    const searches = query(`
+      SELECT ts, layout, outcome, detail FROM ui_events JOIN search_events ON event_id = id
+      WHERE ts >= ? ORDER BY ts DESC, id DESC LIMIT 100
+    `).map(({ ts, layout, outcome, detail }) => ({
+      ts: Number(ts),
+      layout: String(layout),
+      outcome: String(outcome),
+      ...(JSON.parse(String(detail)) as SearchDetail),
+    }));
     const dismissalPatterns = query(`
       SELECT project_id, role, reasons, is_active, (unread > 0) AS had_unread, count(*) AS count
       FROM needs_dismissals WHERE ts >= ?
@@ -339,6 +394,7 @@ export class TelemetryStore {
       transitions,
       triples,
       recentChains: segments.map((segment) => segment.reverse()),
+      searches,
       needsDismissals: {
         byPattern: dismissalPatterns,
         recent: recentDismissals,
