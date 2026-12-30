@@ -83,7 +83,7 @@ export const domains = {
     e2e("journey-mermaid"),
     telemetryBrowser,
   ],
-  diff: [/\/(panels|repo)\//, demo, markdownImages, boardFiles],
+  diff: [/\/(panels|repo)\//, browser("webshell"), demo, markdownImages, boardFiles],
   push: [
     /push/i,
     "webview/tests/sidebar-diagnostics.test.tsx",
