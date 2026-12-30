@@ -161,11 +161,11 @@ export function UsageDashboard({ onClose, onSelectWorkspace, workspaces }: Dashb
   const data = shown?.data ?? null;
   const fetching = keys.pending === url,
     isFailed = keys.failed === url;
+  const refreshing = st.refresh && fetching;
   const loadState =
-    [
-      data && fetching && "Updating usage…",
-      data && isFailed && "Update failed; showing previous results",
-    ].find(Boolean) ?? "";
+    data &&
+    !refreshing &&
+    (fetching ? "Updating usage…" : isFailed ? "Update failed; showing previous results" : "");
   const vendors = usageVendors(availableChannels);
   const vendor = vendors.find(({ id }) => id === st.vendor);
   const channelOptions: SegmentedOption<string>[] = [
@@ -299,9 +299,10 @@ export function UsageDashboard({ onClose, onSelectWorkspace, workspaces }: Dashb
               className="side-panel-btn"
               aria-label="Refresh"
               title="Refresh"
+              aria-busy={refreshing}
               onClick={() => apply({ refresh: true })}
             >
-              <Icon name="refresh" />
+              <Icon name="refresh" className={refreshing ? "action-spinning" : undefined} />
             </button>
             {canBoxCapture && (
               <button

@@ -209,6 +209,8 @@ export interface AgentTurnProgress {
   backgroundCount?: number;
   backgroundLabel?: string;
   preview?: string;
+  // Before any reply text, preview can be the input that started this turn.
+  previewPrompt?: { id: string; from?: MessageOrigin };
 }
 
 export interface AgentRuntimeFields {
@@ -251,7 +253,22 @@ export interface HostInfo {
   connected: boolean;
 }
 
-export interface WireWorkspaceInfo {
+// lastPreview is the final speaker's text. A null exchange explicitly
+// clears it, while an absent exchange means the source lacks attribution.
+export type SessionPreview = {
+  lastPreview?: string;
+  lastExchange?:
+    | { kind: "user"; id: string; from?: MessageOrigin }
+    | {
+        kind: "agent";
+        id: string;
+        agentId: string | null;
+        prompt?: { id: string; text: string; from?: MessageOrigin };
+      }
+    | null;
+};
+
+export interface WireWorkspaceInfo extends SessionPreview {
   id: string;
   name: string;
   project: string;
@@ -263,7 +280,6 @@ export interface WireWorkspaceInfo {
   messages: WireMessage[];
   createdAt: number;
   lastMessageAt?: number;
-  lastPreview?: string;
   archivedAt?: number | null;
   projectLink?: ProjectLink;
   awaitsUser?: boolean;

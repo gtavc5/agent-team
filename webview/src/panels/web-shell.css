@@ -15,6 +15,14 @@
   min-height: var(--hit-control);
   font-size: var(--fs-meta);
   color: var(--text-muted);
+  & summary {
+    cursor: pointer;
+    line-height: var(--hit-control);
+    color: var(--text-secondary);
+  }
+  & details[open] {
+    padding-bottom: var(--space-2);
+  }
   & .btn-inline {
     white-space: nowrap;
   }

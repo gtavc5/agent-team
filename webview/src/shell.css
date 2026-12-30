@@ -45,8 +45,7 @@ body[data-motion-off] {
     background: var(--text-muted);
     transition: background-color var(--motion-fast) var(--ease-out);
   }
-  &[aria-pressed="true"],
-  &.on {
+  &[aria-pressed="true"] {
     color: var(--success);
     background: var(--success-soft);
     border-color: transparent;
@@ -57,7 +56,7 @@ body[data-motion-off] {
   }
 }
 @media (hover: hover) {
-  .report-switch:hover:not(:disabled, [aria-pressed="true"], .on) {
+  .report-switch:hover:not(:disabled, [aria-pressed="true"]) {
     color: var(--text-primary);
     background: var(--bg-hover);
     border-color: transparent;
@@ -90,17 +89,59 @@ body[data-motion-off] {
 .chat-lane > .input-area {
   margin: -4px 10px 10px;
 }
-.ws-archive-btn {
-  display: grid;
-  place-items: center;
+.ws-report-btn {
+  anchor-name: --report-trigger;
   flex: none;
-  width: var(--hit-row);
-  height: var(--hit-row);
-  color: var(--text-secondary);
-  border-radius: var(--radius);
-  &:hover:enabled {
-    background: var(--bg-hover);
+  min-height: var(--hit-row);
+  white-space: nowrap;
+  color: var(--warning);
+  background: var(--warning-soft);
+  &.is-reporting {
+    color: var(--success);
+    background: var(--success-soft);
+  }
+  & .icon {
+    width: 12px;
+    height: 12px;
+  }
+  &:has(+ .reporting-menu:popover-open) .icon {
+    transform: rotate(180deg);
+  }
+}
+.reporting-menu {
+  transform-origin: top right;
+  width: min(264px, 100vw - 24px);
+  margin: 0;
+  inset: calc(var(--app-offset, 0px) + env(safe-area-inset-top) + 48px) 12px auto auto;
+  @supports (top: anchor(bottom)) {
+    position-anchor: --report-trigger;
+    top: calc(anchor(bottom) + 4px);
+    right: clamp(12px, anchor(right), 100vw - 276px);
+  }
+  & .reporting-action {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    width: 100%;
+    min-height: var(--hit-row);
+    padding: 6px 8px;
+    border-radius: var(--popup-item-radius);
     color: var(--text-primary);
+    font-size: var(--fs-text);
+    &:hover {
+      background: var(--bg-hover);
+    }
+  }
+}
+.reporting-action > span {
+  display: grid;
+  gap: 3px;
+  white-space: normal;
+  text-align: left;
+  & small {
+    font-size: var(--fs-meta);
+    color: var(--text-muted);
+    line-height: 1.35;
   }
 }
 /* Consume the spare left margin before moving the reading edge. Pinning
@@ -143,9 +184,9 @@ body[data-motion-off] {
 @media (max-width: 768px), (max-height: 500px) {
   .peek-back {
     justify-content: center;
-    flex: 0 0 var(--hit-control);
+    grid-row: 1;
+    width: var(--hit-control);
     height: var(--hit-control);
-    margin-right: -4px;
     color: var(--text-secondary);
     & > .icon {
       width: 18px;
@@ -192,8 +233,12 @@ body[data-motion-off] {
   .app:has(> .mobile-menu-btn[aria-expanded="false"] .attention-badge) .chat-header {
     --menu-space: 174px;
   }
-  .chat-header .agents-chip {
+  .chat-actions {
     grid-column: 3;
+    grid-row: 1;
+    display: flex;
+    align-items: center;
+    gap: var(--header-gap);
   }
   /* The header spans the entire frame, even while the rail fades out. */
   .workspace-body {
@@ -217,16 +262,9 @@ body[data-motion-off] {
     padding: 0 6px;
     line-height: 16px;
   }
-  .chat-meta-zone .ws-report-btn {
-    min-height: 26px;
-    padding-inline: 9px;
-    border-radius: var(--radius);
-  }
 }
 .agents-chip {
   anchor-name: --agents-trigger;
-  grid-column: 2;
-  grid-row: 1;
   display: flex;
   flex-shrink: 0;
   align-items: center;
@@ -328,11 +366,8 @@ body[data-motion-off] {
   & .ws-info-cwd {
     order: 1;
   }
-  & :is(.ws-info-spacer, .ws-report-btn, .ws-archive-btn) {
+  & .ws-info-spacer {
     order: 2;
-  }
-  & .sealed-badge {
-    font-size: 10px;
   }
 }
 .ws-info-item {
@@ -621,6 +656,7 @@ body[data-motion-off] {
     margin-left: 0;
   }
   .chat-header {
+    position: relative;
     display: flex;
     flex-direction: column;
     align-items: stretch;
@@ -628,19 +664,17 @@ body[data-motion-off] {
     padding: calc(var(--space-1) + env(safe-area-inset-top, 0px))
       calc(10px + env(safe-area-inset-right)) 0 calc(10px + env(safe-area-inset-left));
   }
+  /* Keep navigation and session controls on separate rows even when
+     the back button, reporting state or preview switch disappears. */
   .chat-identity {
-    padding-left: 44px;
-    display: flex;
+    display: grid;
+    grid-template-columns: 54px auto minmax(0, 1fr) var(--hit-control);
+    grid-template-rows: repeat(2, var(--hit-control));
     align-items: center;
-    min-height: var(--hit-control);
-    gap: 4px;
-    min-width: 0;
-  }
-  .app:has(> .mobile-menu-btn[aria-expanded="false"] .attention-badge) .chat-identity {
-    padding-left: 56px;
   }
   .panel-title {
-    flex: 1;
+    grid-column: 3;
+    padding-inline: 4px;
     font-size: var(--fs-text);
     & .title-project {
       display: none;
@@ -649,12 +683,39 @@ body[data-motion-off] {
   .app:has(.sheet-scrim) .mobile-menu-btn[aria-expanded="false"] {
     visibility: hidden;
   }
-  .chat-identity :is(.preview-chip, .agents-chip) {
+  .chat-actions {
+    grid-column: 1 / -1;
+    grid-row: 2;
+    display: grid;
+    /* Reserve three portraits and the longer reporting label so the branch
+       stays put as the session, reporting state and preview switch change. */
+    font-size: var(--fs-tag);
+    --action-gap: clamp(4px, 5vw - 12px, 10px);
+    grid-template-columns: 72px calc(15ch + 34px + var(--action-gap)) minmax(0, 1fr) auto;
+    align-items: center;
+    column-gap: var(--action-gap);
+  }
+  @supports not (top: anchor(bottom)) {
+    .reporting-menu,
+    body .agent-popover {
+      top: calc(
+        var(--app-offset, 0px) + env(safe-area-inset-top) + var(--space-1) + 2 * var(--hit-control)
+      );
+    }
+  }
+  .chat-identity .ws-report-btn {
+    grid-area: 1 / 2;
+    margin-left: var(--action-gap);
+    padding-inline: 8px;
+    gap: 4px;
+    font-size: var(--fs-tag);
+  }
+  .chat-identity :is(.preview-chip, .agents-chip, .ws-report-btn) {
     position: relative;
     min-height: var(--phone-chip-height);
     border-radius: var(--radius);
   }
-  .chat-identity :is(.preview-chip, .agents-chip)::after,
+  .chat-identity :is(.preview-chip, .agents-chip, .ws-report-btn)::after,
   .mobile-menu-btn::after {
     content: "";
     position: absolute;
@@ -665,8 +726,9 @@ body[data-motion-off] {
     height: var(--hit-control);
   }
   .agents-chip {
-    min-width: var(--hit-control);
-    justify-content: center;
+    grid-area: 1 / 1;
+    max-width: none;
+    justify-content: flex-start;
     padding: 2px 5px;
     gap: 4px;
     border-color: transparent;
@@ -683,32 +745,16 @@ body[data-motion-off] {
     }
   }
   .chat-identity .preview-chip {
-    margin-inline-end: var(--space-2);
+    grid-area: 1 / 4;
+    justify-self: end;
+    margin-inline-end: var(--space-1);
     background: transparent;
     font-size: var(--fs-tag);
     padding-inline: 2px;
     min-width: var(--hit-control);
   }
-  .chat-header:has(.header-rail[data-compact]) {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) auto;
-    & .chat-meta-zone {
-      border: 0;
-    }
-  }
-  [data-keyboard] .chat-meta-zone:not(:has(.header-rail[data-compact])) {
-    display: none;
-  }
   .chat-meta-zone {
-    gap: 4px;
-    padding-left: var(--space-1);
-    & .sealed-badge,
-    & .ws-info-cwd,
-    & .ws-info-spacer,
-    & .ws-archive-btn,
-    & .ws-report-btn {
-      display: none;
-    }
+    display: none;
   }
   .ws-info-branch {
     flex-shrink: 1;
@@ -771,27 +817,12 @@ body[data-motion-off] {
   }
 }
 
-@media (max-width: 365px) {
-  .chat-identity:has(.preview-chip) .agents-chip-avatars {
-    & > :first-child {
-      mask-image: none;
-    }
-    & > :not(:first-child) {
-      display: none;
-    }
-  }
-  .chat-identity .agents-chip:not(:has(.agent-avatar)) {
-    max-width: 58px;
-  }
-}
 @media (max-width: 335px) {
   .mobile-menu-btn .sidebar-title {
     display: none;
   }
 }
 .preview-chip {
-  grid-column: 3;
-  grid-row: 1;
   flex: none;
   font-size: var(--fs-meta);
   font-weight: 500;
@@ -808,12 +839,4 @@ body[data-motion-off] {
   align-self: flex-end;
   margin: calc(var(--float-inset) + env(safe-area-inset-top))
     calc(var(--float-inset) + env(safe-area-inset-right));
-}
-@media (width > 768px) and (height > 500px) {
-  .chat-header:has(.preview-chip) {
-    grid-auto-columns: auto;
-    & .agents-chip {
-      grid-column: 4;
-    }
-  }
 }

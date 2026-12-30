@@ -280,7 +280,7 @@ function voiceKey(vendor: VoiceVendor) {
   const key = readVoiceKey(vendor);
   if (vendor !== "deepseek" && !key) {
     const name = voiceVendors.find(({ value }) => value === vendor)!.label;
-    throw new Error(`Add a ${name} API key in # → Voice.`);
+    throw new Error(`Add a ${name} API key in Sidebar → Voice.`);
   }
   return key;
 }

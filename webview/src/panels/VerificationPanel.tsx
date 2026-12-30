@@ -12,7 +12,8 @@ import "./verification.css";
 // of persisted settings; the routing cookie belongs to the preview listener.
 const LAST_TARGET = "verification.origin";
 
-type Request = { url: string; tab: boolean };
+type PreviewAction = "load" | "tab" | "fallback";
+type Request = { url: string; action?: PreviewAction };
 
 function isIpLiteral(host: string): boolean {
   return /^\d{1,3}(?:\.\d{1,3}){3}$/.test(host) || host.includes(":");
@@ -124,8 +125,9 @@ function Preview({ link }: { link?: { url: string } }) {
   const [address, setAddress] = useState(() => link?.url ?? readSetting(LAST_TARGET) ?? "");
   const [frame, setFrame] = useState<string>();
   const [notice, setNotice] = useState("");
+  const [pending, setPending] = useState<PreviewAction>();
   const [canOpenInTab, setCanOpenInTab] = useState(false);
-  const [replace, setReplace] = useState<{ from: string; request: Request }>();
+  const [replace, setReplace] = useState<{ from: string; to: string; request: Request }>();
   const current = useRef<AbortController | null>(null);
   const sharedLease = useRef<string | undefined>(undefined);
 
@@ -133,6 +135,7 @@ function Preview({ link }: { link?: { url: string } }) {
     const changed = (event: StorageEvent) => {
       if (event.key !== sharedLease.current) return;
       current.current?.abort();
+      setPending(undefined);
       setReplace(undefined);
       setFrame(undefined);
       setCanOpenInTab(false);
@@ -151,19 +154,25 @@ function Preview({ link }: { link?: { url: string } }) {
 
   const open = useCallback(async (request: Request, confirmed?: string) => {
     current.current?.abort();
+    setPending(undefined);
     setReplace(undefined);
-    setNotice("");
-    setCanOpenInTab(false);
+    const { action } = request;
+    if (action !== "fallback") {
+      setNotice("");
+      setCanOpenInTab(false);
+    }
     const raw = request.url.trim();
     const target = URL.parse(/^https?:\/\//i.test(raw) ? raw : `http://${raw}`);
     if (!target || target.username || target.password)
       return setNotice("Enter a local HTTP or HTTPS address without credentials.");
     // Reserve the tab during the user's gesture, not after the network round trip.
-    const tab = request.tab ? window.open("about:blank", "_blank") : null;
-    if (request.tab && !tab) return setNotice("Allow pop-ups to open a new tab.");
+    const newTab = action === "tab" || action === "fallback";
+    const tab = newTab ? window.open("about:blank", "_blank") : null;
+    if (newTab && !tab) return setNotice("Allow pop-ups to open a new tab.");
     if (tab) tab.opener = null;
     const controller = new AbortController();
     current.current = controller;
+    setPending(action);
     controller.signal.addEventListener("abort", () => tab?.close(), { once: true });
     try {
       const response = await fetch(new URL("api/preview", productionRoot(location.href)), {
@@ -192,11 +201,17 @@ function Preview({ link }: { link?: { url: string } }) {
           return;
         }
       }
+      setNotice("");
+      setCanOpenInTab(false);
       const lease = body.shared ? `verification.shared:${preview.origin}` : undefined;
       const from = lease && readSetting(lease);
       if (from && from !== target.origin && confirmed !== from) {
         tab?.close();
-        return setReplace({ from, request });
+        return setReplace({
+          from,
+          to: target.origin,
+          request: { url: request.url, action: newTab ? "tab" : "load" },
+        });
       }
       sharedLease.current = lease;
       if (lease) writeSetting(lease, target.origin);
@@ -210,13 +225,16 @@ function Preview({ link }: { link?: { url: string } }) {
       if (!controller.signal.aborted)
         setNotice(error instanceof Error ? error.message : "Preview unavailable");
     } finally {
-      if (current.current === controller) current.current = null;
+      if (current.current === controller) {
+        current.current = null;
+        setPending(undefined);
+      }
     }
   }, []);
   useEffect(() => {
     if (!link) return;
     setAddress(link.url);
-    void open({ url: link.url, tab: false });
+    void open({ url: link.url });
   }, [link, open]);
 
   return (
@@ -225,7 +243,7 @@ function Preview({ link }: { link?: { url: string } }) {
         className="verification-address"
         onSubmit={(event) => {
           event.preventDefault();
-          void open({ url: address, tab: false });
+          void open({ url: address, action: "load" });
         }}
       >
         <input
@@ -244,26 +262,36 @@ function Preview({ link }: { link?: { url: string } }) {
           className="side-panel-btn"
           title="Load preview"
           aria-label="Load preview"
+          aria-busy={pending === "load"}
           disabled={!address.trim()}
         >
-          <Icon name="play" />
+          {pending === "load" ? (
+            <Icon name="refresh" className="action-spinning" />
+          ) : (
+            <Icon name="play" />
+          )}
         </button>
         <button
           type="button"
           className="side-panel-btn"
           title="Open in new tab"
           aria-label="Open in new tab"
+          aria-busy={pending === "tab"}
           disabled={!address.trim()}
-          onClick={() => void open({ url: address, tab: true })}
+          onClick={() => void open({ url: address, action: "tab" })}
         >
-          <Icon name="external" />
+          {pending === "tab" ? (
+            <Icon name="refresh" className="action-spinning" />
+          ) : (
+            <Icon name="external" />
+          )}
         </button>
       </form>
       {replace ? (
         <div className="verification-hint" role="status">
-          Replace {replace.from} on the shared preview origin across this browser?{" "}
+          Switch this browser’s shared preview from {replace.from} to {replace.to}?{" "}
           <button className="btn-inline" onClick={() => void open(replace.request, replace.from)}>
-            Replace
+            Switch preview
           </button>
           <button className="btn-inline" onClick={() => setReplace(undefined)}>
             Cancel
@@ -279,9 +307,14 @@ function Preview({ link }: { link?: { url: string } }) {
             <button
               type="button"
               className="btn-inline"
-              onClick={() => void open({ url: address, tab: true })}
+              aria-busy={pending === "fallback"}
+              onClick={() => void open({ url: address, action: "fallback" })}
             >
-              <Icon name="external" />
+              {pending === "fallback" ? (
+                <Icon name="refresh" className="action-spinning" />
+              ) : (
+                <Icon name="external" />
+              )}
               Open in new tab
             </button>
           )}

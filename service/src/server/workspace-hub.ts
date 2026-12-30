@@ -135,6 +135,7 @@ export class WorkspaceHub {
       codexAuth: this.deps.catalog.auth,
       globalFast: this.deps.globalFast.current(),
       sessionSearch: true,
+      deleteArchivedMatches: true,
       historyWindow: true,
       globalCommands,
       commandsByAgent,
@@ -784,7 +785,11 @@ export class WorkspaceHub {
     if (!ws.isArchived) return true;
     void this.deps.cancelPiCompression(ws.id);
     this.deps.residency.unarchive(ws);
-    this.deps.wsHub.broadcastUI({ type: "workspace_unarchived", workspaceId: ws.id });
+    this.deps.wsHub.broadcastUI({
+      type: "workspace_unarchived",
+      workspaceId: ws.id,
+      ...ws.getSessionPreview(),
+    });
     // Loading history can change both backend switching and occupancy.
     for (const entry of ws.agents.values())
       this.deps.wsHub.broadcastAgentUpdated(ws.id, ws.agentInfo(entry));
@@ -1108,6 +1113,23 @@ export class WorkspaceHub {
     }
   }
 
+  broadcastMessageRemoved(workspaceId: string, messageId: string): void {
+    const workspace = this.deps.registry.any(workspaceId);
+    this.deps.wsHub.broadcastUI({
+      type: "message_removed",
+      workspaceId,
+      messageId,
+      queued: workspace?.hasQueuedInput,
+      ...(!workspace?.aside && workspace?.getSessionPreview()),
+    });
+    if (workspace?.aside) {
+      this.deps.wsHub.broadcastUI({
+        type: "workspace_updated",
+        workspace: this.listInfo(workspace),
+      });
+    }
+  }
+
   makeCallbacks(id: string): WorkspaceCallbacks {
     const transcriptCallbacks = this.deps.transcript.callbacks((frame) =>
       this.deps.wsHub.broadcastUI(frame),
@@ -1162,13 +1184,7 @@ export class WorkspaceHub {
         const w = this.deps.registry.root(id);
         if (w) this.deps.projects().mirrorReportDelivery(w, reportId, state, meta);
       },
-      onMessageRemoved: (wsId, messageId) => {
-        const w = this.deps.registry.any(wsId);
-        this.deps.wsHub.broadcastMessageRemoved(wsId, messageId, w?.hasQueuedInput);
-        if (w?.aside) {
-          this.deps.wsHub.broadcastUI({ type: "workspace_updated", workspace: this.listInfo(w) });
-        }
-      },
+      onMessageRemoved: (wsId, messageId) => this.broadcastMessageRemoved(wsId, messageId),
       onAgentUpdated: (wsId, agent, transient) => {
         this.deps.wsHub.broadcastAgentUpdated(wsId, agent);
         if (!transient) this.deps.residency.schedule(wsId);

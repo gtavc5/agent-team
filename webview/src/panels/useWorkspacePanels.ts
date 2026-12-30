@@ -77,8 +77,8 @@ export function useWorkspacePanels({
     if (wsId) setRawView({ wsId, request });
   }, []);
   const closeRawView = useCallback(() => setRawView(null), []);
-  const showPanel = useCallback((id: "files" | "stats" | "terminal") => {
-    if (id !== "terminal") recordTelemetry(id === "stats" ? "panel.stats" : "panel.files");
+  const showPanel = useCallback((id: "files" | "changes" | "stats" | "terminal") => {
+    if (id !== "terminal") recordTelemetry(id === "changes" ? "panel.diff" : `panel.${id}`);
     setRawView(null);
     setOpenPanel(id);
     setMaxFor(null);

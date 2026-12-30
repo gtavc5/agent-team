@@ -90,7 +90,7 @@ it("warns about incomplete snippets, and never transfers script permission to an
   const { container, getByText, rerender } = render(
     panel('<img src="https://example.test/a"><script>1</script>'),
   );
-  expect(getByText("Incomplete fence")).toBeTruthy();
+  expect(getByText("Incomplete HTML block")).toBeTruthy();
   expect(getByText("External resources blocked")).toBeTruthy();
   fireEvent.click(getByText("Run JS"));
   expect(container.querySelector("iframe")?.srcdoc).toContain("script-src 'unsafe-inline'");
@@ -142,9 +142,13 @@ it("keeps the preview past its initial expiry, rotates the snapshot and revokes 
     await vi.advanceTimersByTimeAsync(60_000);
   });
   expect(container.querySelector("iframe")?.getAttribute("src")).toMatch(/^\/preview\/static\?/);
-  fireEvent.click(getByText("Run JS"));
+  const toggle = getByRole("button", { name: "Run JS" });
+  fireEvent.click(toggle);
+  expect(toggle.getAttribute("aria-busy")).toBe("true");
   expect(container.querySelector('select[aria-label="Viewport width"]')).not.toBeNull();
   expect((await link()).getAttribute("href")).toBe("/preview/interactive");
+  expect(getByRole("button", { name: "JS On" })).toBe(toggle);
+  expect(toggle.hasAttribute("aria-busy")).toBe(false);
   expect(requests[1]).toMatchObject({ snapshotId: "static", mode: "interactive" });
   unmount();
   expect(deleted).toEqual(["api/html-previews/interactive"]);

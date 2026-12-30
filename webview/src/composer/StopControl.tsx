@@ -160,7 +160,7 @@ function StopPopover({
               title="Stop all current turns in this session only"
               onClick={() => stop(busyAgents)}
             >
-              Stop all ({count})
+              Stop all current turns ({count})
             </button>
           </div>
         </div>

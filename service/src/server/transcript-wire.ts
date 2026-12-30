@@ -161,13 +161,16 @@ export class TranscriptWire {
     broadcast: (frame: ServerWsMessage) => void,
   ): Pick<WorkspaceCallbacks, "onNewMessage" | "onStreamEvent" | "onMessageDone" | "onAttention"> {
     return {
-      onNewMessage: (wsId, message) =>
-        broadcast(
-          newMessageFrame(wsId, message, {
-            agents: this.registry.any(wsId)?.agents,
-            unreported: this.registry.any(wsId)?.projectLink?.unreported,
+      onNewMessage: (wsId, message) => {
+        const workspace = this.registry.any(wsId);
+        broadcast({
+          ...newMessageFrame(wsId, message, {
+            agents: workspace?.agents,
+            unreported: workspace?.projectLink?.unreported,
           }),
-        ),
+          ...this.registry.root(wsId)?.getSessionPreview(),
+        });
+      },
       onAttention: (workspaceId, unread, lastResult) => {
         broadcast({ type: "workspace_attention", workspaceId, unread, lastResult });
         if (lastResult === undefined) this.residency.schedule(workspaceId);
@@ -180,7 +183,12 @@ export class TranscriptWire {
           this.residency.schedule(wsId);
       },
       onMessageDone: (...args) => {
-        broadcast(messageDoneFrame(args, (id) => this.registry.any(id)?.hasQueuedInput));
+        // A late completion can refer to a row outside the current turn.
+        // Publish the same tail as a reconnect, regardless of the changed row.
+        broadcast({
+          ...messageDoneFrame(args, (id) => this.registry.any(id)?.hasQueuedInput),
+          ...this.registry.root(args[0])?.getSessionPreview(),
+        });
         this.residency.schedule(args[0]);
       },
     };

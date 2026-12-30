@@ -1,4 +1,5 @@
 import type { ComponentProps, ReactNode } from "react";
+import type { ArchivedTarget } from "../../../shared/ws-protocol";
 import type { Project, UiDialogRequest, Workspace } from "../domain/client";
 import { uiDialogKey } from "../state/uiDialogs";
 import {
@@ -12,11 +13,15 @@ import { UiDialogModal } from "./UiDialogModal";
 
 export { WorkspaceDialogAlert } from "./WorkspaceDialogAlert";
 
+export type ArchiveDeletion =
+  | { kind: "purge"; projectId: string | null }
+  | { kind: "deleteMatches"; query: string; projectName?: string; targets: ArchivedTarget[] };
+
 export type BaseModal =
-  | { kind: "createSession"; path?: string }
+  | { kind: "createSession"; path: string }
   | { kind: "createProject" }
   | { kind: "createChat" }
-  | { kind: "purge"; projectId: string | null }
+  | ArchiveDeletion
   | { kind: "deleteProject"; projectId: string }
   | { kind: "sealProject"; projectId: string }
   | { kind: "addAgent"; workspaceId: string };
@@ -37,6 +42,7 @@ type ModalCatalog = Pick<AddAgentProps, "presets" | "models"> &
   Pick<CodexSetupProps, "codexAuth"> &
   Pick<CreateWorkspaceProps, "hosts" | "dirSuggestions"> & {
     recheckingCodexAuth: CodexSetupProps["rechecking"];
+    archiveDeletionUnavailable?: string;
   };
 
 // The view needs a narrow set of actions, independently of catalog updates.
@@ -47,6 +53,7 @@ interface ModalActions {
   createChat: AddAgentProps["onAdd"];
   createProject: ComponentProps<typeof CreateProjectDialog>["onCreate"];
   purgeArchived: (projectId: string | null) => void;
+  deleteArchivedMatches: (targets: ArchivedTarget[]) => void;
   sealProject: (projectId: string) => void;
   deleteProject: (projectId: string) => void;
   addAgent: (workspaceId: string, ...agent: Parameters<AddAgentProps["onAdd"]>) => void;
@@ -69,8 +76,8 @@ export function WorkspaceModals(props: WorkspaceModalsProps) {
   const { dialogs, currentDialog, board, projects, workspaces, actions, catalog } = props;
   const { base, closeBase, codexSetupOpen, openCodexSetup, closeCodexSetup } = dialogs;
   const { presets, models, codexAuth, recheckingCodexAuth, hosts, dirSuggestions } = catalog;
-  const projectToDelete =
-    base?.kind === "deleteProject" ? projects.find((p) => p.id === base.projectId) : undefined;
+  const targetProject =
+    base && "projectId" in base ? projects.find((p) => p.id === base.projectId) : undefined;
   const addAgentWorkspace =
     base?.kind === "addAgent" ? workspaces.find((w) => w.id === base.workspaceId) : undefined;
   const addAgentProjectId = addAgentWorkspace?.projectLink?.projectId;
@@ -105,11 +112,19 @@ export function WorkspaceModals(props: WorkspaceModalsProps) {
         />
       )}
 
+      {base?.kind === "deleteMatches" && (
+        <ConfirmDialog
+          {...matchCopy(base)}
+          danger
+          disabledReason={catalog.archiveDeletionUnavailable}
+          onConfirm={() => actions.deleteArchivedMatches(base.targets)}
+          onClose={closeBase}
+        />
+      )}
+
       {base?.kind === "purge" && (
         <ConfirmDialog
-          title="Delete archived sessions"
-          body={purgeBody(workspaces, projects, base.projectId)}
-          confirmLabel="Delete all"
+          {...purgeCopy(workspaces, base.projectId, targetProject?.name)}
           danger
           onConfirm={() => actions.purgeArchived(base.projectId)}
           onClose={closeBase}
@@ -121,8 +136,8 @@ export function WorkspaceModals(props: WorkspaceModalsProps) {
 
       {base?.kind === "sealProject" && (
         <ConfirmDialog
-          title="Seal project"
-          body="Sealing stops its sessions and makes its history, board and notes read-only until you unseal the project."
+          title={`Seal ${targetProject?.name ?? base.projectId}?`}
+          body="Stops all sessions in this project and cancels queued work and retries. History, board and notes stay read-only until you unseal the project."
           confirmLabel="Seal project"
           danger
           onConfirm={() => actions.sealProject(base.projectId)}
@@ -130,13 +145,13 @@ export function WorkspaceModals(props: WorkspaceModalsProps) {
         />
       )}
 
-      {projectToDelete && (
+      {base?.kind === "deleteProject" && targetProject && (
         <ConfirmDialog
-          title={`Delete project ${projectToDelete.name}`}
-          body={deleteProjectBody(workspaces, projectToDelete)}
+          title={`Delete project ${targetProject.name}?`}
+          body={deleteProjectBody(workspaces, targetProject)}
           confirmLabel="Delete project"
           danger
-          onConfirm={() => actions.deleteProject(projectToDelete.id)}
+          onConfirm={() => actions.deleteProject(targetProject.id)}
           onClose={closeBase}
         />
       )}
@@ -184,25 +199,59 @@ export function WorkspaceModals(props: WorkspaceModalsProps) {
   );
 }
 
-function purgeBody(workspaces: Workspace[], projects: Project[], projectId: string | null): string {
-  const known = new Set(projects.map((p) => p.id));
-  const project = projects.find((p) => p.id === projectId);
-  // A project's lead is never purged: the project goes with it.
-  const doomed = workspaces.filter((w) => {
-    const link = w.projectLink && known.has(w.projectLink.projectId) ? w.projectLink : null;
-    if (w.archivedAt == null || link?.role === "lead") return false;
-    return projectId === null ? !link : link?.projectId === projectId;
-  });
-  const whose = project ? ` of ${project.name}` : " that belong to no project";
-  return `Permanently delete the ${doomed.length} archived session(s)${whose}, with their message history and logs.`;
+function matchCopy({
+  targets,
+  query,
+  projectName,
+}: Extract<ArchiveDeletion, { kind: "deleteMatches" }>) {
+  const chats = targets.filter((t) => t.projectId === null).length;
+  const sessions = targets.length - chats;
+  const count = [
+    sessions && `${sessions} archived session${sessions === 1 ? "" : "s"}`,
+    chats && `${chats} archived chat${chats === 1 ? "" : "s"}`,
+  ]
+    .filter(Boolean)
+    .join(" and ");
+  const scope = projectName ? ` in ${projectName}` : sessions ? " across projects" : "";
+  return {
+    title: `Delete ${count}?`,
+    body:
+      `Permanently deletes matches for “${query}”${scope}, including messages and Asides.` +
+      (chats ? " Unshared YAAT scratch files are also deleted." : ""),
+    confirmLabel: `Delete ${targets.length} match${targets.length === 1 ? "" : "es"}`,
+  };
+}
+
+function purgeCopy(workspaces: Workspace[], projectId: string | null, name?: string) {
+  // Only an unfiltered archive offers a scope-wide purge. Leads are excluded.
+  const count = workspaces.filter(
+    (w) =>
+      w.archivedAt != null &&
+      w.projectLink?.role !== "lead" &&
+      (w.projectLink?.projectId ?? null) === projectId,
+  ).length;
+  const chats = projectId === null;
+  const noun = chats ? "chat" : "session";
+  const items = count === 1 ? noun : `${noun}s`;
+  const total = count === 1 ? "1" : `all ${count}`;
+  return {
+    title: chats ? "Delete archived chats?" : `Delete archived sessions in ${name ?? projectId}?`,
+    body:
+      `Permanently deletes ${total} archived ${items}, including ${count === 1 ? "its" : "their"} messages and Asides.` +
+      (chats ? " Unshared YAAT scratch files are also deleted." : ""),
+    confirmLabel: `Delete ${count} ${items}`,
+  };
 }
 
 function deleteProjectBody(workspaces: Workspace[], project: Project): string {
   const sessions = workspaces.filter(
     (w) => w.projectLink?.projectId === project.id && w.projectLink.role === "worker",
   ).length;
-  const body = "Deletes its lead session, objectives and notes.";
+  const body =
+    "Permanently deletes the lead session with its messages and Asides, plus the project's objectives, issues, notes and local instructions." +
+    (project.root == null ? " Unshared YAAT scratch files are also deleted." : "");
   if (sessions === 0) return body;
-  if (sessions === 1) return `${body} The session it started stays as a plain workspace.`;
-  return `${body} The ${sessions} sessions it started stay as plain workspaces.`;
+  if (sessions === 1)
+    return `${body} One worker session becomes a standalone chat and its shell closes.`;
+  return `${body} The ${sessions} worker sessions become standalone chats and their shells close.`;
 }

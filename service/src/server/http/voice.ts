@@ -324,7 +324,7 @@ export async function transcribe(
       503,
       vendor === "deepseek"
         ? "Set a DeepSeek API key on the server."
-        : "Add an API key in # → Voice.",
+        : "Add an API key in Sidebar → Voice.",
     );
   const origin = upstream[vendor];
   let audio = data;

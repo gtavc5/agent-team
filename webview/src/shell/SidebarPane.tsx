@@ -72,13 +72,16 @@ export interface SidebarPaneProps {
   peekWsId: string | null;
   onPeek: Peek;
   onOpenPalette: () => void;
+  onViewChanges: SidebarProps["onViewChanges"];
+  onSearchSession: SidebarProps["onSearchSession"];
+  onCopySessionLink: SidebarProps["onCopySessionLink"];
   onOpenUsage: () => void;
   onCreateChat: () => void;
-  onCreate: (path?: string) => void;
+  onCreateIn: SidebarProps["onCreateIn"];
   onCreateProject: () => void;
   onReplayDemo: () => void;
-  onPurgeArchived: (projectId: string | null) => void;
-  onDebugSnapshot: () => Promise<string>;
+  onPurgeArchived: SidebarProps["onPurgeArchived"];
+  onDebugSnapshot: SidebarProps["onDebugSnapshot"];
 }
 
 export const SidebarPane = memo(function SidebarPane({
@@ -92,9 +95,12 @@ export const SidebarPane = memo(function SidebarPane({
   peekWsId,
   onPeek,
   onOpenPalette,
+  onViewChanges,
+  onSearchSession,
+  onCopySessionLink,
   onOpenUsage,
   onCreateChat,
-  onCreate,
+  onCreateIn,
   onCreateProject,
   onReplayDemo,
   onPurgeArchived,
@@ -223,15 +229,18 @@ export const SidebarPane = memo(function SidebarPane({
       onDeleteProject={onDeleteProject}
       onPeek={onPeek}
       onOpenPalette={onOpenPalette}
+      onViewChanges={onViewChanges}
+      onSearchSession={onSearchSession}
+      onCopySessionLink={onCopySessionLink}
+      onSetReporting={client.setReporting}
       onCreateChat={onCreateChat}
       onPromote={client.promoteChat}
       onAttach={client.attachRepo}
       onOrderProjects={client.orderProjects}
       onOrderSessions={client.orderSessions}
       onRestore={client.unarchiveWorkspace}
-      onCreate={onCreate}
       onCreateProject={onCreateProject}
-      onCreateIn={onCreate}
+      onCreateIn={onCreateIn}
       onReplayDemo={onReplayDemo}
       onPurgeArchived={onPurgeArchived}
       onArchiveWorkspace={client.archiveWorkspace}

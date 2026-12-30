@@ -70,19 +70,6 @@ function HighlightedText({ text, needle }: { text: string; needle: string }) {
   return <HighlightedRange text={text} start={at} end={at + clean.length} />;
 }
 
-const labels = {
-  file: "File",
-  code: "Code",
-  note: "Note",
-  board: "Board",
-  said: "Message",
-  aside: "Aside",
-  subagent: "Subagent",
-  tool_call: "Tool",
-  thinking: "Thinking",
-  tool_output: "Output",
-};
-
 export default function Hit({
   hit,
   term,
@@ -119,13 +106,9 @@ export default function Hit({
 
   return (
     <>
-      {agent ? (
+      {agent && (
         <span className="palette-author">
           <AgentAvatar agent={agent} size={22} inline />
-        </span>
-      ) : (
-        <span className="palette-type" data-kind={kind}>
-          {labels[kind]}
         </span>
       )}
       <div className="palette-main">
@@ -172,9 +155,9 @@ export default function Hit({
           </div>
         )}
       </div>
-      <span className="tnum">
-        {location || hit.targetId ? "Open" : timestamp > 0 && formatRelative(timestamp)}
-      </span>
+      {!location && !hit.targetId && timestamp > 0 && (
+        <span className="tnum">{formatRelative(timestamp)}</span>
+      )}
     </>
   );
 }

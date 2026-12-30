@@ -343,6 +343,7 @@
 }
 
 .aside-advisor-menu-item {
+  gap: 6px;
   min-height: var(--hit-row);
   display: flex;
   align-items: center;

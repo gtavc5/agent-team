@@ -33,9 +33,7 @@ export function PrBadge({ pr, compact = false }: { pr: PrInfo; compact?: boolean
           title={`checks ${pr.checks}`}
         />
       ) : (
-        <span className="pr-checks-unknown" title="Checks unavailable" aria-label="no checks">
-          no checks
-        </span>
+        <span className="pr-checks-unknown">{checksTitle}</span>
       )}
     </a>
   );

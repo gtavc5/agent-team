@@ -1,6 +1,7 @@
 // @module-tag mixed-tier
 import { act, fireEvent, within } from "@testing-library/react";
 import asideEffort from "../../service/tests/corpus/aside-effort.json";
+import { flushEffects } from "./helpers/appTestKit";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   type AgentInfo,
@@ -339,15 +340,29 @@ describe("Message-anchored Aside", () => {
       });
       clickButton(app, "Expand");
       fireEvent.click(app.container.querySelector(".aside-card-body")!);
-      clickButton(app, "Add or remove models");
+      clickButton(app, "Add advisors");
       await act(() => vi.dynamicImportSettled());
       clickButton(app, /gemini 4 carbon/i);
       expect(app.getByLabelText("Reasoning effort for gemini 4 carbon")).toHaveProperty(
         "value",
         parent.effort,
       );
+      const add = app.getByRole("button", { name: /^Add (?!advisors$)/ });
+      fireEvent.click(add);
+      expect(add.textContent).toBe("Adding…");
+      expect(add).toHaveProperty("disabled", true);
     },
   );
+
+  it("keeps clipboard failure on the Aside copy action while the menu is open", async () => {
+    const { app } = bootReconnectAside();
+    clickButton(app, "Expand");
+    clickButton(app, "More actions for Perseus");
+    const item = app.getByRole("menuitem", { name: "Copy" });
+    // jsdom exposes neither Clipboard.writeText nor the browser fallback.
+    await flushEffects(() => fireEvent.click(item));
+    expect(app.getByRole("menuitem", { name: "Copy failed" })).toBe(item);
+  });
 
   it("inherits the parent's effort in the Aside draft", { tags: ["fast"] }, async () => {
     const { parent, advisor } = asideEffort.draft;

@@ -426,9 +426,27 @@ describe("a real server saving histories", () => {
         userMsg("u1", "Check memory usage", 1000),
         msg("a1", "Memory looks clean.", 1001),
       ]),
+      ws("waiting", [
+        msg("old", "Earlier answer", 1100),
+        userMsg("latest", "One more question", 1101),
+      ]),
     ]);
     await using server = await start(fixture);
-    expect(initialWorkspace(server.frames, "ws-a").lastPreview).toBe("Memory looks clean.");
+    expect(initialWorkspace(server.frames, "ws-a")).toMatchObject({
+      messages: [],
+      lastPreview: "Memory looks clean.",
+      lastExchange: {
+        kind: "agent",
+        id: "a1",
+        agentId: "a-1",
+        prompt: { id: "u1", text: "Check memory usage" },
+      },
+    });
+    expect(initialWorkspace(server.frames, "waiting")).toMatchObject({
+      messages: [],
+      lastPreview: "One more question",
+      lastExchange: { kind: "user", id: "latest" },
+    });
 
     const session = server.session("ws-a");
     Object.assign(session, {
@@ -870,6 +888,10 @@ describe("a real server saving histories", () => {
       beforeFrames,
     );
     // The follow-up message_done frame carries full events, never summarized ones.
+    expect(doneFrame).toMatchObject({
+      lastPreview: "Done.",
+      lastExchange: { kind: "agent", id: liveReply.id, agentId: liveReply.agentId },
+    });
     const doneEvents = doneFrame.events as StreamEvent[];
     expect(doneEvents[0].content).toBe("full-turn-thinking");
     expect(doneEvents[1].toolResult).toBe("live-file-body");

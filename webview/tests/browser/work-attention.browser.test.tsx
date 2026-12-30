@@ -10,6 +10,76 @@ import { agent, project, workspace } from "../helpers/fixtures";
 
 afterEach(cleanupSocketApp);
 
+it("keeps turn Stop separate from ending background work in Agents", async () => {
+  await themedViewport(390, 844, "light");
+  const worker = workspace("Parser", {
+    agents: [
+      agent("one", { name: "Reviewer", state: "working", busy: true }),
+      agent("two", {
+        name: "Builder",
+        backend: "pi",
+        state: "waiting",
+        backgroundTasks: [
+          {
+            id: "build",
+            type: "local_agent",
+            description: "Compile",
+            since: Date.now(),
+            cancellable: true,
+          },
+        ],
+      }),
+      agent("three", {
+        name: "Watcher",
+        backend: "codex",
+        state: "waiting",
+        backgroundTasks: [
+          {
+            id: "watch",
+            type: "local_bash",
+            description: "Watch files",
+            since: Date.now(),
+            cancellable: false,
+          },
+        ],
+      }),
+    ],
+  });
+  const { sock } = mountSocketApp(worker.id, initFrame([worker]));
+  await button("Agents and sessions").click();
+  const panel = page.getByRole("dialog", { name: "Agents" });
+  const actions = () => sock.frames("interrupt", "abort", "cancel_subagent");
+  await button("Stop Reviewer", panel).click();
+  expect(actions()).toEqual([{ type: "interrupt", workspaceId: worker.id, agentId: "one" }]);
+  await button("Background task actions", panel).click();
+  const end = button("End turns and background tasks", panel);
+  await expect.element(end).toBeVisible();
+  expect(actions()).toHaveLength(1);
+  await end.click();
+  expect(actions().slice(1)).toEqual([
+    { type: "cancel_subagent", workspaceId: worker.id, agentId: "two", taskId: "build" },
+    { type: "abort", workspaceId: worker.id, agentId: "three" },
+    { type: "interrupt", workspaceId: worker.id, agentId: "one" },
+  ]);
+});
+
+it("shows reporting status and consequences before changing a worker’s participation", async () => {
+  await themedViewport(390, 844, "light");
+  const worker = workspace("Parser", {
+    projectLink: { projectId: "p", role: "worker", unreported: true },
+    agents: [agent("w")],
+  });
+  const { sock } = mountSocketApp(worker.id, initFrame([worker], { projects: [project("p")] }));
+  await button("Not reporting").click();
+  const menu = page.getByRole("group", { name: "Not reporting" });
+  await expect.element(menu.getByText("Enables board and issue edits")).toBeVisible();
+  expect(sock.frames("set_reporting")).toEqual([]);
+  await menu.getByRole("button", { name: /^Report to lead/ }).click();
+  expect(sock.frames("set_reporting")).toEqual([
+    { type: "set_reporting", workspaceId: worker.id, reports: true },
+  ]);
+});
+
 it("keeps Lead review out of Needs you and shows independent review requests across reconnect", async () => {
   await themedViewport(1280, 800, "light");
   const lead = workspace("lead", {

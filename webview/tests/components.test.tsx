@@ -37,11 +37,14 @@ describe("SubAgentItem", () => {
     }));
     const ev = sa({ status: "completed" });
     const trace = [{ ...ev, subagent: { ...ev.subagent, events } }];
+    let receiveEarlier!: () => void;
     const scope: NonNullable<React.ContextType<typeof SubagentTraceContext>> = {
       workspaceId: "ws",
       epoch: 1,
       requestPage: ({ taskId }, window, receive) => {
-        receive(readTracePage(1, trace, taskId, { ...window, limit: 1 }));
+        const deliver = () => receive(readTracePage(1, trace, taskId, { ...window, limit: 1 }));
+        if (window.direction === "before") receiveEarlier = deliver;
+        else deliver();
         return () => {};
       },
     };
@@ -59,6 +62,10 @@ describe("SubAgentItem", () => {
     click("more");
     expect(view.getByText("Latest result")).toBeTruthy();
     click("Earlier");
+    expect(button("Earlier").getAttribute("aria-busy")).toBe("true");
+    expect(view.getByText("Latest result")).toBeTruthy();
+    act(receiveEarlier);
+    expect(button("Earlier").hasAttribute("aria-busy")).toBe(false);
     expect(view.queryByText("Latest result")).toBeNull();
     expect(view.queryByText("Earlier result")).toBeNull();
     expect(button("Earlier").disabled).toBe(true);

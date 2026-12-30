@@ -48,7 +48,7 @@ function LocalWallpaper() {
   const [dragging, setDragging] = useState(false);
   // An unreadable record may still need to be cleared. Only null means empty.
   const [wallpaper, setWallpaper] = useState<Wallpaper | null>();
-  const [busy, setBusy] = useState(true);
+  const [pending, setPending] = useState<"read" | "choose" | "clear" | null>("read");
   const [error, setError] = useState("");
 
   useEffect(() => {
@@ -57,12 +57,12 @@ function LocalWallpaper() {
       (saved) => {
         if (!current) return;
         setWallpaper(saved);
-        setBusy(false);
+        setPending(null);
       },
       () => {
         if (!current) return;
         setError("Wallpaper storage unavailable.");
-        setBusy(false);
+        setPending(null);
       },
     );
     return () => {
@@ -83,8 +83,8 @@ function LocalWallpaper() {
   }, [wallpaper]);
 
   async function change(file: File | null) {
-    if (busy) return;
-    setBusy(true);
+    if (pending) return;
+    setPending(file ? "choose" : "clear");
     setError("");
     let failure = "Could not read image. Choose another file.";
     try {
@@ -96,7 +96,7 @@ function LocalWallpaper() {
     } catch {
       setError(failure);
     } finally {
-      setBusy(false);
+      setPending(null);
     }
   }
 
@@ -135,27 +135,32 @@ function LocalWallpaper() {
         <button
           type="button"
           className="wallpaper-choose"
-          disabled={busy}
+          disabled={!!pending}
+          aria-busy={pending === "choose"}
           onClick={() => input.current?.click()}
         >
-          {wallpaper ? (
-            "Replace"
+          {pending === "choose" ? (
+            <Icon name="refresh" className="action-spinning" />
           ) : (
-            <>
-              <Icon name="image" /> Choose or drop wallpaper
-            </>
+            !wallpaper && <Icon name="image" />
           )}
+          {wallpaper ? "Replace" : "Choose or drop wallpaper"}
         </button>
-        {(wallpaper || (wallpaper === undefined && error)) && (
+        {wallpaper !== null && pending !== "read" && (
           <button
             type="button"
             className="wallpaper-clear"
-            disabled={busy}
+            disabled={!!pending}
+            aria-busy={pending === "clear"}
             aria-label="Clear wallpaper"
             title="Clear wallpaper"
             onClick={() => void change(null)}
           >
-            <Icon name="trash" />
+            {pending === "clear" ? (
+              <Icon name="refresh" className="action-spinning" />
+            ) : (
+              <Icon name="trash" />
+            )}
           </button>
         )}
         {wallpaper && (
@@ -173,9 +178,9 @@ function LocalWallpaper() {
           </div>
         )}
       </div>
-      {(busy || error) && (
+      {(pending === "read" || error) && (
         <span className="appearance-status" role="status">
-          {busy ? "Loading…" : error}
+          {pending === "read" ? "Loading…" : error}
         </span>
       )}
     </>

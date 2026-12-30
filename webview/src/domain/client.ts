@@ -183,6 +183,7 @@ export const DEFAULT_USER = { name: "You", avatar: "avatars/header.jpg" };
 
 export interface DialogClientState {
   answeredEpoch?: number;
+  answeredOption?: number;
   cancelling?: boolean;
   draft?: string;
   rejection?: string;

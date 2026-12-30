@@ -139,8 +139,13 @@
   }
 }
 @container (max-width: 352px) {
-  .voice-btn-label {
+  .voice-btn-done .icon,
+  .voice-btn-send .icon {
     display: none;
+  }
+  .voice-btn {
+    padding-inline: var(--space-1);
+    font-size: var(--fs-meta);
   }
   .voice-live {
     gap: var(--space-1);
@@ -152,7 +157,7 @@
     width: 2px;
   }
 }
-@container (max-width: 252px) {
+@container (max-width: 300px) {
   .voice-meter {
     display: none;
   }

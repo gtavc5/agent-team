@@ -2,48 +2,13 @@ import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { Icon, type IconName } from "../ui/Icon";
 import { useManagedPopover } from "../ui/selectionOverlay";
+import { telemetryTarget } from "../ui/telemetryEvents";
 import "./SidebarPopover.css";
 
-export function SidebarPopover({
-  label,
-  heading,
-  icon,
-  triggerContent,
-  onOpenChange,
-  headerAction,
-  sidebarOpen,
-  triggerClass,
-  className,
-  hint,
-  hoverPreview,
-  children,
-}: {
-  label: string;
-  heading?: string;
-  icon?: IconName;
-  triggerContent?: ReactNode;
-  headerAction?: ReactNode;
-  onOpenChange?: (open: boolean) => void;
-  sidebarOpen: boolean;
-  triggerClass?: string;
-  className: string;
-  hint?: string;
-  hoverPreview?: boolean;
-  children: ReactNode | ((open: boolean) => ReactNode);
-}) {
-  const id = useId();
-  const [open, setOpen] = useState(false);
+export function useSidebarPopover(open: boolean, visible: boolean) {
   const trigger = useRef<HTMLButtonElement>(null);
   const panel = useRef<HTMLElement>(null);
   const syncManagedPopover = useManagedPopover(panel, trigger, { restoreFocusOnEscape: true });
-  const previewing = useRef(false);
-  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  useEffect(() => () => clearTimeout(timer.current), []);
-  // Leave enough time to cross the gap between the trigger and the preview.
-  const leavePreview = () => {
-    clearTimeout(timer.current);
-    if (previewing.current) timer.current = setTimeout(() => panel.current?.hidePopover(), 250);
-  };
   // Keep the top-layer popover attached to its trigger through keyboard collapse and resize.
   useEffect(() => {
     if (!open || !trigger.current) return;
@@ -63,9 +28,52 @@ export function SidebarPopover({
     };
   }, [open]);
   useEffect(() => {
-    if (!sidebarOpen) panel.current?.hidePopover?.();
-  }, [sidebarOpen]);
+    if (!visible) panel.current?.hidePopover?.();
+  }, [visible]);
 
+  return { trigger, panel, syncManagedPopover };
+}
+
+export function SidebarPopover({
+  label,
+  heading,
+  icon,
+  triggerContent,
+  onOpenChange,
+  headerAction,
+  sidebarOpen,
+  triggerClass,
+  telemetry,
+  className,
+  hint,
+  hoverPreview,
+  children,
+}: {
+  label: string;
+  heading?: string | null;
+  icon?: IconName;
+  triggerContent?: ReactNode;
+  headerAction?: ReactNode;
+  onOpenChange?: (open: boolean) => void;
+  sidebarOpen: boolean;
+  triggerClass?: string;
+  telemetry?: Parameters<typeof telemetryTarget>[0];
+  className: string;
+  hint?: string;
+  hoverPreview?: boolean;
+  children: ReactNode | ((open: boolean) => ReactNode);
+}) {
+  const id = useId();
+  const [open, setOpen] = useState(false);
+  const { trigger, panel, syncManagedPopover } = useSidebarPopover(open, sidebarOpen);
+  const previewing = useRef(false);
+  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  useEffect(() => () => clearTimeout(timer.current), []);
+  // Leave enough time to cross the gap between the trigger and the preview.
+  const leavePreview = () => {
+    clearTimeout(timer.current);
+    if (previewing.current) timer.current = setTimeout(() => panel.current?.hidePopover(), 250);
+  };
   return (
     <>
       <button
@@ -102,6 +110,7 @@ export function SidebarPopover({
               }
             : undefined
         }
+        {...telemetryTarget(telemetry)}
         className={triggerClass}
         aria-label={label}
         aria-description={hint}
@@ -131,7 +140,7 @@ export function SidebarPopover({
             onOpenChange?.(visible);
           }}
         >
-          {(open || typeof children !== "function") && (
+          {heading !== null && (open || typeof children !== "function") && (
             <header>
               <h2 title={hint}>{heading ?? label}</h2>
               {headerAction}

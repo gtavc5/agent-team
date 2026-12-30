@@ -32,6 +32,7 @@ import {
 import {
   agentNameColor,
   agentState,
+  canInterruptTurn,
   sessionName,
   sessionState,
   sessionWork,
@@ -47,6 +48,7 @@ import {
 } from "./SessionTasks";
 import { CopyButton } from "../ui/CopyButton";
 import { Icon } from "../ui/Icon";
+import { ActionMenu } from "../ui/ActionMenu";
 import { isSelectionOverlayTarget, useManagedPopover } from "../ui/selectionOverlay";
 import { ContextRing, contextPercent } from "../ui/ContextRing";
 import { InlineMd } from "../chat/markdown";
@@ -55,7 +57,7 @@ import { ReportSwitch } from "../workspace/ReportSwitch";
 
 export interface AgentsPanelActions extends TaskActions {
   onOpen: (workspaceId: string) => void;
-  onStop: (workspaceId: string) => void;
+  onStop: (workspaceId: string, agentIds: string[]) => void;
   onArchive: (workspaceId: string) => void;
   onRestore: (workspaceId: string) => void;
   onSetReporting: (workspaceId: string, reports: boolean) => void;
@@ -246,11 +248,9 @@ function SessionCard({
         ({ objective, task }) => !repeated(objective.title) || (task && !repeated(task.text)),
       )
     : [];
-  // Stop ends a running turn; background work has its own stops.
   const busy = state === "working" || state === "waiting";
-  const canStop =
-    state === "working" ||
-    (connected && state !== "archived" && w.agents.some((a) => a.networkWaiting || a.retryPending));
+  const turns =
+    connected && state !== "archived" && !readOnly ? w.agents.filter(canInterruptTurn) : [];
   const name = sessionName(w, project);
   const tasks = workCount([w]);
   const branch = w.git?.branch;
@@ -268,16 +268,58 @@ function SessionCard({
       )}
     </>
   );
-  const stop = readOnly ? null : (
-    <button
-      className="panel-btn danger ap-icon-action"
-      aria-label="Stop"
-      title={`Stop the current turn in ${name}`}
-      onClick={() => actions.onStop(w.id)}
-    >
-      <Icon name="stop" />
-    </button>
-  );
+  function endSessionWork() {
+    const interrupt: string[] = [];
+    for (const agent of w.agents) {
+      const tasks = outstandingBackgroundTasks(agent);
+      const cancellable = tasks.filter((task) => task.cancellable !== false);
+      if (tasks.length && !cancellable.length) {
+        actions.onEndAgent(w.id, agent.id);
+        continue;
+      }
+      // Detached Pi runners use the parent bridge to cancel. Tearing down
+      // that process here would interrupt their cancellation requests.
+      for (const task of cancellable) actions.onStopTask(w.id, agent.id, task.id);
+      if (turns.includes(agent)) interrupt.push(agent.id);
+    }
+    if (interrupt.length) actions.onStop(w.id, interrupt);
+  }
+  const stop =
+    turns.length === 0 ? null : turns.length === 1 ? (
+      <button
+        type="button"
+        className="panel-btn danger ap-icon-action"
+        aria-label={`Stop ${turns[0].name}`}
+        title={`Stop ${turns[0].name}'s current turn`}
+        onClick={() => actions.onStop(w.id, [turns[0].id])}
+      >
+        <Icon name="stop" />
+      </button>
+    ) : (
+      <ActionMenu
+        label="Choose current turns to stop"
+        triggerClass="panel-btn danger ap-icon-action"
+        triggerContent={<Icon name="stop" />}
+        listClass="ap-action-list"
+      >
+        {turns.map((agent) => (
+          <button type="button" key={agent.id} onClick={() => actions.onStop(w.id, [agent.id])}>
+            Stop {agent.name}
+          </button>
+        ))}
+        <button
+          type="button"
+          onClick={() =>
+            actions.onStop(
+              w.id,
+              turns.map((a) => a.id),
+            )
+          }
+        >
+          Stop all current turns ({turns.length})
+        </button>
+      </ActionMenu>
+    );
   return (
     <section
       className={`ap-session ss-${state}${flat ? " ap-session-flat" : ""}${active ? " active" : ""}${open ? " open" : ""}`}
@@ -338,7 +380,7 @@ function SessionCard({
       {!flat && (
         <div className="ap-fold" inert={open} aria-hidden={open}>
           <div inert={moving}>
-            {(!open || moving) && (w.agents.length > 0 || canStop || w.pr != null) && (
+            {(!open || moving) && (w.agents.length > 0 || w.pr != null) && (
               <div className="ap-brief">
                 {w.agents.map((a) => (
                   <span key={a.id} className="ap-brief-agent">
@@ -354,7 +396,7 @@ function SessionCard({
                 ))}
                 {tasks > 0 && <span className="ap-brief-tasks">{tasks} in background</span>}
                 {w.pr && <PrBadge pr={w.pr} compact />}
-                {canStop && <span className="ap-actions">{stop}</span>}
+                {stop && <span className="ap-actions">{stop}</span>}
               </div>
             )}
           </div>
@@ -420,25 +462,31 @@ function SessionCard({
                   <span className="ap-readonly sealed-badge">Sealed (read-only)</span>
                 ) : (
                   <span className="ap-actions">
-                    {tasks > 0 && (
-                      <button
-                        className="panel-btn danger"
-                        title="Stop the turn and every background task of this session"
-                        onClick={() => actions.onStopAll(w.id)}
-                      >
-                        Stop everything
-                      </button>
-                    )}
                     <ReportSwitch
                       link={w.projectLink}
-                      className=""
                       onSet={(reports) => actions.onSetReporting(w.id, reports)}
                     />
                     {state === "archived" ? (
                       <button className="panel-btn" onClick={() => actions.onRestore(w.id)}>
                         Restore
                       </button>
-                    ) : canStop ? (
+                    ) : tasks > 0 ? (
+                      <span className="ap-stop-controls">
+                        {stop}
+                        <ActionMenu
+                          label="Background task actions"
+                          triggerClass="panel-btn ap-icon-action"
+                          triggerContent={<Icon name={stop ? "chevronDown" : "pending"} />}
+                          listClass="ap-action-list"
+                        >
+                          <button type="button" disabled={!connected} onClick={endSessionWork}>
+                            {turns.length
+                              ? "End turns and background tasks"
+                              : "End all background tasks"}
+                          </button>
+                        </ActionMenu>
+                      </span>
+                    ) : stop ? (
                       stop
                     ) : (
                       !busy &&
@@ -811,9 +859,13 @@ function AgentRow({
           }
           title={confirmation === "clear" ? `Clear ${a.name}'s context?` : `Remove ${a.name}?`}
           body={
-            confirmation === "clear"
-              ? "The agent will start with a fresh context."
-              : "This agent will be removed from the session."
+            confirmation === "remove"
+              ? "Stops this agent and discards your messages still queued for it."
+              : a.retryPending
+                ? "Clearing context cancels the pending retry."
+                : a.busy
+                  ? "YAAT may leave the context unchanged while this agent is busy."
+                  : "The next turn starts without the previous conversation."
           }
           confirmLabel={confirmation === "clear" ? "Clear context" : "Remove agent"}
           danger

@@ -41,7 +41,7 @@ import { telemetryTarget } from "../ui/telemetryEvents";
 import { PHONE } from "../ui/viewportFacts";
 import { fitComposer } from "../viewport/fitComposer";
 import { ExtensionNotices, ExtensionUi } from "../workspace/ExtensionUi";
-import { agentQueues } from "../workspace/agents";
+import { agentQueues, canInterruptTurn } from "../workspace/agents";
 import { AgentAvatar, Avatar } from "../workspace/avatar";
 import { shortModel } from "../workspace/models";
 import { AsideComposerBar, useAsideScope } from "./AsideComposerBar";
@@ -52,7 +52,7 @@ import { StopControl } from "./StopControl";
 import type { ComposerDraftStore, ComposerDraftTarget } from "./draftStore";
 import { useComposerDraftState } from "./useComposerDraft";
 
-import type { Activation } from "./CaptureTools";
+import type { Activation, PickDisplay } from "./CaptureTools";
 import type { TranscriptReader } from "../viewport/transcriptReader";
 
 let captureToolsPromise: Promise<typeof import("./CaptureTools")> | null = null;
@@ -89,7 +89,7 @@ function commandLabel(cmd: CommandInfo): [IconName, string] {
       case "model":
         return ["diamond", "Switch model, keeping the conversation"];
       case "fast":
-        return ["bolt", "Toggle Fast for this session or all sessions"];
+        return ["bolt", "/fast on for this agent · /fast 8h or /fast reset for all sessions"];
       case "goal":
         return ["pin", "Set, inspect or clear a persistent goal"];
       case "context":
@@ -170,7 +170,6 @@ export interface ChatComposerProps {
   onExitAsideScope?: () => void;
   onSelectAsideAgent?: (agentId: string | null) => void;
   onFocusMainComposer?: () => void;
-  onCreateWorkspace?: () => void;
 }
 
 type MentionCandidate = {
@@ -201,7 +200,6 @@ export const ChatComposer = memo(function ChatComposer({
   onExitAsideScope,
   onSelectAsideAgent,
   onFocusMainComposer,
-  onCreateWorkspace,
 }: ChatComposerProps) {
   const client = useServerClient();
   const { connected } = useConnectionStatus();
@@ -250,7 +248,8 @@ export const ChatComposer = memo(function ChatComposer({
 
   const [activation, setActivation] = useState<Activation | null>(null);
   const [capturing, setCapturing] = useState(false);
-  const [picking, setPicking] = useState(false);
+  const [picking, setPicking] = useState<PickDisplay>(null);
+  const [pendingBox, setPendingBox] = useState(false);
   const draftKey = draftTarget?.key ?? workspace.id;
   const agents = isLiveAside && resolvedAside ? resolvedAside.agents : workspace.agents;
   const hasAgents = isDraftAside || agents.length > 0;
@@ -390,16 +389,7 @@ export const ChatComposer = memo(function ChatComposer({
     : mentioned.length
       ? mentioned.some(({ agent }) => agentQueues(agent))
       : !!targetAgent && agentQueues(targetAgent);
-  const stoppableAgents =
-    connected && !isDraftAside
-      ? agents.filter(
-          (a) =>
-            a.networkWaiting ||
-            a.retryPending ||
-            agentQueues(a) ||
-            (a.busy && a.lastStreamAt != null),
-        )
-      : [];
+  const stoppableAgents = connected && !isDraftAside ? agents.filter(canInterruptTurn) : [];
 
   const commands = useAgentCommands(workspace.id, targetAgent?.id);
   const mentionCandidates: MentionCandidate[] = (() => {
@@ -578,11 +568,11 @@ export const ChatComposer = memo(function ChatComposer({
     draftStore.focusDraft(draftTarget);
   };
   const sendDraft = () => {
-    if (!draftTarget || multiple) return;
+    if (!draftTarget || multiple || pendingBox) return;
     void handleSend(draftTarget, targetAgent?.id ?? null);
   };
   const sendFromComposer = () => {
-    if (multiple) return;
+    if (multiple || pendingBox) return;
     if (fastUntil && Date.now() < fastUntil && globalOnly && commandText.trim() === "/fast") {
       requestFast(text);
       return;
@@ -634,14 +624,22 @@ export const ChatComposer = memo(function ChatComposer({
   const hasDraftPicks =
     !isDraftAside || (asideScope?.kind === "draft" && asideScope.picks.length > 0);
   const canSend =
-    (!!text.trim() || !!note || annotations.length > 0 || attachments.length > 0) && hasDraftPicks;
+    !pendingBox &&
+    (!!text.trim() || !!note || annotations.length > 0 || attachments.length > 0) &&
+    hasDraftPicks;
   const recipient = !inAsideScope && agents.length > 1 ? targetAgent : null;
-  const showPrimary = !!recipient || !targetBusy || canSend || sending || uploading;
+  const showPrimary = !!recipient || !targetBusy || canSend || sending || uploading || pendingBox;
   // Chip and Queue mount after the input event, changing the available line width.
   useLayoutEffect(() => {
     if (textareaRef.current) fitComposer(textareaRef.current);
   }, [chipAction, showPrimary, textareaRef]);
-  const primaryLabel = uploading ? "Uploading..." : targetBusy ? "Queue" : "Send";
+  const primaryLabel = pendingBox
+    ? "Preparing selection…"
+    : uploading
+      ? "Uploading..."
+      : targetBusy
+        ? "Queue"
+        : "Send";
 
   const handleKeyDown = (e: KeyboardEvent) => {
     if (isImeKeyEvent(e, composingRef.current, compositionEndTsRef.current)) return;
@@ -738,6 +736,7 @@ export const ChatComposer = memo(function ChatComposer({
   return (
     <div
       className="input-area"
+      data-picking={picking ?? undefined}
       onDragOver={(event) => {
         if (event.dataTransfer.types.includes("Files")) event.preventDefault();
       }}
@@ -936,9 +935,6 @@ export const ChatComposer = memo(function ChatComposer({
                         {description}
                       </div>
                     )}
-                    {selected && panel && cmd.name === "fast" && (
-                      <div className="command-fast-note">Local: on · Global: 8h / reset</div>
-                    )}
                   </div>
                 </div>
               );
@@ -962,7 +958,6 @@ export const ChatComposer = memo(function ChatComposer({
               draftTarget && draftStore.updateDraftPick(draftTarget, model, patch)
             }
             onSelectAsideAgent={selectAsideAgent}
-            onCreateSession={onCreateWorkspace}
             onInvitingChange={setAsideInviting}
             projectSealed={projectSealed}
             onClose={(reason) => {
@@ -1027,6 +1022,7 @@ export const ChatComposer = memo(function ChatComposer({
         </div>
       )}
       <ExtensionUi workspace={stopTargetWs} ui={extensionUi} placement="aboveEditor" />
+      <div className="pick-slot" aria-hidden="true" />
       <div
         className={`composer-dock${isFusedDock ? " fused" : ""}`}
         onKeyDown={(e) => {
@@ -1172,6 +1168,7 @@ export const ChatComposer = memo(function ChatComposer({
                 activation,
                 onNotice,
                 setCapturing,
+                setPendingBox,
                 setPicking,
                 annotations,
                 note,
@@ -1185,7 +1182,9 @@ export const ChatComposer = memo(function ChatComposer({
                 targetBusy,
               }}
               disabled={!hasAgents || projectSealed || uploading || sending}
-              onSend={sendDraft}
+              onSend={
+                annotations.length || note || attachments.length ? sendDraft : sendFromComposer
+              }
             />
           </Suspense>
         )}
@@ -1220,8 +1219,8 @@ export const ChatComposer = memo(function ChatComposer({
           <input ref={fileInputRef} type="file" multiple hidden onChange={handleFileSelect} />
           <PenTools
             key={`pen:${draftKey}`}
-            active={picking}
-            count={annotations.length}
+            active={!!picking}
+            count={picking ? 0 : annotations.length}
             disabled={projectSealed || capturing}
             onPick={() => setActivation({ kind: "toggle", ws: draftKey })}
             onAttach={
@@ -1256,6 +1255,7 @@ export const ChatComposer = memo(function ChatComposer({
             ref={textareaRef}
             className="chat-input"
             name="chat-message"
+            aria-label={projectSealed ? "Project sealed (read-only)" : undefined}
             aria-controls={activeCmd ? commandListId : undefined}
             aria-activedescendant={activeCmdId}
             autoComplete="off"
@@ -1281,20 +1281,22 @@ export const ChatComposer = memo(function ChatComposer({
             disabled={!hasAgents || projectSealed}
             placeholder={
               projectSealed
-                ? "Project sealed (read-only)"
-                : isDraftAside
-                  ? asideScope?.kind === "draft" && asideScope.picks.length === 0
-                    ? "Pick a model, then ask..."
-                    : "Ask aside about this message..."
-                  : isLiveAside
-                    ? selectedAsideAgent
-                      ? `Reply to ${selectedAsideAgent.name}...`
-                      : "Ask aside, or @mention an advisor..."
-                    : agents.length > 1 && targetAgent
-                      ? `Message ${targetAgent.name}, @ to switch...`
-                      : window.matchMedia?.(PHONE).matches
-                        ? "Message, or / for commands"
-                        : "Type / for commands, or send a message..."
+                ? undefined
+                : picking && !inAsideScope && agents.length === 1
+                  ? "Add a note…"
+                  : isDraftAside
+                    ? asideScope?.kind === "draft" && asideScope.picks.length === 0
+                      ? "Pick a model, then ask..."
+                      : "Ask aside about this message..."
+                    : isLiveAside
+                      ? selectedAsideAgent
+                        ? `Reply to ${selectedAsideAgent.name}...`
+                        : "Ask aside, or @mention an advisor..."
+                      : agents.length > 1 && targetAgent
+                        ? `Message ${targetAgent.name}, @ to switch...`
+                        : window.matchMedia?.(PHONE).matches
+                          ? "Message, or / for commands"
+                          : "Type / for commands, or send a message..."
             }
             rows={1}
           />
@@ -1340,7 +1342,7 @@ export const ChatComposer = memo(function ChatComposer({
               disabled={
                 !canSend || !!multiple || !hasAgents || sending || uploading || projectSealed
               }
-              aria-busy={sending || uploading || undefined}
+              aria-busy={sending || uploading || pendingBox || undefined}
               aria-label={primaryLabel}
               title={
                 isDraftAside
@@ -1358,7 +1360,7 @@ export const ChatComposer = memo(function ChatComposer({
                         : "Send"
               }
             >
-              <Icon name={uploading ? "pending" : targetBusy ? "queue" : "up"} />
+              <Icon name={uploading || pendingBox ? "pending" : targetBusy ? "queue" : "up"} />
               <SendAvatar agent={recipient} />
             </button>
           )}

@@ -541,21 +541,6 @@
     -webkit-line-clamp: 3;
   }
 }
-.command-fast-note {
-  color: var(--accent-action-text);
-  margin-top: 3px;
-  grid-column: 1 / -1;
-  /* Selection must not move a different command under the pointer before click. */
-  .command-item:not(:only-child) & {
-    grid-area: 1 / 2;
-    margin-top: 0;
-    align-self: center;
-    font-size: var(--fs-tag);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-}
 .toast.composer-fast {
   display: flex;
   align-items: center;
@@ -944,6 +929,40 @@
     border: 0;
     border-radius: 0;
   }
+}
+/* The toolbar owns voice and send while selecting. Retain recipient,
+   attachment, schedule and stop controls on the original input row. */
+.input-area:is([data-picking="select"], [data-picking="typing"])
+  .input-row
+  :is(.btn-voice, .btn-primary-slot) {
+  display: none;
+}
+/* Keep composer menus clear of the top-layer toolbar. */
+.input-area[data-picking] {
+  --pick-space: 69px;
+  & .stop-popover,
+  & .schedule-popover {
+    bottom: calc(100% + var(--pick-space) + var(--composer-inset) + 6px);
+  }
+  & .input-row .btn-pick-toggle[aria-expanded="false"] {
+    background: transparent;
+    color: var(--text-muted);
+  }
+}
+.input-area[data-picking] :is(.composer-dock.fused, .composer-dock:not(.fused) .input-row) {
+  transition:
+    border-radius var(--motion-exit) ease-in-out,
+    border-color var(--motion-fast),
+    box-shadow var(--motion-fast);
+}
+.input-area[data-picking="typing"]
+  :is(.composer-dock.fused, .composer-dock:not(.fused) .input-row) {
+  border-start-start-radius: 0;
+  border-start-end-radius: 0;
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--island-border));
+  border-top-color: var(--glass-divider);
+  box-shadow: 0 2px 6px color-mix(in srgb, var(--accent) 7%, transparent);
+  transition-duration: var(--motion-panel);
 }
 .aside-scope-strip {
   display: flex;
@@ -1335,22 +1354,10 @@
   }
 }
 .aside-model-limit {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
   padding: 7px 12px 4px;
   border-top: 1px solid var(--border);
   font-size: var(--fs-meta);
   color: var(--text-muted);
-}
-.aside-model-limit-action {
-  flex-shrink: 0;
-  color: var(--accent-text);
-  &:hover:not(:disabled) {
-    background: var(--accent-soft);
-    border-color: var(--accent);
-  }
 }
 .aside-model-confirm {
   display: flex;

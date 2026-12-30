@@ -106,13 +106,9 @@ export function ObjectiveDetail({
         </DetailSection>
       )}
 
-      {!kept && (
+      {o.dependsOn.length > 0 && (
         <DetailSection title="Depends on">
-          {o.dependsOn.length ? (
-            <div className="bp-refs">{o.dependsOn.map(ref)}</div>
-          ) : (
-            <p className="bp-none">Nothing: it can start any time.</p>
-          )}
+          <div className="bp-refs">{o.dependsOn.map(ref)}</div>
         </DetailSection>
       )}
       {rel.unblocks.length > 0 && (

@@ -148,9 +148,9 @@ it("VerificationPanel blocks HTTP and public-suffix previews on HTTPS while allo
     true,
   );
   expect((await screen.findByRole("status")).textContent).toContain(
-    "Replace http://localhost:3000",
+    "Switch this browser’s shared preview from http://localhost:3000 to http://127.0.0.1:18765?",
   );
-  fireEvent.click(screen.getByRole("button", { name: "Replace" }));
+  fireEvent.click(screen.getByRole("button", { name: "Switch preview" }));
   expect(await screen.findByTitle("Live preview")).toBeTruthy();
   expect(localStorage.getItem(lease)).toBe("http://127.0.0.1:18765");
   shared.unmount();

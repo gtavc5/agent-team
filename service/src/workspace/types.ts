@@ -28,6 +28,7 @@ import type {
   ReviewVerdict,
   SystemMessageKind,
   WireMessage,
+  SessionPreview,
   WireWorkspaceInfo,
 } from "../../../shared/workspace-types";
 export {
@@ -232,7 +233,7 @@ export interface WorkspaceInfo extends Omit<
   unread: number;
 }
 
-export interface WorkspaceState {
+export interface WorkspaceState extends SessionPreview {
   leadOutage?: LeadOutage;
   id: string;
   name: string;
@@ -246,7 +247,6 @@ export interface WorkspaceState {
   messages?: Message[];
   createdAt: number;
   lastActivityAt?: number;
-  lastPreview?: string;
   archivedAt?: number | null;
   sealed?: boolean;
   projectLink?: ProjectLink;

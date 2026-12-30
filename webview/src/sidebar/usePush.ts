@@ -1,3 +1,4 @@
+import type { ActionStatus } from "./FeedbackButton";
 import { productionRoot } from "../ui/builds";
 import { useEffect, useRef, useState } from "react";
 
@@ -25,8 +26,6 @@ function applicationKey(key: string) {
 }
 
 class PushApiError extends Error {}
-
-type PushStatus = { text: string; tone?: "saved" | "error" };
 
 function failure(error: unknown, fallback: string) {
   return error instanceof PushApiError ? error.message : fallback;
@@ -59,27 +58,14 @@ export function usePush(connected: boolean) {
   const stale = useRef<PushSubscription | null>(null);
   const [key, setKey] = useState("");
   const [sub, setSub] = useState<PushSubscription | null>(null);
-  const [status, setStatus] = useState<PushStatus>();
+  const [status, setStatus] = useState<ActionStatus>();
+  const [testStatus, setTestStatus] = useState<ActionStatus>();
   const [busy, setBusy] = useState(false),
     [testing, setTesting] = useState(false);
   const [attempt, setAttempt] = useState(0);
   const guidance = pushGuidance();
 
   const latestAction = useRef(0);
-
-  useEffect(() => {
-    if (!status || busy || testing) return;
-    const timer = setTimeout(() => setStatus(undefined), status.tone === "error" ? 8000 : 4000);
-    return () => clearTimeout(timer);
-  }, [status, busy, testing]);
-
-  // Fence async status updates so a slow background init or earlier click cannot clobber a newer gesture.
-  function startAction() {
-    const id = ++latestAction.current;
-    return (text: string, tone?: PushStatus["tone"]) => {
-      if (latestAction.current === id) setStatus(text ? { text, tone } : undefined);
-    };
-  }
 
   useEffect(() => {
     if (!connected || guidance) return;
@@ -114,7 +100,7 @@ export function usePush(connected: boolean) {
         if (latestAction.current === id) {
           setStatus(
             mismatch
-              ? { text: "Notification key changed. Enable notifications again." }
+              ? { text: "Notification key changed. Enable notifications again.", tone: "renew" }
               : undefined,
           );
         }
@@ -138,31 +124,29 @@ export function usePush(connected: boolean) {
 
   async function toggle() {
     if (busy) return;
-    const report = startAction();
-    if (guidance || !connected) {
-      report(guidance || "Push service offline", "error");
-      return true;
-    }
+    if (guidance || !connected) return;
     if (!registration || !key) {
-      report("Preparing notifications…");
-      setAttempt((n) => n + 1);
-      return true;
+      // Let the in-flight setup finish. Only restart a failed attempt.
+      if (status?.tone === "error") setAttempt((n) => n + 1);
+      setStatus({ text: "Preparing notifications…", tone: "preparing" });
+      return;
     }
+    ++latestAction.current;
     setBusy(true);
-    report(sub ? "Turning notifications off…" : "Turning notifications on…");
+    setStatus({ text: sub ? "Turning notifications off…" : "Turning notifications on…" });
     try {
       if (sub) {
         await api("unsubscribe", { endpoint: sub.endpoint });
         await sub.unsubscribe();
         setSub(null);
-        report("Notifications off", "saved");
+        setStatus({ text: "Notifications off", tone: "saved" });
       } else {
         if (
           Notification.permission !== "granted" &&
           (await Notification.requestPermission()) !== "granted"
         ) {
-          report(pushGuidance() || "Permission not granted", "error");
-          return true;
+          setStatus({ text: pushGuidance() || "Permission not granted", tone: "error" });
+          return;
         }
         if (stale.current) {
           await api("unsubscribe", { endpoint: stale.current.endpoint });
@@ -181,17 +165,16 @@ export function usePush(connected: boolean) {
           throw error;
         }
         setSub(next);
-        report("Notifications on", "saved");
+        setStatus({ text: "Notifications on", tone: "saved" });
       }
     } catch (error) {
-      report(failure(error, "Notification update failed. Try again."), "error");
-      return true;
+      setStatus({ text: failure(error, "Notification update failed. Try again."), tone: "error" });
     } finally {
       setBusy(false);
     }
   }
 
-  const receipt = useRef<((status: PushStatus) => void) | null>(null);
+  const receipt = useRef<((status: ActionStatus) => void) | null>(null);
   useEffect(() => {
     const worker = navigator.serviceWorker;
     if (!worker) return;
@@ -202,7 +185,7 @@ export function usePush(connected: boolean) {
       receipt.current?.(
         data.ok
           ? {
-              text: "Test notification received here. If hidden, check system notification settings.",
+              text: "Test notification received here.",
               tone: "saved",
             }
           : {
@@ -221,14 +204,13 @@ export function usePush(connected: boolean) {
   }, []);
 
   async function testPush() {
-    if (testing || !connected) return;
-    const report = startAction();
+    if (receipt.current || !connected) return;
     // The browser can receive the push before the broadcast HTTP response.
-    const delivery = new Promise<PushStatus>((resolve) => {
+    const delivery = new Promise<ActionStatus>((resolve) => {
       receipt.current = resolve;
     });
     setTesting(true);
-    report("Sending test push…");
+    setTestStatus({ text: "Sending test push…" });
     try {
       const { accepted, expired, failed } = await api<{
         accepted: number;
@@ -240,12 +222,18 @@ export function usePush(connected: boolean) {
         .join(", ");
       const relay = accepted ? `Sent to push relay (${accepted})` : "";
       if (!relay && !problems) {
-        report(sub || guidance ? "No subscribed devices" : "Enable notifications first");
+        setTestStatus({
+          text: sub || guidance ? "No subscribed devices" : "Enable notifications first",
+          tone: "error",
+        });
         return;
       }
-      const result = (text: string, tone?: PushStatus["tone"]) =>
-        report([text, problems].filter(Boolean).join(" · "), problems ? "error" : tone);
-      result(relay);
+      const result = (text: string, tone?: ActionStatus["tone"]) =>
+        setTestStatus({
+          text: [text, problems].filter(Boolean).join(" · "),
+          tone: problems ? "error" : tone,
+        });
+      result(relay, "relay");
       if (accepted && sub && !guidance) {
         const timer = setTimeout(
           () =>
@@ -260,7 +248,7 @@ export function usePush(connected: boolean) {
         result(received.text, received.tone);
       }
     } catch (error) {
-      report(failure(error, "Test push failed"), "error");
+      setTestStatus({ text: failure(error, "Test push failed"), tone: "error" });
     } finally {
       receipt.current = null;
       setTesting(false);
@@ -281,11 +269,11 @@ export function usePush(connected: boolean) {
     subscribed: !!sub && !guidance,
     hint,
     status,
-    busy,
+    busy: busy || (status?.tone === "preparing" && connected && !guidance),
     testing,
     toggle,
     testPush,
-    clearStatus: () => startAction()(""),
+    testStatus,
     unavailable: !!guidance || !connected,
   };
 }

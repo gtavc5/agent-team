@@ -25,6 +25,7 @@ type Frame =
 export function HtmlStage({
   ref,
   placeholder,
+  pendingMode,
   frame,
   viewport,
   onViewport,
@@ -32,6 +33,7 @@ export function HtmlStage({
   ref?: Ref<HTMLDivElement>;
   frame: Frame | undefined;
   placeholder?: ReactNode;
+  pendingMode?: HtmlPreviewMode;
   viewport: HtmlViewportPreset;
   onViewport: (preset: HtmlViewportPreset) => void;
 }) {
@@ -50,6 +52,9 @@ export function HtmlStage({
   const source = frame?.kind === "srcdoc" ? frame.source : undefined;
   const mode = frame?.kind === "url" ? frame.mode : enabled ? "interactive" : "static";
   const running = mode === "interactive";
+  const pendingLabel =
+    pendingMode &&
+    (pendingMode === "interactive" ? "Enabling JavaScript…" : "Disabling JavaScript…");
   const setPanelPen = useContext(PanelPenContext);
   useEffect(() => {
     setPanelPen?.(true);
@@ -79,17 +84,30 @@ export function HtmlStage({
           disabled={!frame}
           type="button"
           className={`fp-btn fp-js-btn${running ? " is-on" : ""}`}
-          aria-pressed={running}
+          aria-pressed={pendingMode ? undefined : running}
+          aria-busy={!!pendingMode || undefined}
+          aria-label={pendingLabel}
+          aria-live="polite"
           title={
-            running
+            pendingLabel ??
+            (running
               ? "Disable JavaScript"
               : frame?.kind === "url"
                 ? "Run trusted scripts in a sandbox with access to preview assets"
-                : "Run JavaScript in sandbox"
+                : "Run JavaScript in sandbox")
           }
           onClick={frame?.kind === "url" ? frame.onToggleMode : () => setEnabled(!enabled)}
         >
-          {running ? "JS On" : "Run JS"}
+          {pendingMode ? (
+            <>
+              <Icon name="refresh" className="action-spinning" />
+              {pendingMode === "interactive" ? "On…" : "Off…"}
+            </>
+          ) : running ? (
+            "JS On"
+          ) : (
+            "Run JS"
+          )}
         </button>
         {frame?.kind === "url" && (
           <a
@@ -107,7 +125,7 @@ export function HtmlStage({
           <span>External resources blocked</span>
         )}
         {frame?.kind === "url" && frame.truncated && <span>Some folder assets omitted</span>}
-        {frame?.kind === "srcdoc" && frame.unclosed && <span>Incomplete fence</span>}
+        {frame?.kind === "srcdoc" && frame.unclosed && <span>Incomplete HTML block</span>}
       </div>
       <div className="html-preview-stage" ref={stage}>
         {!frame ? (

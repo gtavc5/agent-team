@@ -1,4 +1,3 @@
-import { cleanup, render } from "@testing-library/react";
 import { afterEach, expect, it, onTestFinished } from "vitest";
 import { page, userEvent } from "vitest/browser";
 import {
@@ -8,7 +7,6 @@ import {
 } from "../../src/composer/useVoiceRecorder";
 import { selectVoiceVendor } from "../../src/ui/voice";
 import "../../src/composer/VoiceBar.css";
-import { VoiceSettings } from "../../src/sidebar/VoiceSettings";
 import { trimmedHtml } from "../../src/dev/debugSnapshot";
 import { initFrame } from "../fakeSocket";
 import { agent, message, workspace } from "../helpers/fixtures";
@@ -24,14 +22,11 @@ import {
 import { themedViewport } from "../helpers/browser";
 import "../../src/styles.css";
 
-afterEach(() => {
-  cleanupSocketApp();
-  cleanup();
-});
+afterEach(cleanupSocketApp);
 
 it("separates local voice keys and excludes them from debug HTML across popover toggles", async () => {
   await themedViewport(1280, 800, "light");
-  render(<VoiceSettings sidebarOpen />);
+  mountSocketApp();
   await button("Voice").click();
   await expect.element(button("DeepSeek")).toHaveAttribute("aria-pressed", "true");
   await button("Gemini").click();
@@ -156,7 +151,7 @@ it("rejects accidental taps and sustained silence before upload", async () => {
   }
 });
 
-it("switches both send buttons from the selection tray without inserting a mention", async () => {
+it("keeps the same queue recipient when entering and leaving the selection toolbar", async () => {
   await themedViewport(360, 800, "dark");
   const ws = workspace("room", {
     agents: [
@@ -176,16 +171,81 @@ it("switches both send buttons from the selection tray without inserting a menti
   await button("To Lead").click();
   await button(/Beta$/, page.getByRole("group", { name: "Recipient" })).click();
   expect((input.element() as HTMLTextAreaElement).value).toBe("explain");
-  await expect.element(button("Queue").getByTitle("Beta", { exact: true })).toBeVisible();
   await expect
     .element(button("Queue selections").getByTitle("Beta", { exact: true }))
     .toBeVisible();
+  await expect.element(button("Queue")).not.toBeInTheDocument();
+  await button("Done").click();
+  await expect.element(button("Queue").getByTitle("Beta", { exact: true })).toBeVisible();
+  await button("Edit selections").click();
+  await button("Review selections (1)").click();
   await input.fill("ask @Lead and @Lead ");
   await button("To Lead").click();
   await button(/Beta$/, page.getByRole("group", { name: "Recipient" })).click();
   await expect.element(input).toHaveValue("ask @Beta and @Beta ");
   await button("Queue selections").click();
   await expect.poll(() => sock.frames("send_message")[0]?.target).toBe("b");
+});
+
+it("returns from box selection to the same mobile draft in one tap", async () => {
+  onTestFinished(() => emulateTouch(false));
+  await emulateTouch(true);
+  await themedViewport(390, 844, "light");
+  const ws = workspace("room", { agents: [agent("a")] });
+  const { sock } = mountSocketApp(ws.id, initFrame([ws]));
+  socketReceiver(sock).historyPage(ws.id, [message("reply", { agentId: "a", content: "Answer" })]);
+  const input = get<HTMLTextAreaElement>(".chat-input");
+  await page.elementLocator(input).fill("explain");
+  await button("Selection mode").click();
+  await expect.element(button("Review selections (0)")).toBeVisible();
+  await page.getByText("Answer", { exact: true }).click();
+  await expect.element(button("Review selections (1)")).toBeVisible();
+  await button("Box selection").click();
+  const overlay = page.getByRole("application", { name: "Select a page region" });
+  await expect.element(overlay).toBeVisible();
+  await tapCenter(button("Type a note").element(), true);
+  expect(document.activeElement).toBe(input);
+  await expect.element(overlay).not.toBeInTheDocument();
+  const toolbar = page.getByRole("region", { name: "Selection toolbar" });
+  await expect.element(toolbar).toBeVisible();
+  await expect.element(button("Type a note")).toHaveAttribute("aria-pressed", "true");
+  await expect.element(button("Voice input")).not.toBeInTheDocument();
+  await userEvent.keyboard("{End} b123");
+  expect(input.value).toBe("explain b123");
+  input.blur();
+  await page.getByText("Answer", { exact: true }).click();
+  await expect.element(button("Review selections (1)")).toBeVisible();
+  await expect.element(button("Type a note")).toHaveAttribute("aria-pressed", "true");
+  await button("Adopt").click();
+  await expect.element(button("Type a note")).toHaveAttribute("aria-pressed", "false");
+  await expect.element(button("Adopt")).toHaveAttribute("aria-pressed", "true");
+  expect(input.value).toBe("explain b123");
+  await button("Exit selection mode").click();
+  await expect.element(page.getByRole("region", { name: "Draft selections" })).toBeVisible();
+  expect(sock.frames("send_message")).toHaveLength(0);
+  await button("Edit selections").click();
+  await expect.element(button("Review selections (1)")).toBeVisible();
+  await expect.element(button("Box selection")).toHaveAttribute("aria-pressed", "false");
+});
+
+it("routes a typed schedule command through the docked arrow before any picks", async () => {
+  await themedViewport(402, 460, "light");
+  const ws = workspace("room", { agents: [agent("a")] });
+  const { sock } = mountSocketApp(ws.id, initFrame([ws]));
+  await button("Selection mode").click();
+  await button("Type a note").click();
+  await page.elementLocator(get(".chat-input")).fill("/schedule");
+  await button("Send selections").click();
+  const dialog = page.getByRole("dialog", { name: "Schedule a message" });
+  await expect.element(dialog).toBeVisible();
+  expect(sock.frames("send_message")).toHaveLength(0);
+  await userEvent.keyboard("{Escape}");
+  await expect.element(dialog).not.toBeInTheDocument();
+  await expect.element(button("Type a note")).toHaveAttribute("aria-pressed", "true");
+  await userEvent.keyboard("{Escape}");
+  await expect
+    .element(page.getByRole("region", { name: "Selection toolbar" }))
+    .not.toBeInTheDocument();
 });
 
 it("keeps the inline recipient and busy composer controls usable at phone width", async () => {
@@ -200,6 +260,16 @@ it("keeps the inline recipient and busy composer controls usable at phone width"
         text: "follow up",
         status: "missed",
         trigger: { kind: "once", runAt: 2 },
+        createdAt: 1,
+        createdBy: "user",
+      },
+      {
+        id: "future",
+        workspaceId: "room",
+        triggerId: "later",
+        text: "later",
+        status: "scheduled",
+        trigger: { kind: "once", runAt: Date.now() + 3600000 },
         createdAt: 1,
         createdBy: "user",
       },
@@ -222,7 +292,7 @@ it("keeps the inline recipient and busy composer controls usable at phone width"
     input,
     get(".btn-pick-toggle"),
     button("Voice input").element(),
-    button("1 unsent").element(),
+    button("1 missed").element(),
     button("Stop Perseus").element(),
     button("Queue").element(),
   ]) {

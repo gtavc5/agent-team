@@ -6,7 +6,7 @@ import { formatDuration } from "../ui/format";
 
 export interface TaskActions {
   onStopTask: (workspaceId: string, agentId: string, taskId: string) => void;
-  onStopAll: (workspaceId: string) => void;
+  onEndAgent: (workspaceId: string, agentId: string) => void;
 }
 
 const TYPE_LABEL: Record<string, string> = {
@@ -43,11 +43,11 @@ export function AgentTasks({
           {t.cancellable !== false && (
             <button
               className="panel-btn danger ap-icon-action tp-stop"
-              title={`Stop ${t.description || t.id}`}
-              aria-label={`Stop ${t.description || t.id}`}
+              title={`Cancel task: ${t.description || t.id}`}
+              aria-label={`Cancel task: ${t.description || t.id}`}
               onClick={() => actions.onStopTask(w.id, a.id, t.id)}
             >
-              <Icon name="stop" />
+              <Icon name="close" />
             </button>
           )}
         </div>

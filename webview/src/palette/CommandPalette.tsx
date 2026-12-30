@@ -1,5 +1,6 @@
 import {
   Fragment,
+  type ReactNode,
   useEffect,
   useEffectEvent,
   useLayoutEffect,
@@ -42,13 +43,17 @@ import { NeedReasons, NeedsAvatars, type Attention } from "../workspace/attentio
 import { sessionFields, workspaceStatus } from "../workspace/agents";
 import { useQuickSwitch } from "./quickSwitch";
 import { AgentAvatar } from "../workspace/avatar";
+import { useMedia } from "../ui/useMedia";
+import { SessionSummary } from "../workspace/SessionSummary";
 import Hit from "./Snippet";
 
 interface Props {
+  renderPreview: (ws: Workspace, choose: () => void, hitIds: ReadonlySet<string>) => ReactNode;
   actions: PaletteAction[];
   needs: Attention["items"];
   focusSearch: boolean;
   onWorkspaces?: () => void;
+  initialScope?: SearchScope;
   initial: { text: string; move: number; enter: boolean; focused: boolean; compositionEnd: number };
   picker?: Picker;
   setPicker: (mode?: Picker) => void;
@@ -89,6 +94,8 @@ const byScore = (a: Row, b: Row) => (b.score ?? 0) - (a.score ?? 0);
 
 export default function CommandPalette({
   initial,
+  initialScope,
+  renderPreview,
   actions,
   needs,
   focusSearch,
@@ -116,7 +123,7 @@ export default function CommandPalette({
     (a, b) => a.length === b.length && a.every((p, i) => shallowEqual(p, b[i])),
   );
   const issues = useServerSelector((s) => s.issues);
-  const initialPrefix = focusSearch ? matchQuickPrefix(initial.text) : null;
+  const initialPrefix = focusSearch && !initialScope ? matchQuickPrefix(initial.text) : null;
   const [category, setCategory] = useState<Category | undefined>(() =>
     initialPrefix?.kind === "category" ? initialPrefix.category : undefined,
   );
@@ -128,7 +135,7 @@ export default function CommandPalette({
         ? ""
         : initial.text,
   );
-  const [within, setWithin] = useState<SearchScope>();
+  const [within, setWithin] = useState(initialScope);
   const [filter, setFilter] = useState(() =>
     initialPrefix?.kind === "picker" ? initialPrefix.rest : "",
   );
@@ -162,7 +169,7 @@ export default function CommandPalette({
   const local = category && !wantFiles;
   const request = !local && (term || within) && !unavailable && !picker ? query : null;
 
-  const activeWs = activeWsId ? workspaces.find((w) => w.id === activeWsId) : undefined;
+  const activeWs = within ? room : workspaces.find((w) => w.id === activeWsId);
   const activeProjectId = activeWs?.projectLink?.projectId;
 
   const remote = request !== null;
@@ -224,7 +231,8 @@ export default function CommandPalette({
   const choosingProject =
     picker === "project" ||
     (!picker && !within && !actionMode && query.startsWith("@") && !scope?.prefix);
-  const authorMatch = !picker && !category ? /(?:^|\s)from:([^\s"]*)$/i.exec(typed) : null;
+  const authorMatch =
+    !picker && !category && !unavailable ? /(?:^|\s)from:([^\s"]*)$/i.exec(typed) : null;
   const choosingAuthor = authorMatch !== null;
   // Message deltas replace Workspace objects. Match only a projection of
   // searchable fields, then attach the live workspace for display and Peek.
@@ -405,6 +413,7 @@ export default function CommandPalette({
       ? results.query
       : parsePaletteQuery(results.query, projects).query
     : term;
+  const messageHits = new Map<string, Set<string>>();
   if (remote && compatible) {
     const previous = waiting ? parseSearchQuery(remoteTerm) : parsedTerm;
     const seen = new Set<string>();
@@ -419,6 +428,11 @@ export default function CommandPalette({
       )
         continue;
       const group = groups[hit.kind ?? "said"];
+      if (!stale && group === groups.said) {
+        const ids = messageHits.get(hit.workspaceId) ?? new Set<string>();
+        ids.add(hit.messageId);
+        messageHits.set(hit.workspaceId, ids);
+      }
       const key = JSON.stringify([
         group,
         hit.workspaceId,
@@ -478,6 +492,13 @@ export default function CommandPalette({
     ? rows.findIndex((row) => row.key === selected)
     : rows.findIndex((row) => !waiting || !("hit" in row));
   const currentRow = rows[index];
+  const compact = useMedia("(max-height: 500px)");
+  const preview =
+    !compact &&
+    !showSyntax &&
+    currentRow &&
+    "session" in currentRow &&
+    currentRow.session.agents.length > 0;
   const active = currentRow ? `${list}-${index}` : undefined;
   const selectedKey = currentRow?.key;
   useLayoutEffect(() => {
@@ -640,23 +661,32 @@ export default function CommandPalette({
     simpleToken((activeWs?.agents.find((a) => a.isDefault) ?? activeWs?.agents[0])?.name, 12) ??
     "agent";
 
-  const hint = (label: string, example: string) =>
-    focusSearch ? label + "…  " + example : label + "…";
   const placeholder = picker
     ? `Find a${picker === "agent" ? "n" : ""} ${picker}…`
-    : category === "Actions"
-      ? "Find an action…"
-      : within
-        ? hint(`Search in ${room?.name ?? "session"}`, '"exact" -skip')
+    : within
+      ? "Search messages…"
+      : category === "Actions"
+        ? "Find an action…"
         : category === "Files"
-          ? hint("Files & code", "config.ts  router.ts:42  -test")
+          ? "Files & code…"
           : category === "Issues"
-            ? hint("Issues & objectives", "compaction  -done")
+            ? "Issues & objectives…"
             : category === "Archived"
-              ? hint("Search archived", `@${sampleProject} -old`)
-              : prefix
-                ? hint("Search", `from:${sampleAuthor} "exact" -skip`)
-                : hint("Search", `@${sampleProject} from:${sampleAuthor} "exact" -skip`);
+              ? "Search archived sessions…"
+              : "Search…";
+  const enterLabel =
+    currentRow &&
+    ("action" in currentRow
+      ? "Run"
+      : "scope" in currentRow || "fromAuthor" in currentRow
+        ? "Filter"
+        : "loadMore" in currentRow
+          ? loadingMore
+            ? null
+            : "Show more"
+          : picker
+            ? "Select"
+            : "Open");
 
   return (
     <>
@@ -866,7 +896,7 @@ export default function CommandPalette({
             )}
           </>
         )}
-        {!home && (
+        {!home && !stale && resultCount > 0 && (
           <span className="palette-count tnum">
             {resultCount}
             {(hasMoreResults || legacyCapped) && "+"}{" "}
@@ -894,10 +924,15 @@ export default function CommandPalette({
                       : "palette-row"
               }
               role="option"
+              aria-description={"loadMore" in row || home ? undefined : row.group}
               aria-selected={i === index}
               aria-disabled={(("hit" in row || "loadMore" in row) && stale) || undefined}
               aria-busy={"loadMore" in row ? loadingMore : undefined}
               onMouseDown={(e) => e.preventDefault()}
+              onPointerMove={(e) => {
+                if (e.pointerType === "mouse" && i !== index && "session" in row)
+                  setSelected(row.key);
+              }}
               onClick={() => choose(row)}
             >
               {"loadMore" in row ? (
@@ -920,7 +955,6 @@ export default function CommandPalette({
                 />
               ) : "action" in row ? (
                 <>
-                  <span className="palette-type">Action</span>
                   <div className="palette-main">
                     <strong>{row.action.label}</strong>
                   </div>
@@ -932,9 +966,6 @@ export default function CommandPalette({
                 </>
               ) : "target" in row ? (
                 <>
-                  <span className="palette-type">
-                    {row.target.kind[0].toUpperCase() + row.target.kind.slice(1)}
-                  </span>
                   <div className="palette-main">
                     <strong>
                       <span className="palette-project clip">{row.projectName}</span>
@@ -953,23 +984,19 @@ export default function CommandPalette({
                 <Hit hit={row.hit} term={remoteTerm} scoped={!!within} />
               ) : "scope" in row ? (
                 <>
-                  <span className="palette-type">{row.key === "chats" ? "Chats" : "Project"}</span>
                   <div className="palette-main">
                     <strong>
                       <span className="clip">@{row.name}</span>
                     </strong>
                     {row.root && <small className="clip">{row.root}</small>}
                   </div>
-                  <span>Filter</span>
                 </>
               ) : "fromAuthor" in row ? (
                 <>
-                  {row.authorAgent ? (
+                  {row.authorAgent && (
                     <span className="palette-author">
                       <AgentAvatar agent={row.authorAgent} size={22} inline />
                     </span>
-                  ) : (
-                    <span className="palette-type">Author</span>
                   )}
                   <div className="palette-main">
                     <strong>
@@ -977,13 +1004,12 @@ export default function CommandPalette({
                     </strong>
                     {row.subtitle && <small className="clip">{row.subtitle}</small>}
                   </div>
-                  <span>Filter</span>
                 </>
               ) : (
                 <SessionRow
                   ws={row.session}
                   project={owner(row.session)?.name}
-                  archived={archivedAt(row.session) != null}
+                  showIdentity={messageHits.has(row.session.id) || !!(picker ? filter : term)}
                 />
               )}
             </div>
@@ -1007,6 +1033,21 @@ export default function CommandPalette({
           </div>
         )}
       </div>
+      {preview && (
+        // Each selection gets its own Peek request budget, including after reconnect.
+        <div
+          key={`${connectionEpoch}:${currentRow.session.id}`}
+          className="palette-peek"
+          role="region"
+          aria-label="Session preview"
+        >
+          {renderPreview(
+            currentRow.session,
+            () => choose(currentRow),
+            messageHits.get(currentRow.session.id) ?? new Set(),
+          )}
+        </div>
+      )}
       {showSyntax && (
         <div className="palette-syntax" role="region" aria-label="Search syntax examples">
           <span>
@@ -1027,13 +1068,24 @@ export default function CommandPalette({
           <span>Exclude</span>
           <span>
             <code>@{sampleProject}</code> <code>from:{sampleAuthor}</code>{" "}
-            {focusSearch && (
-              <>
-                <code>'file</code> <code>s </code>
-              </>
-            )}
           </span>
           <span>Scope</span>
+          {focusSearch && !within && !category && (
+            <>
+              <span>
+                <code>f config.ts</code> / <code>'config.ts</code>
+              </span>
+              <span>Files</span>
+              <span>
+                <code>s session</code>
+              </span>
+              <span>In session</span>
+              <span>
+                <code>i issue</code> / <code>a session</code>
+              </span>
+              <span>Issues / Archived</span>
+            </>
+          )}
         </div>
       )}
       <footer>
@@ -1054,13 +1106,11 @@ export default function CommandPalette({
               <kbd>→</kbd> Search inside
             </span>
           )}
-          <span className="palette-hint">
-            <kbd>↑</kbd>
-            <kbd>↓</kbd> Move
-          </span>
-          <span className="palette-hint">
-            <kbd>Enter</kbd> {picker ? "Select" : "Open"}
-          </span>
+          {enterLabel && !(stale && ("hit" in currentRow || "loadMore" in currentRow)) && (
+            <span className="palette-hint">
+              <kbd>Enter</kbd> {enterLabel}
+            </span>
+          )}
         </span>
         <button
           type="button"
@@ -1077,37 +1127,44 @@ export default function CommandPalette({
   );
 }
 
+function projectLabel(ws: Workspace, project?: string) {
+  if (project === ws.name || (project && ws.name.startsWith(`${project} · `))) return;
+  return project;
+}
+
 function SessionRow({
   ws,
   project,
-  archived,
+  showIdentity,
 }: {
   ws: Workspace;
   project?: string;
-  archived: boolean;
+  showIdentity: boolean;
 }) {
+  const label = projectLabel(ws, project);
   const branch = ws.git?.branch;
+  const agents = ws.agents.map((a) => a.name).join(", ");
+  const identity = (
+    <small className="clip">
+      {branch && <code>{branch}</code>}
+      {branch && agents && " · "}
+      {agents || (!branch && ws.cwd)}
+    </small>
+  );
   return (
     <>
-      <span className="palette-type">
-        {archived
-          ? "Archived"
-          : ws.projectLink?.role === "lead"
-            ? "Lead"
-            : project
-              ? "Session"
-              : "Chat"}
-      </span>
       <div className="palette-main">
         <strong title={ws.name}>
-          {project && project !== ws.name && (
-            <span className="palette-project clip">{project}</span>
+          {ws.projectLink?.role === "lead" && (
+            <span role="img" aria-label="Lead">
+              <Icon name="lead" />
+            </span>
           )}
+          {label && <span className="palette-project clip">{label}</span>}
           <span className="clip">{ws.name}</span>
+          {!project && <span className="palette-origin">Chat</span>}
         </strong>
-        <small className="clip">
-          {branch ? <code>{branch}</code> : ws.agents.map((a) => a.name).join(", ") || ws.cwd}
-        </small>
+        {showIdentity ? identity : <SessionSummary ws={ws}>{identity}</SessionSummary>}
       </div>
       <span className="tnum">{formatRelative(ws.lastMessageAt ?? ws.createdAt)}</span>
     </>
@@ -1144,10 +1201,15 @@ function QuickRow({
           <Icon name="clock" />
         )}
       </span>
-      <strong className="clip" title={ws.name}>
-        {ws.name}
-      </strong>
-      {project !== ws.name && <small className="clip">{project ?? "Chats"}</small>}
+      <div className="palette-main">
+        <strong className="clip" title={ws.name}>
+          {ws.name}
+        </strong>
+        <SessionSummary ws={ws} />
+      </div>
+      {(!project || projectLabel(ws, project)) && (
+        <small className="clip">{project ?? "Chats"}</small>
+      )}
       {(() => {
         const label = reviewTagLabel(ws);
         return label ? <span className="review-tag">{label}</span> : null;

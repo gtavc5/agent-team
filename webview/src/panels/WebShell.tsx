@@ -1,6 +1,5 @@
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { RECONNECT_DELAY_MS, resolveWsUrl } from "../state/wsTransport";
-import { Icon } from "../ui/Icon";
 import { ConfirmDialog } from "../workspace/dialogs";
 import "./web-shell.css";
 
@@ -153,9 +152,15 @@ const Shell = lazy(async () => {
       return (
         <div className="web-shell">
           <div className="web-shell-bar">
-            <span role="status">
-              {status || "Survives panel close and reconnect, not a YAAT restart."}
-            </span>
+            {status ? (
+              <span role="status">{status}</span>
+            ) : (
+              <details>
+                <summary>Shell help</summary>
+                Closing this panel or reconnecting leaves the shell running. Restarting YAAT ends
+                it.
+              </details>
+            )}
             {ended ? (
               <button
                 className="btn-inline"
@@ -175,7 +180,7 @@ const Shell = lazy(async () => {
                   title="Close shell"
                   onClick={close}
                 >
-                  <Icon name="close" /> Close shell
+                  Close shell
                 </button>
               )
             )}
@@ -188,7 +193,7 @@ const Shell = lazy(async () => {
           {job && (
             <ConfirmDialog
               title="Close shell?"
-              body={`This will stop ${job} and close the shell for all viewers.`}
+              body={`Stops ${job} and closes the shell for all viewers.`}
               danger
               confirmLabel="Close shell"
               onConfirm={close}

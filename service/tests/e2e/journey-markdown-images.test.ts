@@ -167,7 +167,8 @@ it("loads sandboxed PNG and SVG images in chat, Files and Notes", async () => {
       const result = await loaded("Result");
       const author = page.locator(".task-item", { hasText: "Author" });
       await author.hover();
-      await author.getByTitle("Delete session", { exact: true }).click();
+      await author.getByTitle("Actions for Author").click();
+      await page.getByTitle("Delete session", { exact: true }).click();
       await page
         .getByRole("dialog")
         .getByRole("button", { name: "Delete session", exact: true })

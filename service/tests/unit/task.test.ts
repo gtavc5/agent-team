@@ -173,6 +173,27 @@ describe("interrupting a workspace", () => {
     expect(ws.messages.find((m) => m.kind === "agent")).toMatchObject({ status: "done" });
   });
 
+  it("keeps a prior background command when Stop is repeated or declined", async () => {
+    const { ws, session, agentInfo, agentMsgs } = makeWorkspace();
+    const pending = deferred<boolean>();
+    const backend = Object.assign(session, {
+      interrupt: () => pending.promise,
+      interruptPending: false,
+      backgroundTaskList: [
+        { id: "bg", type: "local_bash", description: "build", since: 1, cancellable: false },
+      ],
+    });
+    await ws.sendMessage("next turn");
+    const first = ws.interruptAgent(agentInfo.id);
+    backend.interruptPending = true;
+    await ws.interruptAgent(agentInfo.id);
+    expect(agentMsgs().at(-1)?.status).toBe("streaming");
+    backend.interruptPending = false;
+    pending.resolve(false);
+    await expect(first).rejects.toThrow(/background/);
+    expect(agentMsgs().at(-1)?.status).toBe("streaming");
+  });
+
   it("ignores late stats after clear across live, current and legacy state", async () => {
     const { ws, agentInfo, session, host } = makeWorkspace();
     const other = ws.addAgent("B", "gpt-5.6-terra", "B", "#999", { backend: "codex" });

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type {
   BrowserBridgeState,
   BrowserBridgeStatus as BrowserBridgeStatusPayload,
@@ -37,24 +37,27 @@ export function BrowserBridgePanel({
 }: {
   connected: boolean;
   refreshKey: number;
-  onLoadingChange: (loading: boolean) => void;
+  onLoadingChange: (loading: "initial" | "refresh" | null) => void;
 }) {
   const [status, setStatus] = useState<BrowserBridgeStatusPayload | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  const previousRefresh = useRef(refreshKey);
 
   useEffect(() => {
+    const manual = refreshKey !== previousRefresh.current;
+    previousRefresh.current = refreshKey;
     if (!connected) {
       setStatus(null);
       setError("Server offline");
       setLoading(false);
-      onLoadingChange(false);
+      onLoadingChange(null);
       return;
     }
     const controller = new AbortController();
     setLoading(true);
     setError(null);
-    onLoadingChange(true);
+    onLoadingChange(manual ? "refresh" : "initial");
     let timer: number;
     async function poll() {
       try {
@@ -75,7 +78,7 @@ export function BrowserBridgePanel({
       } finally {
         if (!controller.signal.aborted) {
           setLoading(false);
-          onLoadingChange(false);
+          onLoadingChange(null);
           timer = window.setTimeout(() => void poll(), 2600);
         }
       }
@@ -84,7 +87,7 @@ export function BrowserBridgePanel({
     return () => {
       window.clearTimeout(timer);
       controller.abort();
-      onLoadingChange(false);
+      onLoadingChange(null);
     };
   }, [connected, refreshKey, onLoadingChange]);
 

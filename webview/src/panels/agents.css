@@ -258,6 +258,23 @@
   gap: 6px;
   margin-left: auto;
 }
+.ap-stop-controls {
+  display: inline-flex;
+  align-items: center;
+  border-radius: var(--radius);
+  &:has(> button ~ button) {
+    background: var(--glass-well);
+    & > button ~ button {
+      position: relative;
+      &::before {
+        content: "";
+        position: absolute;
+        inset: 25% auto 25% 0;
+        border-left: 1px solid var(--glass-divider);
+      }
+    }
+  }
+}
 .panel-btn.ap-add {
   min-height: var(--hit-row);
   padding-inline: 8px;

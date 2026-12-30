@@ -141,14 +141,57 @@ export async function runDemoBrowserSuite(options: DemoSuiteOptions = {}) {
       assert(await worker(name).isVisible(), `Sidebar should list worker "${name}"`);
     }
 
-    const projectArchiveToggle = page.locator(".ws-archive-toggle");
-    await visible(projectArchiveToggle);
-    await projectArchiveToggle.click();
-    await visible(page.locator(".task-item-archived", { hasText: "file routes" }));
-    const archivedPast = page.locator(".task-item-archived", { hasText: "parser crash" });
+    await page.locator(".search-bar").click();
+    const suggestions = page.getByRole("option");
+    await visible(suggestions.filter({ hasText: "基本准确，两处过时" }));
+    const preview = page.getByRole("region", { name: "Session preview" });
+    await visible(preview.getByText("README 里的部署一节还准确吗？"));
+    await page.keyboard.press("ArrowDown");
+    await visible(preview.getByText(/唤醒时间用 CLI/));
+    await page.keyboard.press("Escape");
+    await transcript("分成两件事");
+
+    const archive = page.getByRole("button", { name: "Archived", exact: true });
+    await archive.click();
+    const archiveFilter = page.getByRole("searchbox", { name: "Filter archive" });
+    const routes = page.getByRole("button", { name: "Open archived file routes" });
+    const archivedPast = page.getByRole("button", { name: "Open archived parser crash" });
+    const deleteAll = page.getByRole("button", {
+      name: "Delete all archived sessions in agent-team",
+    });
+    await visible(routes);
+    await archiveFilter.fill("parser");
+    await hidden(routes);
+    await hidden(deleteAll);
+    await hidden(page.getByRole("button", { name: "Close archived", exact: true }));
+    await page.getByRole("button", { name: "Clear filter" }).click();
+    await visible(routes);
+    strictEqual(await archiveFilter.inputValue(), "");
+    await deleteAll.click();
+    const purge = page.getByRole("dialog", { name: "Delete archived sessions in agent-team?" });
+    await visible(purge.getByRole("button", { name: "Delete 2 sessions" }));
+    await purge.getByRole("button", { name: "Cancel" }).click();
+    await archive.click();
+    await archiveFilter.fill("parser");
+    const deleteMatch = page.getByRole("button", { name: "Delete 1 match…", exact: true });
+    await deleteMatch.click();
+    const filtered = page.getByRole("dialog", { name: "Delete 1 archived session?" });
+    await visible(filtered.getByText(/“parser” in agent-team/));
+    await filtered.getByRole("button", { name: "Cancel" }).click();
+    await archive.click();
+    await visible(archivedPast);
+    await archiveFilter.fill("routes");
+    await hidden(archivedPast);
+    await deleteMatch.click();
+    await visible(filtered.getByText(/“routes” in agent-team/));
+    await filtered.getByRole("button", { name: "Delete 1 match", exact: true }).click();
+    await archive.click();
+    await visible(archiveFilter);
+    await hidden(routes);
     await visible(archivedPast);
     await archivedPast.click();
     await transcript("TemplateResolver::resolve");
+    await visible(worker("parser crash"));
 
     for (const { label, file, line } of seeded.fileLinks) {
       const [response] = await Promise.all([
@@ -198,9 +241,7 @@ export async function runDemoBrowserSuite(options: DemoSuiteOptions = {}) {
     await hidden(searchHit);
     await lead.click();
     await transcript("分成两件事");
-    // Collapse project Archived now that active workspace is no longer archived.
-    await projectArchiveToggle.click();
-    await hidden(archivedPast);
+    await hidden(worker("parser crash"));
     journeysVerified.push("hydration-sidebar-archive-search");
 
     // ---- Journey 2: Workspace switching latency + message history rendering ----
@@ -233,8 +274,30 @@ export async function runDemoBrowserSuite(options: DemoSuiteOptions = {}) {
       "Lead workspace should render Explore subagent card",
     );
 
-    // Switch to mobile panels and verify markdown table, code block, git branch/dirty bar.
-    await worker("mobile panels").click();
+    // Row actions target the chosen worker. Only opening Changes should leave the lead.
+    const mobile = worker("mobile panels");
+    const actionsForMobile = mobile.getByRole("button", { name: "Actions for mobile panels" });
+    await mobile.click({ button: "right" });
+    await page.getByRole("button", { name: "Search in session", exact: true }).click();
+    await visible(
+      page.getByRole("button", { name: "Choose session" }).filter({ hasText: "mobile panels" }),
+    );
+    await searchInput.fill("44px");
+    await visible(page.getByRole("option").filter({ hasText: "44px" }).first());
+    await page.keyboard.press("Escape");
+    await mobile.hover();
+    await actionsForMobile.click();
+    await page.getByRole("button", { name: "Copy session link" }).click();
+    const rowMenu = page.getByRole("region", { name: "Actions for mobile panels" });
+    await visible(rowMenu.getByRole("button", { name: "Copied", exact: true }));
+    const copied = new URL(await page.evaluate(() => navigator.clipboard.readText()));
+    strictEqual(copied.href, `${loopbackOrigin(port)}/?ws=${seeded.workspaces.mobile}`);
+    await transcript("分成两件事");
+    await rowMenu.getByRole("button", { name: "View changes", exact: true }).click();
+    await visible(files.filter({ hasText: "styles.css" }), 10000);
+    await closeSidePanel();
+
+    // Verify markdown table, code block, git branch/dirty bar.
     await visible(page.getByRole("cell", { name: "目录行高", exact: true }), 10_000);
     await visible(page.locator(".ws-info-branch", { hasText: "ui/mobile-panels" }), 10_000);
     // Wait for dirty count (modified styles.css + untracked NOTES.md = 2) from real GitScanner.
@@ -527,11 +590,16 @@ export async function runDemoBrowserSuite(options: DemoSuiteOptions = {}) {
     };
 
     // Standalone replay sessions live in the archive shelf.
-    const standaloneArchive = page.getByRole("button", { name: "Archived", exact: true });
     const oldExperiment = page.getByRole("button", { name: "Open archived old-experiment" });
-    await standaloneArchive.click({ timeout: 5_000 });
+    await archive.click({ timeout: 5_000 });
     await visible(oldExperiment);
-    await standaloneArchive.click({ timeout: 5_000 });
+    await hidden(archivedPast);
+    await page
+      .getByRole("group", { name: "Archive type" })
+      .getByRole("button", { name: /^All / })
+      .click();
+    await visible(archivedPast);
+    await archive.click({ timeout: 5_000 });
     await hidden(oldExperiment);
 
     for (const marker of [
@@ -576,6 +644,20 @@ export async function runDemoBrowserSuite(options: DemoSuiteOptions = {}) {
     await cdp.send("Emulation.setTouchEmulationEnabled", { enabled: true });
     assert(await page.evaluate('matchMedia("(hover: none)").matches'), "Expected touch controls");
     await checkDiagrams(true);
+
+    const phonePanels = page.getByRole("navigation", { name: "Panels" });
+    await phonePanels
+      .getByRole("button", { name: "Changes", exact: true })
+      .filter({ hasText: "ui/mobile-panels" })
+      .click();
+    await visible(files.filter({ hasText: "styles.css" }), 10_000);
+    await closeSidePanel();
+    await phonePanels.getByRole("button", { name: "More panels" }).click();
+    const more = phonePanels.getByRole("group", { name: "More panels" });
+    await visible(more.getByRole("button", { name: "Objectives of agent-team" }));
+    await more.getByRole("button", { name: "Files", exact: true }).click();
+    await visible(page.getByRole("complementary", { name: "Files", exact: true }));
+    await closeSidePanel();
     journeysVerified.push("replay-demo-cancel-desktop-and-mobile");
     return {
       metrics: {

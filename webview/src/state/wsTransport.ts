@@ -37,6 +37,7 @@ const wsTelemetry: Record<ClientWsType, WsTelemetry> = {
   unseal_project: { kind: "direct", action: "project.unseal" },
   delete_project: { kind: "direct", action: "project.delete" },
   purge_archived: { kind: "direct", action: "workspace.purge_archived" },
+  delete_archived_matches: { kind: "direct", action: "workspace.purge_archived" },
   archive_workspace: { kind: "direct", action: "workspace.archive" },
   unarchive_workspace: { kind: "direct", action: "workspace.restore" },
   cancel_queued: { kind: "direct", action: "chat.cancel_queued" },

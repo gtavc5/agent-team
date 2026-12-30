@@ -746,6 +746,17 @@ describe("server project boundaries", () => {
         .find((p) => p.leadWorkspaceId === id);
     await vi.waitFor(() => expect(promoted()).toBeDefined());
     const projectId = promoted()!.id;
+    // A second tab can still have the pre-promotion Chat confirmation open.
+    send({ type: "delete_workspace", workspaceId: id, sessionOnly: true });
+    await vi.waitFor(() =>
+      expect(
+        frames.find((frame) => frame.type === "error" || frame.type === "project_deleted"),
+      ).toMatchObject({
+        type: "error",
+        message: "This session now leads a project. Use Delete project instead.",
+      }),
+    );
+    expect(fs.existsSync(path.join(base, "scratch", id))).toBe(true);
     send({ type: "attach_repo", projectId, root });
     await vi.waitFor(() =>
       expect(workspaceUpdates(frames, id).at(-1)).toMatchObject({ cwd: root }),

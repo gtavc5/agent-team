@@ -98,6 +98,25 @@ it("requires an explicit archive purge scope", () => {
   }
 });
 
+it("rejects incomplete or ambiguous archive selections", () => {
+  const type = "delete_archived_matches";
+  const target = { workspaceId: "one", projectId: null, archivedAt: 1 };
+  for (const targets of [
+    undefined,
+    [],
+    [target, null],
+    [target, { ...target, archivedAt: 2 }],
+    [{ ...target, workspaceId: " " }],
+    [{ ...target, projectId: undefined }],
+    [{ ...target, projectId: "" }],
+    [{ ...target, archivedAt: null }],
+    [{ ...target, archivedAt: "1" }],
+    [{ ...target, archivedAt: -1 }],
+    [{ ...target, archivedAt: Infinity }],
+  ])
+    expect(parseClientWsMessage({ type, targets }).ok).toBe(false);
+});
+
 it("parses set_default_agent and optional promote_chat.primaryAgentId", () => {
   const workspaceId = "room";
   for (const message of [

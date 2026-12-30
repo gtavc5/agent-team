@@ -30,7 +30,7 @@ export function SessionOverviewCards({ snapshot }: { snapshot: SessionContextRes
   if (!overview || overview.status === "unavailable") return null;
 
   const { summary, timing, contextWindow, status, sourceKind } = overview;
-  const isCodex = sourceKind === "codex" || sourceKind === "codex-usage-fallback";
+  const hasContextEvents = sourceKind !== "codex" && status !== "fallback";
   const showTurns = status !== "fallback";
   const cacheHitPercent =
     summary.cacheHitRate != null ? `${(summary.cacheHitRate * 100).toFixed(1)}%` : null;
@@ -61,26 +61,21 @@ export function SessionOverviewCards({ snapshot }: { snapshot: SessionContextRes
     summary.peakPromptTokens !== null && contextWindow != null
       ? `${formatPercentage(summary.peakPromptTokens, contextWindow) ?? "—"} window`
       : "—";
-  const contextEventsValue = isCodex
+  const contextEventsValue = !hasContextEvents
     ? "—"
     : `${summary.compactionCount} ✂ · ${summary.contextEditCount} E`;
-  const contextEventsSubtitle = isCodex
+  const contextEventsSubtitle = !hasContextEvents
     ? "unverified"
     : summary.compactionCount > 0
       ? "compacted"
       : summary.contextEditCount > 0
         ? "pruned"
-        : "clean run";
+        : null;
   const uncachedPlusOutputText = formatTokenCount(
     summary.cumulativeInput + summary.cumulativeCacheWrite + summary.cumulativeOutput,
   );
   const tokenTiles = [
-    [
-      "var(--usage-cacheRead)",
-      "Cache read",
-      formatTokenCount(summary.cumulativeCacheRead),
-      cacheHitPercent ?? "—",
-    ],
+    ["var(--usage-cacheRead)", "Cache read", formatTokenCount(summary.cumulativeCacheRead), null],
     [
       "var(--usage-input)",
       "Uncached + Out",
@@ -192,7 +187,7 @@ export function SessionOverviewCards({ snapshot }: { snapshot: SessionContextRes
       });
   const plural = (n: number, unit: string) => `${n} ${n === 1 ? unit : `${unit}s`}`;
   const timingSubtitle = !timing.available
-    ? "Observed timing unavailable"
+    ? null
     : isPartialTiming
       ? timing.toolRuns > 0
         ? `Partial · ${plural(timing.toolRuns, "tool")} · model n/a`
@@ -293,7 +288,9 @@ export function SessionOverviewCards({ snapshot }: { snapshot: SessionContextRes
               <span className="ctx-tile-val tnum">
                 <RollingText value={tileValue} />
               </span>
-              <span className={subtitleClass ?? "ctx-tile-sub tnum"}>{tileSubtitle}</span>
+              {tileSubtitle && (
+                <span className={subtitleClass ?? "ctx-tile-sub tnum"}>{tileSubtitle}</span>
+              )}
             </div>
           ))}
         </div>
@@ -304,6 +301,7 @@ export function SessionOverviewCards({ snapshot }: { snapshot: SessionContextRes
           subtitle={timingSubtitle}
           trailing={
             <span
+              hidden={timing.tps === null && !timing.available}
               className="ctx-sec-sub tnum ctx-tps"
               title={timing.tpsBasis ? `Basis: ${timing.tpsBasis}` : undefined}
             >
@@ -314,10 +312,7 @@ export function SessionOverviewCards({ snapshot }: { snapshot: SessionContextRes
           }
         />
         {!timing.available ? (
-          <div className="ctx-honest-empty">
-            <span>No observed timing for this session.</span>
-            <span>Prompt &amp; context breakdown remain available below.</span>
-          </div>
+          <div className="ctx-honest-empty">No timing data for this session.</div>
         ) : (
           <div className="ctx-timing-wrap">
             <div className="ctx-timing-mid">

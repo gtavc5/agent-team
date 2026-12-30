@@ -56,6 +56,7 @@ it("opens a standalone Chat for its Aside question and preserves the Aside draft
   fireEvent.click(modal.getByLabelText("Quick"));
   fireEvent.click(modal.getByText("Submit"));
   expect(sock.frames("ui_dialog_response")).toMatchObject([identity]);
+  expect(modal.getByRole("button", { name: "Waiting…", busy: true })).toBeTruthy();
   recv({ type: "ui_dialog_resolved", ...identity, reason: "timed_out" });
   const receipt = within(screen.getByRole("alert"));
   expect(receipt.getByRole("button", { name: "Copy draft" })).toBeTruthy();
@@ -76,25 +77,20 @@ it("does not report a late answer when cancelling an untouched expired prompt", 
   const { recv, sock } = boot([lead], [cliceProject(NOW)], lead.id, { pendingDialogs: [dialog] });
   fireEvent.click(within(screen.getByRole("dialog")).getByText("Cancel"));
   expect(sock.frames("ui_dialog_response")).toMatchObject([{ ...identity, cancelled: true }]);
+  expect(screen.getByRole("button", { name: "Cancelling…", busy: true })).toBeTruthy();
   recv({ type: "ui_dialog_resolved", ...identity, reason: "timed_out" });
   expect(screen.queryByRole("alert")).toBeNull();
 });
 
-describe("archiving from the chat header", () => {
-  it("is offered for a session, not for a lead, which goes with its project", () => {
-    const { sock } = boot([lead, worker], [cliceProject(NOW)], "lead");
-    expect(document.querySelector(".ws-archive-btn")).toBeNull();
-    fireEvent.click(
-      [...document.querySelectorAll(".task-item .task-name-text")].find(
-        (entry) => entry.textContent === "modules",
-      )!,
-    );
-    fireEvent.click(document.querySelector(".ws-archive-btn")!);
-    expect(sock.frames().at(-1)).toMatchObject({
-      type: "archive_workspace",
-      workspaceId: "w1",
-    });
-  });
+it("offers archive on idle worker rows but not when work is queued", () => {
+  const queued = { ...worker, id: "w2", name: "Waiting", queued: true };
+  const { sock } = boot([lead, worker, queued], [cliceProject(NOW)], "lead");
+  const row = (name: string) => within(screen.getByText(name).closest<HTMLElement>(".task-item")!);
+  expect(row(queued.name).queryByRole("button", { name: "Archive session" })).toBeNull();
+  fireEvent.click(row(worker.name).getByRole("button", { name: "Archive session" }));
+  expect(sock.frames("archive_workspace")).toEqual([
+    { type: "archive_workspace", workspaceId: "w1" },
+  ]);
 });
 
 describe("archived session banner", () => {

@@ -1,8 +1,12 @@
 import { conclusionText } from "../../../shared/reply-preview";
-import { summarizeLastPreview, summarizeTurnProgress } from "../../../shared/peek-summary";
+import {
+  summarizeLastPreview,
+  summarizeSessionPreview,
+  summarizeTurnProgress,
+} from "../../../shared/peek-summary";
 import { isQuestionDialog } from "../../../shared/ui-dialog";
 import { routeMessage } from "../../../shared/mentions";
-import type { ReportKind } from "../../../shared/workspace-types";
+import type { ReportKind, SessionPreview } from "../../../shared/workspace-types";
 import { isAdmittedIntentId, MAX_ADMITTED_REQUEST_IDS } from "../../../shared/ws-protocol";
 import { clampGeminiEffort } from "../quota/gemini-pools";
 import { sharedGeminiSlug, splitAcpEffortModel } from "../../../shared/models";
@@ -207,7 +211,7 @@ export class Workspace {
   projectLink?: ProjectLink;
   aside?: AsideState;
   private cachedAsideSummary?: AsideState["summary"];
-  private cachedLastPreview?: string;
+  private cachedPreview: SessionPreview = {};
   unseen = 0;
   hasTerminalFailure = false;
   lastResult: WorkspaceInfo["lastResult"];
@@ -765,7 +769,7 @@ export class Workspace {
           this.asideSummaryAgents(),
         );
       }
-      this.cachedLastPreview = summarizeLastPreview(this.messages) ?? this.cachedLastPreview;
+      this.cachedPreview = this.getSessionPreview();
     }
     this.messages = [];
     this.messagesLoaded = false;
@@ -785,7 +789,6 @@ export class Workspace {
     this.messagesLoaded = true;
     this.seedAdmissions();
     this.cachedAsideSummary = undefined;
-    this.cachedLastPreview = summarizeLastPreview(messages) ?? this.cachedLastPreview;
     const last = messages[messages.length - 1];
     if (last && last.timestamp > this.lastActivityAt) this.lastActivityAt = last.timestamp;
   }
@@ -2195,10 +2198,31 @@ export class Workspace {
     );
   }
 
-  // Stop the running turns and nothing else: background tasks and pending
-  // wake-ups go on. A Stop the backend cannot take as an interrupt stops by
-  // abort: a second one while the first is unanswered (the SDK's request has
-  // no timeout), or one while the process is still starting.
+  // An unresponsive turn can be stopped by abort only if nothing else needs
+  // the process. Pi also lists foreground children as non-cancellable cards.
+  // Codex uses that same flag for independent commands and subagents.
+  private interruptFallback(entry: AgentEntry): void {
+    const { session } = entry;
+    const { config, asyncTasks } = session.getState();
+    const background =
+      asyncTasks?.length ||
+      session.backgroundTaskList?.some(
+        (task) =>
+          (task.status == null || isOutstandingSubagentStatus(task.status)) &&
+          !(config.backend === "pi" && task.type === "local_agent" && task.cancellable === false),
+      );
+    if (!background) return this.abortAgent(entry.info.id);
+    const opening = this.dispatcher.opening(entry);
+    if (opening && (!opening.writeClaimed || !session.isRunning)) {
+      // Invalidate the dispatcher's before-write fence without killing the shared backend.
+      this.dispatcher.cancelOpeningPrompt(entry, "Cancelled by user");
+      this.finalizeAbort(entry, true);
+      if (this.projectLink?.role === "worker") this.cb?.onSaveNow?.();
+    } else if (!session.isRunning) this.settleStale(entry);
+    else if (!session.interruptPending)
+      throw new Error("Could not interrupt this turn without stopping background tasks");
+  }
+
   async interruptAgent(agentId: string): Promise<void> {
     const entry = this.agents.get(agentId);
     if (!entry) return;
@@ -2211,8 +2235,7 @@ export class Workspace {
       session.interruptPending ||
       (opening && (!session.isRunning || !opening.writeClaimed))
     ) {
-      this.abortAgent(agentId);
-      return;
+      return this.interruptFallback(entry);
     }
     this.settleStale(entry);
     const inputBefore = entry.turns.input;
@@ -2228,11 +2251,12 @@ export class Workspace {
     if (
       session.isRunning &&
       !(await session.interrupt()) &&
+      this.agents.get(agentId)?.session === session &&
       session.isRunning &&
       entry.turns.input === inputBefore &&
       entry.live.currentMsg?.id === msgBefore
     ) {
-      this.abortAgent(agentId);
+      this.interruptFallback(entry);
     }
   }
 
@@ -2481,11 +2505,14 @@ export class Workspace {
     );
   }
 
+  getSessionPreview(): SessionPreview {
+    if (!this.messagesLoaded) return this.cachedPreview;
+    if (this.aside) return { lastPreview: summarizeLastPreview(this.messages) };
+    return summarizeSessionPreview(this.messages);
+  }
+
   getInfo(includeMessages = true): WorkspaceInfo {
     const aside = this.projectAsideInfo();
-    const lastPreview = this.messagesLoaded
-      ? (summarizeLastPreview(this.messages) ?? this.cachedLastPreview)
-      : this.cachedLastPreview;
     return {
       id: this.id,
       name: this.name,
@@ -2498,7 +2525,7 @@ export class Workspace {
       messages: includeMessages ? this.messages : [],
       createdAt: this.createdAt,
       lastMessageAt: this.lastActivityAt,
-      ...(lastPreview && { lastPreview }),
+      ...this.getSessionPreview(),
       archivedAt: this.archivedAt,
       ...(this.projectLink && { projectLink: this.projectLink }),
       ...(aside && { aside }),
@@ -2548,9 +2575,7 @@ export class Workspace {
       messages: this.messagesLoaded ? this.messages.map(withoutLiveTiming) : undefined,
       createdAt: this.createdAt,
       lastActivityAt: this.lastActivityAt,
-      lastPreview: this.messagesLoaded
-        ? (summarizeLastPreview(this.messages) ?? this.cachedLastPreview)
-        : this.cachedLastPreview,
+      ...this.getSessionPreview(),
       archivedAt: this.archivedAt,
       ...(this.sealed ? { sealed: true } : {}),
       projectLink: this.projectLink ?? undefined,
@@ -2591,7 +2616,7 @@ export class Workspace {
     );
     ws.createdAt = state.createdAt;
     ws.archivedAt = state.archivedAt ?? null;
-    ws.cachedLastPreview = state.lastPreview;
+    ws.cachedPreview = { lastPreview: state.lastPreview, lastExchange: state.lastExchange };
     ws.sealed = state.sealed === true;
     if (ws.sealed) ws.disposed = true;
     ws.projectLink = state.projectLink;

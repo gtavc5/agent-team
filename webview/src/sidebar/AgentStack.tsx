@@ -1,4 +1,4 @@
-import { useEffect, useId, useLayoutEffect, useRef } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { AgentInfo, Workspace } from "../domain/client";
 import { Icon } from "../ui/Icon";
@@ -7,17 +7,18 @@ import { agentState, isAgentWorking } from "../workspace/agents";
 import { AgentAvatar } from "../workspace/avatar";
 import { LazyOverlay } from "../workspace/LazyOverlay";
 import { sameLogicalModel } from "../workspace/models";
-import type {
-  ActiveAdvisor,
-  ActivityRowsProps,
-  Peek,
-  Portrait,
-  PortraitRing,
-  RowDetail,
-} from "./AgentPeekRows";
+import {
+  PeekRow,
+  type ActiveAdvisor,
+  type ActivityRowsProps,
+  type Peek,
+  type Portrait,
+  type PortraitRing,
+  type RowDetail,
+} from "./PeekRow";
 import { SidebarPopover } from "./SidebarPopover";
 
-export type { ActiveAdvisor, Peek, Portrait, PortraitRing, RowDetail } from "./AgentPeekRows";
+export type { ActiveAdvisor, Peek, Portrait, PortraitRing, RowDetail } from "./PeekRow";
 
 const loadPeekRows = () => import("./AgentPeekRows");
 
@@ -40,23 +41,86 @@ export function hasBusyAside(advisors?: readonly ActiveAdvisor[]): boolean {
   );
 }
 
-function LazyPeekRows(props: ActivityRowsProps) {
+const PEEK_DEFAULT_ROWS = 3;
+
+function PeekRows({ rows, ...actions }: ActivityRowsProps) {
+  const [expanded, setExpanded] = useState(false);
+  // Cap by visible destination entries (not portrait groups) so merged Asides
+  // of the same model never blow past the 3-entry budget on mobile or desktop.
+  const totalEntries = rows.reduce((sum, row) => sum + row.details.length, 0);
+  const hiddenCount = expanded ? 0 : Math.max(0, totalEntries - PEEK_DEFAULT_ROWS);
+  let remaining = totalEntries - hiddenCount;
+  const displayedRows = [];
+  for (const row of rows) {
+    if (!remaining) break;
+    const details = row.details.slice(0, remaining);
+    displayedRows.push({ ...row, details });
+    remaining -= details.length;
+  }
+  const instant = displayedRows.map(({ sessionId, agent, details }) => (
+    <div key={sessionId + "/" + agent.id} className="activity-agent">
+      {details.map((detail, i) => (
+        <PeekRow detail={detail} key={detail.advisor?.asideId ?? i} first={i === 0} {...actions} />
+      ))}
+    </div>
+  ));
+  const needsActivity = displayedRows.some(({ details }) =>
+    details.some(
+      ({ ring, agent, session }) =>
+        ring !== "idle" || session.lastExchange === undefined || agent.goal || agent.activity,
+    ),
+  );
   return (
-    <LazyOverlay
-      loader={loadPeekRows}
-      properties={props}
-      loading={<span className="activity-phase">Loading…</span>}
-      error={(retry) => (
-        <button type="button" className="activity-more-rows" onClick={retry}>
-          Retry preview
+    <>
+      {needsActivity ? (
+        <LazyOverlay
+          loader={loadPeekRows}
+          properties={{ rows: displayedRows, ...actions }}
+          loading={instant}
+          error={(retry) => (
+            <button type="button" className="activity-more-rows" onClick={retry}>
+              Retry preview
+            </button>
+          )}
+        />
+      ) : (
+        instant
+      )}
+      {hiddenCount > 0 && (
+        <button
+          type="button"
+          className="activity-more-rows"
+          onClick={(e) => {
+            e.stopPropagation();
+            setExpanded(true);
+          }}
+        >
+          Show {hiddenCount} more
         </button>
       )}
-    />
+    </>
   );
 }
 
+export function SessionPeek({
+  hitIds,
+  session,
+  activeWsId,
+  onPeek,
+}: {
+  session: Workspace;
+  activeWsId: string | null;
+  onPeek: () => void;
+  hitIds: ReadonlySet<string>;
+}) {
+  const rows = buildPortraitRows([session], { activeWsId, mode: "chat", includeIdle: true });
+  return <PeekRows rows={rows.slice(0, 1)} searchHitIds={hitIds} onPeek={onPeek} />;
+}
+
 function lastResponder(ws: Workspace, fallback: AgentInfo | undefined): AgentInfo | undefined {
-  if (!ws.hasNewer && ws.messages.length > 0) {
+  const last = ws.lastExchange;
+  if (last?.kind === "agent") return ws.agents.find((a) => a.id === last.agentId) ?? fallback;
+  if (last === undefined && !ws.hasNewer && ws.messages.length > 0) {
     for (let i = ws.messages.length - 1; i >= 0; i--) {
       const m = ws.messages[i];
       if (m.kind === "agent" && m.agentId) {
@@ -97,7 +161,6 @@ export function buildPortraitRows(sessions: Workspace[], opts: BuildRowsOptions)
         existing.details = [];
       }
       if (RING_RANK[detail.ring] > RING_RANK[existing.ring]) existing.ring = detail.ring;
-      existing.working ||= detail.working;
       existing.activityAt = Math.max(existing.activityAt, detail.activityAt);
       existing.details.push(detail);
     } else {
@@ -105,7 +168,6 @@ export function buildPortraitRows(sessions: Workspace[], opts: BuildRowsOptions)
         sessionId,
         agent,
         ring: detail.ring,
-        working: detail.working,
         activityAt: detail.activityAt,
         details: [detail],
       });
@@ -145,7 +207,7 @@ export function buildPortraitRows(sessions: Workspace[], opts: BuildRowsOptions)
       if (ring === "idle" && !(includeIdle && agent === responder)) continue;
 
       const context = collapsed
-        ? agent === lead
+        ? agent === lead && ws.lastExchange?.kind !== "user"
           ? agent.name.toLowerCase() === "lead"
             ? undefined
             : "Lead"
@@ -160,7 +222,6 @@ export function buildPortraitRows(sessions: Workspace[], opts: BuildRowsOptions)
         working: ring === "working" || (ring === "warn" && working),
         waiting,
         unreadCount: unreadForAgent ? unreadCount : 0,
-        failed: failedForAgent,
         missedLabel: missedSchedule ? `Missed: ${missedSchedule.text}` : undefined,
         activityAt: agent.lastStreamAt ?? baseAt,
         context,
@@ -192,7 +253,6 @@ export function buildPortraitRows(sessions: Workspace[], opts: BuildRowsOptions)
         working: status === "working" || status === "retrying",
         waiting: false,
         unreadCount: status === "unread" ? 1 : 0,
-        failed: status === "failed",
         activityAt: at,
         context,
         advisor,
@@ -201,10 +261,6 @@ export function buildPortraitRows(sessions: Workspace[], opts: BuildRowsOptions)
   }
 
   return rows.sort((a, b) => RING_RANK[b.ring] - RING_RANK[a.ring] || b.activityAt - a.activityAt);
-}
-
-export function hasActivePortraits(sessions: Workspace[], opts: BuildRowsOptions): boolean {
-  return buildPortraitRows(sessions, { ...opts, includeIdle: false }).length > 0;
 }
 
 const RING_CLASS: Record<PortraitRing, string | undefined> = {
@@ -218,43 +274,31 @@ const RING_CLASS: Record<PortraitRing, string | undefined> = {
 
 export function AgentStack({
   label,
-  activeWsId,
   onPeek,
-  sessions,
+  rows,
   mode,
   sidebarOpen,
-  asideActivity,
-  activeFailureSources,
 }: {
   label: string;
-  activeWsId: string | null;
   onPeek: Peek;
-  sessions: Workspace[];
-  mode: "lead" | "worker" | "project" | "chat";
+  rows: Portrait[];
+  mode: BuildRowsOptions["mode"];
   sidebarOpen: boolean;
-  asideActivity?: ReadonlyMap<string, ActiveAdvisor[]>;
-  activeFailureSources?: ReadonlySet<string>;
 }) {
-  const activeRows = buildPortraitRows(sessions, {
-    activeWsId,
-    mode,
-    asideActivity,
-    activeFailureSources,
-    includeIdle: false,
-  });
-  if (!activeRows.length) return null;
-
-  const collapsed = mode === "project";
-  const portraits = collapsed
-    ? activeRows.filter(
-        ({ agent }, i) =>
-          activeRows.findIndex(
-            ({ agent: a }) => a.name === agent.name && a.avatar === agent.avatar,
-          ) === i,
+  // Keep the most urgent portraits first. The narrow layout hides the third
+  // without filtering any destination out of Peek.
+  const visible: Portrait[] = [];
+  for (const row of rows) {
+    if (
+      mode === "project" &&
+      visible.some(
+        ({ agent }) => agent.name === row.agent.name && agent.avatar === row.agent.avatar,
       )
-    : activeRows;
-  // Always show the latest 3 active/highest-severity portraits on the row.
-  const visible = portraits.slice(0, 3);
+    )
+      continue;
+    visible.push(row);
+    if (visible.length === 3) break;
+  }
 
   return (
     <span className="agent-stack" onClick={(e) => e.stopPropagation()}>
@@ -265,20 +309,13 @@ export function AgentStack({
         hoverPreview
         triggerClass="ws-avatars activity-trigger"
         className="activity-popover"
-        triggerContent={
-          <>
-            {visible.map(({ agent, ring }) => (
-              <span key={agent.id} className={RING_CLASS[ring]}>
-                <AgentAvatar agent={agent} size={18} inline />
-              </span>
-            ))}
-            {portraits.length > visible.length && (
-              <span className="activity-more">+{portraits.length - visible.length}</span>
-            )}
-          </>
-        }
+        triggerContent={visible.map(({ agent, ring }) => (
+          <span key={agent.id} className={RING_CLASS[ring]}>
+            <AgentAvatar agent={agent} size={visible.length > 1 ? 16 : 18} inline />
+          </span>
+        ))}
       >
-        {(open) => open && <LazyPeekRows rows={activeRows} onPeek={onPeek} />}
+        {(open) => open && <PeekRows rows={rows} onPeek={onPeek} />}
       </SidebarPopover>
     </span>
   );
@@ -318,7 +355,7 @@ export function RowPeekButton({
       >
         {(open) =>
           open && (
-            <LazyPeekRows
+            <PeekRows
               rows={buildPortraitRows(sessions, {
                 activeWsId,
                 mode,
@@ -430,7 +467,7 @@ export function MobilePeekSheet({
           <Icon name="close" />
         </button>
       </header>
-      <LazyPeekRows rows={rows} onPeek={onPeek} onClose={onClose} />
+      <PeekRows rows={rows} onPeek={onPeek} onClose={onClose} />
     </section>,
     document.body,
   );

@@ -1,5 +1,9 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { summarizeLastExchange, summarizeTurnProgress } from "../../../shared/peek-summary";
+import {
+  summarizeLastExchange,
+  summarizeSessionPreview,
+  summarizeTurnProgress,
+} from "../../../shared/peek-summary";
 import type { AgentTurnProgress } from "../../../shared/workspace-types";
 import {
   clipAsidePreview,
@@ -10,43 +14,7 @@ import {
 } from "../domain/client";
 import { useConnectionStatus, useServerClient, useServerSelector } from "../state/serverContext";
 import { visibleAsideReplies } from "../viewport/jumpLatest";
-import { AgentAvatar } from "../workspace/avatar";
-import { shortModel } from "../workspace/models";
-
-export type PortraitRing = "error" | "warn" | "working" | "subagent" | "unread" | "idle";
-
-export interface ActiveAdvisor {
-  agent: AgentInfo;
-  asideId: string;
-  status?: "working" | "retrying" | "failed" | "unread" | "queued";
-  activityAt?: number;
-}
-
-export interface RowDetail {
-  session: Workspace;
-  agent: AgentInfo;
-  ring: PortraitRing;
-  working: boolean;
-  waiting: boolean;
-  unreadCount: number;
-  failed: boolean;
-  missedLabel?: string;
-  activityAt: number;
-  // Non-redundant session/role label shown only when multiple sessions are aggregated.
-  context?: string;
-  advisor?: ActiveAdvisor;
-}
-
-export interface Portrait {
-  sessionId: string;
-  agent: AgentInfo;
-  ring: PortraitRing;
-  working: boolean;
-  activityAt: number;
-  details: RowDetail[];
-}
-
-export type Peek = (id: string, aside?: { id: string; agentId: string }) => void;
+import { PeekRow, usesSessionPreview, type RowDetail, type ActivityRowsProps } from "./PeekRow";
 
 const SUBAGENT_TOOL_NAMES = new Set([
   "subagent",
@@ -106,6 +74,8 @@ function peekExchange({ messages, agents }: Workspace, agentId: string) {
   if (reply) pair.push(reply);
   return {
     ...summarizeLastExchange(pair),
+    promptId: prompt?.id,
+    replyId: reply?.id,
     sender: prompt?.from ? originLabel(prompt.from) : "You",
   };
 }
@@ -228,16 +198,7 @@ function ProgressLine({
   return null;
 }
 
-const PEEK_TAIL_LOAD_BUDGET = 8;
-const PEEK_DEFAULT_ROWS = 3;
-
-function needsPeekTailLoad(session: Workspace, epoch: number, advisor?: ActiveAdvisor): boolean {
-  if (advisor || session.hasNewer) return false;
-  if (session.messagesLoaded && session.messagesEpoch === epoch) return false;
-  return true;
-}
-
-function stateBadge(detail: RowDetail): { label: string; className: string } | null {
+function stateBadge(detail: RowDetail) {
   switch (detail.ring) {
     case "error":
       return { label: "Failed", className: "activity-state is-failed" };
@@ -259,20 +220,25 @@ function stateBadge(detail: RowDetail): { label: string; className: string } | n
         className: "activity-state is-unread",
       };
     default:
-      return { label: "Idle", className: "activity-state" };
+      return null;
   }
 }
 
-export interface ActivityRowsProps {
-  rows: Portrait[];
-  onPeek: Peek;
-  onClose?: () => void;
+const PEEK_TAIL_LOAD_BUDGET = 8;
+
+function needsPeekTailLoad(detail: RowDetail, epoch: number): boolean {
+  const { session, advisor, working, waiting } = detail;
+  if (advisor || session.hasNewer) return false;
+  // A reconnected client needs the live message to apply subsequent stream deltas.
+  const missingPreview = usesSessionPreview(detail) && session.lastExchange === undefined;
+  if (!working && !waiting && !missingPreview) return false;
+  return !session.messagesLoaded || session.messagesEpoch !== epoch;
 }
 
-export default function ActivityRows({ rows, onPeek, onClose }: ActivityRowsProps) {
+export default function ActivityRows({ rows, onPeek, onClose, searchHitIds }: ActivityRowsProps) {
+  const deferLoad = !!searchHitIds;
   // Snapshot visibility on opening so scrolling doesn't move targets under the pointer.
   const [visible, setVisible] = useState(new Set<string>());
-  const [expanded, setExpanded] = useState(false);
   useLayoutEffect(() => {
     setVisible(visibleAsideReplies());
   }, []);
@@ -280,73 +246,42 @@ export default function ActivityRows({ rows, onPeek, onClose }: ActivityRowsProp
   const { connected, connectionEpoch: epoch } = useConnectionStatus();
   const asides = useServerSelector((s) => s.asides);
   const seen = new Set<string>();
-  // Bound tail fetches to at most PEEK_TAIL_LOAD_BUDGET unique sessions per popover opening.
+  // A disconnected socket can lose a pending request. Bound requests per
+  // open popover and connection so the new socket can recover that live tail.
   const requestedIds = useRef(new Set<string>());
+  useEffect(() => {
+    requestedIds.current.clear();
+  }, [epoch]);
 
-  // Cap by visible destination entries (not portrait groups) so merged Asides
-  // of the same model never blow past the 3-entry budget on mobile or desktop.
-  const totalEntries = rows.reduce((sum, row) => sum + row.details.length, 0);
-  const displayedRows: Portrait[] = [];
-  if (expanded || totalEntries <= PEEK_DEFAULT_ROWS) {
-    displayedRows.push(...rows);
-  } else {
-    let remaining = PEEK_DEFAULT_ROWS;
-    for (const row of rows) {
-      if (remaining <= 0) break;
-      if (row.details.length <= remaining) {
-        displayedRows.push(row);
-        remaining -= row.details.length;
-      } else {
-        displayedRows.push({ ...row, details: row.details.slice(0, remaining) });
-        remaining = 0;
-      }
-    }
-  }
-  const hiddenCount = expanded ? 0 : Math.max(0, totalEntries - PEEK_DEFAULT_ROWS);
-
-  const eligibleIds: string[] = [];
-  const eligibleSet = new Set<string>();
-  for (const row of displayedRows) {
+  const eligible = new Set<string>();
+  for (const row of rows) {
     for (const detail of row.details) {
-      if (
-        !eligibleSet.has(detail.session.id) &&
-        needsPeekTailLoad(detail.session, epoch, detail.advisor)
-      ) {
-        eligibleSet.add(detail.session.id);
-        eligibleIds.push(detail.session.id);
-      }
+      if (needsPeekTailLoad(detail, epoch)) eligible.add(detail.session.id);
     }
   }
-  const pendingLoadIds = new Set<string>();
-  const toRequest: string[] = [];
-  let remainingBudget = Math.max(0, PEEK_TAIL_LOAD_BUDGET - requestedIds.current.size);
-  for (const id of eligibleIds) {
-    if (requestedIds.current.has(id)) {
-      pendingLoadIds.add(id);
-    } else if (remainingBudget > 0) {
-      pendingLoadIds.add(id);
-      toRequest.push(id);
-      remainingBudget--;
-    }
-  }
-  const requestKey = toRequest.join(",");
+  const requestKey = [...eligible].join(",");
   useEffect(() => {
     if (!connected || !requestKey) return;
-    for (const id of requestKey.split(",")) {
-      if (requestedIds.current.size >= PEEK_TAIL_LOAD_BUDGET || requestedIds.current.has(id))
-        continue;
-      requestedIds.current.add(id);
-      client.loadMessages(id);
+    function load() {
+      for (const id of requestKey.split(",")) {
+        if (requestedIds.current.size >= PEEK_TAIL_LOAD_BUDGET || requestedIds.current.has(id))
+          continue;
+        requestedIds.current.add(id);
+        client.loadMessages(id);
+      }
     }
-  }, [client, connected, epoch, requestKey]);
+    // Moving through search results should not load history for every passing row.
+    if (!deferLoad) return load();
+    const timer = window.setTimeout(load, 160);
+    return () => window.clearTimeout(timer);
+  }, [client, connected, epoch, requestKey, deferLoad]);
 
   return (
     <>
-      {displayedRows.map(({ sessionId, agent: portraitAgent, details }) => (
+      {rows.map(({ sessionId, agent: portraitAgent, details }) => (
         <div key={sessionId + "/" + portraitAgent.id} className="activity-agent">
           {details.map((detail, i) => {
-            const { session, agent, ring, working, waiting, missedLabel, context, advisor } =
-              detail;
+            const { session, agent, ring, working, waiting, missedLabel, advisor } = detail;
             const aside = advisor && asides.find((a) => a.id === advisor.asideId);
             const targetSession = advisor ? aside : session;
             const targetAgent = advisor ? advisor.agent : agent;
@@ -365,18 +300,59 @@ export default function ActivityRows({ rows, onPeek, onClose }: ActivityRowsProp
               epoch,
             );
 
-            const exchange = hasCurrentTailMessages(targetSession, epoch)
+            const badge = waiting && ring === "subagent" && !advisor ? null : stateBadge(detail);
+            const common = {
+              status:
+                ring === "working" && i === 0 ? (
+                  <span className="task-status running" aria-label="Working" role="img" />
+                ) : (
+                  badge && <span className={badge.className}>{badge.label}</span>
+                ),
+              first: i === 0,
+              onPeek,
+              onClose,
+              searchHitIds,
+              children: (
+                <ProgressLine
+                  agent={targetAgent}
+                  working={working}
+                  waiting={waiting}
+                  missedLabel={missedLabel}
+                  progress={progress}
+                />
+              ),
+            };
+            const tail = hasCurrentTailMessages(targetSession, epoch);
+            if (!advisor && !working && !waiting) {
+              const data =
+                usesSessionPreview(detail) && session.lastExchange === undefined && tail
+                  ? {
+                      ...detail,
+                      session: { ...session, ...summarizeSessionPreview(session.messages) },
+                    }
+                  : detail;
+              return <PeekRow key={i} detail={data} {...common} />;
+            }
+            const input = progress?.previewPrompt;
+            const exchange = tail
               ? peekExchange(targetSession!, targetAgent.id)
-              : undefined;
+              : input && {
+                  promptId: input.id,
+                  prompt: progress?.preview,
+                  sender: input.from ? originLabel(input.from) : "You",
+                  replyId: undefined,
+                  reply: undefined,
+                };
             const anchor = !exchange?.prompt ? aside?.aside?.anchor : undefined;
-            const prompt = exchange?.prompt || anchor?.content;
+            const prompt =
+              exchange?.promptId && searchHitIds?.has(exchange.promptId)
+                ? undefined
+                : exchange?.prompt || anchor?.content;
             const promptPreview = prompt && clipAsidePreview(prompt, 100);
-            // Progress and lastPreview can both be the prompt itself before
-            // the first reply. Only use these untyped hints for a cold tail.
-            let replyPreviewText = exchange
-              ? exchange.reply
-              : progress?.preview ||
-                (!advisor && session.agents.length === 1 ? session.lastPreview : undefined);
+            let replyPreviewText = exchange ? exchange.reply : progress?.preview;
+            // Match by message identity. Identical text may belong to a different turn.
+            if (exchange?.replyId && searchHitIds?.has(exchange.replyId))
+              replyPreviewText = undefined;
             if (advisor && replyPreviewText) {
               const clipped = clipAsidePreview(replyPreviewText, 140);
               const key = advisor.asideId + "/" + clipped;
@@ -384,112 +360,19 @@ export default function ActivityRows({ rows, onPeek, onClose }: ActivityRowsProp
               if (replyPreviewText) seen.add(key);
             }
 
-            const isHighlighted = ring === "unread" || ring === "error" || ring === "warn";
-            const loadingPreview =
-              connected && !replyPreviewText && !promptPreview && pendingLoadIds.has(session.id);
-            const showFallbackModel =
-              !working &&
-              !waiting &&
-              !replyPreviewText &&
-              !promptPreview &&
-              !advisor &&
-              !loadingPreview;
-            const badge = stateBadge(detail);
-            const rowClass =
-              ring === "error"
-                ? "is-unread is-failed"
-                : ring === "warn"
-                  ? "is-unread is-warn"
-                  : ring === "unread"
-                    ? "is-unread"
-                    : undefined;
-
             return (
-              <button
-                type="button"
+              <PeekRow
                 key={advisor?.asideId ?? i}
-                className={rowClass}
-                onClick={(e) => {
-                  e.currentTarget.closest("section")?.hidePopover?.();
-                  onClose?.();
-                  onPeek(sessionId, advisor && { id: advisor.asideId, agentId: advisor.agent.id });
-                }}
-              >
-                {i === 0 && <AgentAvatar agent={portraitAgent} size={24} inline />}
-                <span className="activity-body">
-                  <span className="activity-head">
-                    <span className="activity-title">
-                      {i === 0 ? (
-                        <strong className="clip">{portraitAgent.name}</strong>
-                      ) : (
-                        <span className="sr-only">{portraitAgent.name}</span>
-                      )}
-                      {advisor && (
-                        <>
-                          {" "}
-                          <span className="activity-badge">Aside</span>
-                        </>
-                      )}
-                      {context && (
-                        <>
-                          {" "}
-                          <span className="activity-context clip">{context}</span>
-                        </>
-                      )}
-                    </span>
-                    {ring === "working" && i === 0 ? (
-                      <span className="task-status running" aria-label="Working" role="img" />
-                    ) : (
-                      badge && (
-                        <>
-                          {" "}
-                          <span className={badge.className}>{badge.label}</span>
-                        </>
-                      )
-                    )}
-                  </span>{" "}
-                  <ProgressLine
-                    agent={targetAgent}
-                    working={working}
-                    waiting={waiting}
-                    missedLabel={missedLabel}
-                    progress={progress}
-                  />
-                  {promptPreview && (
-                    <span className="activity-prompt">
-                      <span className="activity-prompt-label clip">
-                        {anchor?.author ?? exchange?.sender}
-                      </span>{" "}
-                      <span className="activity-prompt-text">{promptPreview}</span>
-                    </span>
-                  )}
-                  {replyPreviewText && (
-                    <span className={isHighlighted ? "activity-topic is-unread" : "activity-topic"}>
-                      {replyPreviewText}
-                    </span>
-                  )}
-                  {loadingPreview && !working && <span className="activity-phase">Loading…</span>}
-                  {showFallbackModel && (
-                    <span className="activity-model">{shortModel(agent.model)}</span>
-                  )}
-                </span>
-              </button>
+                detail={detail}
+                {...common}
+                sender={anchor?.author ?? exchange?.sender}
+                promptPreview={promptPreview}
+                replyPreviewText={replyPreviewText}
+              />
             );
           })}
         </div>
       ))}
-      {hiddenCount > 0 && (
-        <button
-          type="button"
-          className="activity-more-rows"
-          onClick={(e) => {
-            e.stopPropagation();
-            setExpanded(true);
-          }}
-        >
-          Show {hiddenCount} more
-        </button>
-      )}
     </>
   );
 }

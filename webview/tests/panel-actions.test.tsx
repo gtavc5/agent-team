@@ -59,6 +59,7 @@ describe("the panel's actions in a reply", () => {
       "No session ws-9 in this project",
     );
     expect(actions[3].className).toContain("banner-pending");
+    expect(actions[3].textContent).toContain("Finishing task…");
     // Reads stay among the steps.
     expect(container.querySelector(".step-group")!.textContent).toContain("read_session");
 
@@ -196,6 +197,8 @@ describe("the panel's actions in a reply", () => {
     // Pending and failed states render cleanly.
     expect(banners[2].className).toContain("banner-pending");
     expect(banners[3].className).toContain("banner-failed");
+    expect(banners[2].textContent).toContain("Scheduling…");
+    expect(banners[3].textContent).toContain("Scheduling failed");
     expect(banners[3].querySelector(".action-error")?.textContent).toBe(
       "Schedule time must be in the future",
     );

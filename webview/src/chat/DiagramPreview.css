@@ -1,10 +1,6 @@
 .code-block--diagram {
   position: relative;
   --diagram-action-gap: 4px;
-  --diagram-action-inset: 6px;
-  --diagram-status-end: calc(
-    2 * var(--code-action-width) + 2 * var(--diagram-action-gap) + var(--diagram-action-inset)
-  );
   & > pre[hidden] {
     display: none;
   }
@@ -68,24 +64,15 @@ button.diagram-preview {
   > polygon:is([fill="white" i], [fill="#fff" i], [fill="#ffffff" i]) {
   fill: transparent;
 }
+.code-block .diagram-toggle[aria-busy="true"] {
+  opacity: 1;
+}
 .diagram-preview-status {
   position: absolute;
-  top: var(--diagram-action-inset);
-  right: var(--diagram-status-end);
-  z-index: 1;
-  max-width: calc(100% - var(--diagram-status-end) - var(--diagram-action-inset));
+  width: 1px;
+  height: 1px;
   overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  pointer-events: none;
-  color: var(--text-muted);
-  font-size: var(--fs-meta);
-  line-height: 16px;
-  &:not(:empty) {
-    padding: 3px 6px;
-    border-radius: var(--radius-sm);
-    background: var(--bg-elevated);
-  }
+  clip-path: inset(50%);
 }
 .diagram-preview-error {
   margin: 4px 0;
@@ -97,8 +84,10 @@ button.diagram-preview {
 @media (hover: none) {
   .code-block--diagram.code-block {
     --diagram-action-gap: 10px;
-    --diagram-action-inset: var(--code-copy-inset, 9px);
-    --code-copy-end: calc(var(--diagram-status-end) + 1px);
+    --code-copy-end: calc(
+      2 * var(--code-action-width) + 2 * var(--diagram-action-gap) + var(--code-copy-inset, 9px) +
+        1px
+    );
   }
   .code-block .code-block-actions .copy-btn {
     position: relative;

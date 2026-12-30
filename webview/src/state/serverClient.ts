@@ -1,6 +1,11 @@
 import type { TracePage, TraceTarget, TraceWindow } from "../../../shared/subagent-trace";
 import type { UiDialogAnswer } from "../../../shared/ui-dialog";
-import type { ClientWsMessage, ServerWsMessage, TurnDescriptor } from "../../../shared/ws-protocol";
+import type {
+  ArchivedTarget,
+  ClientWsMessage,
+  ServerWsMessage,
+  TurnDescriptor,
+} from "../../../shared/ws-protocol";
 import {
   type AsideAdvisorSpec,
   type AsideResult,
@@ -415,8 +420,19 @@ export class ServerClient {
   purgeArchived = (projectId: string | null): boolean =>
     this.send({ type: "purge_archived", projectId });
 
+  deleteArchivedMatches = (targets: ArchivedTarget[]): void => {
+    // Old servers ignore extra fields on purge_archived and would delete the whole scope.
+    const state = this.getState();
+    if (
+      !state.snapshotReady ||
+      !state.deleteArchivedMatches ||
+      !this.send({ type: "delete_archived_matches", targets })
+    )
+      this.showError("Could not send the archive deletion request.");
+  };
+
   deleteWorkspace = (workspaceId: string): boolean =>
-    this.send({ type: "delete_workspace", workspaceId });
+    this.send({ type: "delete_workspace", workspaceId, sessionOnly: true });
 
   markSeen = (workspaceId: string): boolean => this.send({ type: "mark_seen", workspaceId });
 
@@ -555,7 +571,11 @@ export class ServerClient {
     this.store.updateDialog(dialog, { draft });
   };
 
-  respondUiDialog = (dialog: UiDialogRequest, answer: UiDialogAnswer): boolean => {
+  respondUiDialog = (
+    dialog: UiDialogRequest,
+    answer: UiDialogAnswer,
+    optionIndex?: number,
+  ): boolean => {
     if (dialog.answeredEpoch !== undefined) return false;
     const sent = this.send({
       type: "ui_dialog_response",
@@ -568,6 +588,7 @@ export class ServerClient {
     if (sent) {
       this.store.updateDialog(dialog, {
         answeredEpoch: this.transport.getEpoch(),
+        answeredOption: optionIndex,
         cancelling: answer.cancelled,
         rejection: undefined,
       });

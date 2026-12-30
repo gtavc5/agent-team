@@ -215,13 +215,11 @@ function SubagentDetails({
         ? "Request timed out."
         : !page || (isNavigating && page.unavailable)
           ? "Loading…"
-          : isNavigating
-            ? "Loading page…"
-            : page.unavailable
-              ? "Details unavailable."
-              : null;
+          : page.unavailable
+            ? "Details unavailable."
+            : null;
   const usage = page?.usage;
-  const reset = () => setCursor(LATEST_TRACE_PAGE);
+  const paging = isNavigating && !loading ? (cursor.direction ?? "latest") : null;
   return (
     <>
       {loading && (
@@ -256,39 +254,49 @@ function SubagentDetails({
                 {page.events.length ? `${page.start + 1}–${page.end} of ` : ""}
                 {page.totalEvents} steps
               </span>
-              <button
-                type="button"
-                className="btn-inline icon-btn"
-                aria-label="Earlier"
-                title="Earlier"
-                {...telemetryTarget("trace.subagent_page")}
-                disabled={!page.start || isNavigating || connection?.epoch == null}
-                onClick={() => setCursor({ direction: "before", cursor: page.start })}
-              >
-                <Icon name="previous" />
-              </button>
-              <button
-                type="button"
-                className="btn-inline icon-btn"
-                aria-label="Newer"
-                title="Newer"
-                {...telemetryTarget("trace.subagent_page")}
-                disabled={page.end >= page.totalEvents || isNavigating || connection?.epoch == null}
-                onClick={() => setCursor({ direction: "after", cursor: page.end })}
-              >
-                <Icon name="next" />
-              </button>
-              <button
-                type="button"
-                className="btn-inline icon-btn"
-                aria-label="Latest"
-                title="Latest"
-                {...telemetryTarget("trace.subagent_page")}
-                disabled={cursor.cursor == null || connection?.epoch == null}
-                onClick={reset}
-              >
-                <Icon name="last" />
-              </button>
+              {(
+                [
+                  {
+                    label: "Earlier",
+                    icon: "previous",
+                    direction: "before",
+                    disabled: !page.start || isNavigating,
+                    next: { direction: "before", cursor: page.start },
+                  },
+                  {
+                    label: "Newer",
+                    icon: "next",
+                    direction: "after",
+                    disabled: page.end >= page.totalEvents || isNavigating,
+                    next: { direction: "after", cursor: page.end },
+                  },
+                  {
+                    label: "Latest",
+                    icon: "last",
+                    direction: "latest",
+                    disabled: cursor.cursor == null,
+                    next: LATEST_TRACE_PAGE,
+                  },
+                ] as const
+              ).map(({ label, icon, direction, disabled, next }) => (
+                <button
+                  key={direction}
+                  type="button"
+                  className="btn-inline icon-btn"
+                  aria-label={label}
+                  title={label}
+                  aria-busy={paging === direction || undefined}
+                  {...telemetryTarget("trace.subagent_page")}
+                  disabled={disabled || connection?.epoch == null}
+                  onClick={() => setCursor(next)}
+                >
+                  {paging === direction ? (
+                    <Icon name="refresh" className="action-spinning" />
+                  ) : (
+                    <Icon name={icon} />
+                  )}
+                </button>
+              ))}
             </nav>
           )}
           {page.truncated && (

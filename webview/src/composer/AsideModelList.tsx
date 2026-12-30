@@ -48,7 +48,6 @@ export function AsideModelList({
   onToggleDraftPick,
   onUpdateDraftPick,
   onSelectAsideAgent,
-  onCreateSession,
   onInvitingChange,
   projectSealed = false,
   onClose,
@@ -60,7 +59,6 @@ export function AsideModelList({
   onToggleDraftPick: (pick: DraftAsidePick) => void;
   onUpdateDraftPick: (model: string, patch: Partial<DraftAsidePick>) => void;
   onSelectAsideAgent?: (agentId: string | null) => void;
-  onCreateSession?: () => void;
   onInvitingChange?: (inviting: boolean) => void;
   projectSealed?: boolean;
   onClose: (reason?: "escape" | "outside") => void;
@@ -319,7 +317,7 @@ export function AsideModelList({
   }, [scope, activeAside, stagedLivePicks]);
 
   const primaryModelId = asidePrimaryModelId(parentWorkspace.agents, anchorAgentId);
-  const { otherCount, hasPrimary } = countAsideOtherAdvisors(currentModels, primaryModelId);
+  const { otherCount } = countAsideOtherAdvisors(currentModels, primaryModelId);
   const advisorLimitReached = otherCount >= ASIDE_GUEST_LIMIT;
 
   // Persona + default effort resolution shared by draft picks and invites.
@@ -663,24 +661,7 @@ export function AsideModelList({
       </div>
       {advisorLimitReached && (
         <div className="aside-model-limit" role="status">
-          <span>
-            {hasPrimary
-              ? `${currentModels.length} advisors in this aside — start a dedicated session?`
-              : `${ASIDE_GUEST_LIMIT} guests in this aside — start a dedicated session?`}
-          </span>
-          {onCreateSession && (
-            <button
-              type="button"
-              className="btn-inline aside-model-limit-action"
-              disabled={inviting}
-              onClick={() => {
-                onClose("outside");
-                onCreateSession();
-              }}
-            >
-              New session
-            </button>
-          )}
+          Guest limit reached
         </div>
       )}
       {scope.kind === "live" && stagedLivePicks.length > 0 && (
@@ -703,12 +684,16 @@ export function AsideModelList({
             <button
               type="button"
               className="btn-inline aside-model-confirm-add"
+              aria-busy={inviting || undefined}
+              aria-live="polite"
               disabled={inviting || !connected || projectSealed}
               onClick={() => void handleConfirmStaged()}
             >
-              {stagedLivePicks.length >= 2
-                ? `Add ${stagedLivePicks.length}`
-                : `Add ${stagedLivePicks[0].name}`}
+              {inviting
+                ? "Adding…"
+                : stagedLivePicks.length >= 2
+                  ? `Add ${stagedLivePicks.length}`
+                  : `Add ${stagedLivePicks[0].name}`}
             </button>
           </div>
         </div>

@@ -105,13 +105,31 @@ export interface SessionLinks {
 }
 export const SessionLinkContext = createContext<SessionLinks>({});
 
-const ACTION_LABEL: Record<string, string> = {
-  start_session: "New session",
-  manage_session: "Message",
-  message_project: "Message to project",
-  stop_session: "Stopped",
-  report_progress: "Progress to lead",
-  finish_task: "Task finished",
+const ACTION_LABEL: Record<string, { pending: string; failed: string; done: string }> = {
+  start_session: { pending: "Starting session…", failed: "Start failed", done: "New session" },
+  manage_session: {
+    pending: "Updating session…",
+    failed: "Session update failed",
+    done: "Session update",
+  },
+  message: { pending: "Sending…", failed: "Send failed", done: "Message" },
+  archive: { pending: "Archiving…", failed: "Archive failed", done: "Archived" },
+  message_project: {
+    pending: "Messaging project…",
+    failed: "Project message failed",
+    done: "Message to project",
+  },
+  stop_session: { pending: "Stopping…", failed: "Stop failed", done: "Stopped" },
+  report_progress: {
+    pending: "Reporting to lead…",
+    failed: "Report failed",
+    done: "Progress to lead",
+  },
+  finish_task: {
+    pending: "Finishing task…",
+    failed: "Couldn’t finish task",
+    done: "Task finished",
+  },
 };
 
 // A panel call as the panel renders it (session/types.ts formatPanelTool): the
@@ -160,6 +178,16 @@ export const PanelActionItem = memo(function PanelActionItem({
     links.nameOf?.(session ?? project ?? "") ??
     ((!failed && /"([^"]+)"/.exec(result)?.[1]) ||
       (action === "start_session" && cut > 0 ? head.slice(0, cut) : head));
+  // Only archive has an explicit action marker. Silent updates have no message to display.
+  const operation =
+    action === "manage_session"
+      ? head.startsWith("archive ")
+        ? "archive"
+        : quote
+          ? "message"
+          : "manage_session"
+      : action;
+  const label = ACTION_LABEL[operation];
   const preview = bannerFirstLine(quote);
   return (
     <div
@@ -171,9 +199,7 @@ export const PanelActionItem = memo(function PanelActionItem({
       </span>
       <div className="banner-text">
         <span className="banner-label">
-          {action === "manage_session" && head.startsWith("archive ")
-            ? "Archived"
-            : (ACTION_LABEL[action] ?? action)}
+          {label?.[failed ? "failed" : pending ? "pending" : "done"] ?? action}
         </span>
         {target &&
           (session && links.open ? (
@@ -251,7 +277,9 @@ export const ScheduleBannerItem = memo(function ScheduleBannerItem({
         <Icon name={failed ? "alert" : "clock"} />
       </span>
       <div className="banner-text">
-        <span className="banner-label">Scheduled</span>
+        <span className="banner-label">
+          {failed ? "Scheduling failed" : pending ? "Scheduling…" : "Scheduled"}
+        </span>
         {validDate && (
           <time className="schedule-banner-time" dateTime={validDate.toISOString()}>
             {formatScheduleTime(validDate.getTime())}
@@ -259,7 +287,7 @@ export const ScheduleBannerItem = memo(function ScheduleBannerItem({
         )}
         {failed ? (
           isFolded ? (
-            <span className="clip action-error">{bannerFirstLine(result) || "Failed"}</span>
+            result && <span className="clip action-error">{bannerFirstLine(result)}</span>
           ) : open ? (
             <>
               {quote && (
@@ -270,7 +298,7 @@ export const ScheduleBannerItem = memo(function ScheduleBannerItem({
               {result && <div className="action-result">{result}</div>}
             </>
           ) : (
-            <span className="action-error">{result || "Failed"}</span>
+            result && <span className="action-error">{result}</span>
           )
         ) : isFolded ? (
           quote && <span className="banner-first-line">{bannerFirstLine(quote)}</span>

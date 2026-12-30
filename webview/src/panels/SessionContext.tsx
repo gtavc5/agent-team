@@ -93,11 +93,6 @@ export function SessionContext({
       ? `${snapshot.clearCount} context clears; only the ${snapshot.retiredSessionsLimit} most recent retired epochs are retained.`
       : `${snapshot.clearCount} context clears; counts below belong only to the selected epoch.`
     : "";
-  const statusPillText = snapshot
-    ? [snapshot.partial ? "Partial" : null, snapshot.status === "fallback" ? "Fallback" : null]
-        .filter(Boolean)
-        .join(" · ")
-    : "";
 
   const inlineErrorMessage = requestState.olderError
     ? `Could not load older steps: ${requestState.olderError}`
@@ -143,7 +138,7 @@ export function SessionContext({
               {isClearHistoryCapped ? ` · recent ${snapshot.retiredSessionsLimit}` : ""}
             </span>
           )}
-          {statusPillText && <span className="ctx-status-pill">{statusPillText}</span>}
+          {snapshot?.partial && <span className="ctx-status-pill">Partial</span>}
           {requestState.loadingStepBrowser && (
             <span className="ctx-toolbar-meta ctx-loading-step">Loading step…</span>
           )}
@@ -164,7 +159,7 @@ export function SessionContext({
       )}
       {snapshot?.status === "fallback" && (
         <div className="ctx-fallback-banner" role="status">
-          {snapshot.statusReason ?? "Ledger fallback: per-item transcript breakdown unavailable."}
+          {snapshot.statusReason ?? "Transcript unavailable. Showing recorded token usage."}
         </div>
       )}
       {!snapshot && requestState.loading && (

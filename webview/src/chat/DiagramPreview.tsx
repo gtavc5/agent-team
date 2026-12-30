@@ -148,11 +148,16 @@ export function DiagramPreview({
             className="copy-btn diagram-toggle"
             aria-label={label}
             aria-pressed={open}
+            aria-busy={loading || undefined}
             title={label}
             {...telemetryTarget(open ? undefined : "chat.diagram_preview")}
             onClick={toggle}
           >
-            <Icon name={open ? "code" : "diagram"} />
+            {loading ? (
+              <Icon name="refresh" className="action-spinning" />
+            ) : (
+              <Icon name={open ? "code" : "diagram"} />
+            )}
           </button>
         )}
       </div>

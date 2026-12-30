@@ -21,7 +21,7 @@ export function agentsActions(
     onSetModel: action(),
     onSetEffort: action(),
     onStopTask: action(),
-    onStopAll: action(),
+    onEndAgent: action(),
     ...fields,
   };
 }

@@ -99,9 +99,11 @@ export function useMessagePicks(
     [activeWs.id],
   );
 
-  const [pickMode, setPickMode] = useState(false);
+  const [tool, setTool] = useState<"pen" | "box" | "typing" | null>(null);
+  const pickMode = tool !== null;
+  const typing = tool === "typing";
+  const boxArmed = tool === "box";
   const [activeIntent, setActiveIntent] = useState<Intent>("ask");
-  const [boxArmed, setBoxArmed] = useState(false);
   const [undoStack, setUndoStack] = useState<PickItem[][]>([]);
   const [editingKey, setEditingKey] = useState<string | null>(null);
   const [adjustEdge, setAdjustEdge] = useState<"start" | "end" | null>(null);
@@ -115,6 +117,11 @@ export function useMessagePicks(
   adjustEdgeRef.current = adjustEdge;
   const liveStrokeRef = useRef<LiveStroke | null>(null);
   const generation = useRef(0);
+  const [pendingBoxes, setPendingBoxes] = useState(0);
+  const discardPendingBoxes = useCallback(() => {
+    generation.current++;
+    setPendingBoxes(0);
+  }, []);
   const paintedHitsRef = useRef<PaintedHit[]>([]);
   const rafPaintRef = useRef<number | null>(null);
   const blurActiveInput = useCallback(() => {
@@ -207,48 +214,68 @@ export function useMessagePicks(
   }, [schedulePaint]);
 
   const switchTool = useCallback(
-    (box: boolean) => {
+    (next: typeof tool) => {
+      if (next === "pen" || next === "box") blurActiveInput();
       edit(null);
       setPickTrayOpen(false);
-      setBoxArmed(box);
+      setTool(next);
     },
-    [edit],
+    [blurActiveInput, edit],
   );
-  const toggleBoxArmed = useCallback(() => switchTool(!boxArmed), [boxArmed, switchTool]);
+  const toggleBoxArmed = useCallback(
+    () => switchTool(boxArmed ? "pen" : "box"),
+    [boxArmed, switchTool],
+  );
+  const startTyping = useCallback(() => switchTool("typing"), [switchTool]);
+  const choosePen = (intent: Intent) => {
+    if (typing) switchTool("pen");
+    setActiveIntent(intent);
+  };
   const exitPickMode = useCallback(() => {
     liveStrokeRef.current = null;
-    generation.current++;
-    setPickMode(false);
     setUndoStack([]);
     setLiveExcerpt(null);
-    switchTool(false);
+    switchTool(null);
   }, [switchTool]);
   const activate = useCallback(
     (mode: "pen" | "box" | "toggle") => {
       if (pickMode && mode === "toggle") return exitPickMode();
       if (pickMode) promoteSelectionLayers();
-      else {
-        blurActiveInput();
-        setPickMode(true);
-      }
-      switchTool(mode === "box");
+      else setUndoStack([]);
+      switchTool(mode === "box" ? "box" : "pen");
     },
-    [pickMode, exitPickMode, blurActiveInput, switchTool],
+    [pickMode, exitPickMode, switchTool],
   );
   const enterPickMode = useCallback(() => activate("pen"), [activate]);
   useLayoutEffect(() => {
+    discardPendingBoxes();
     exitPickMode();
-  }, [draftKey, exitPickMode]);
+  }, [draftKey, discardPendingBoxes, exitPickMode]);
 
   useLayoutEffect(() => {
     const list = messagesContainerRef.current;
     if (!list || !pickMode) return;
-    list.classList.add("is-pick-mode");
+    list.classList.add("has-pick-ink");
     return () => {
-      list.classList.remove("is-pick-mode");
+      list.classList.remove("has-pick-ink");
       paintInkLayers(list, []);
     };
   }, [messagesContainerRef, pickMode]);
+  useLayoutEffect(() => {
+    if (!pickMode) return;
+    const list = messagesContainerRef.current;
+    list?.classList.toggle("is-pick-mode", !typing);
+    const input = store.textareaRef.current;
+    const focus = () => {
+      if (!editingKeyRef.current && !liveStrokeRef.current) setTool("typing");
+    };
+    input?.addEventListener("focus", focus);
+    return () => {
+      list?.classList.remove("is-pick-mode");
+      input?.removeEventListener("focus", focus);
+    };
+  }, [pickMode, store, typing, messagesContainerRef]);
+
   useLayoutEffect(() => {
     paintNow();
   }, [paintNow, pickMode, annotations, editingKey, activeWs.messages, asides]);
@@ -468,7 +495,7 @@ export function useMessagePicks(
   const cancelGesture = useRef<(() => void) | null>(null);
   useEffect(() => {
     const container = messagesContainerRef.current;
-    if (!pickMode || boxArmed || !container) return;
+    if (tool !== "pen" || !container) return;
     const events = new AbortController();
     const { signal } = events;
     let handledAt = 0;
@@ -576,8 +603,7 @@ export function useMessagePicks(
       cancelGesture.current = null;
     };
   }, [
-    pickMode,
-    boxArmed,
+    tool,
     messagesContainerRef,
     schedulePaint,
     commitLiveStroke,
@@ -595,7 +621,7 @@ export function useMessagePicks(
 
   const runShortcut = useEffectEvent((key: InkShortcut) => {
     if (key === "Escape") {
-      if (boxArmed) switchTool(false);
+      if (boxArmed) switchTool("pen");
       else if (liveStrokeRef.current) cancelGesture.current?.();
       else if (adjustEdge) setAdjustEdge(null);
       else if (editingKey) edit(null);
@@ -610,6 +636,17 @@ export function useMessagePicks(
     const onKeyDown = (event: KeyboardEvent) => {
       const key = inkShortcut(event);
       if (!key) return;
+      // While docked, text input and its own menus take keyboard precedence.
+      if (
+        typing &&
+        (key !== "Escape" ||
+          document.querySelector('[aria-modal="true"]') ||
+          (!pickTrayOpen &&
+            document.querySelector(
+              ".input-area :is(.command-popup, .mention-popup, .stop-popover, .schedule-popover), .pen-tools-popup",
+            )))
+      )
+        return;
       const target = event.target;
       if (
         key !== "Escape" &&
@@ -627,7 +664,7 @@ export function useMessagePicks(
     };
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [pickMode]);
+  }, [pickMode, typing, pickTrayOpen]);
 
   const inkFor = useEffectEvent<PreviewListener["ink"]>((id) => {
     const picks = annotations
@@ -640,8 +677,8 @@ export function useMessagePicks(
       }));
     const own = picks.some((p) => p.key === editingKey);
     return {
-      picking: true,
-      active: !boxArmed,
+      picking: !typing,
+      active: tool === "pen",
       intent: activeIntent,
       editingKey: own ? editingKey : editingKey ? "other" : null,
       adjustEdge: own ? adjustEdge : null,
@@ -649,6 +686,7 @@ export function useMessagePicks(
     };
   });
   const onPreview = useEffectEvent<PreviewListener["action"]>((frame, action) => {
+    if (typing) return;
     if (action.type === "shortcut") return runShortcut(action.key);
     if (boxArmed) return;
     if (action.type === "live") return setLiveExcerpt(action.excerpt || null);
@@ -675,7 +713,7 @@ export function useMessagePicks(
   }, [pickMode]);
   useLayoutEffect(() => {
     if (pickMode) refreshPreviewInk();
-  }, [annotations, adjustEdge, activeIntent, boxArmed, editingKey, pickMode]);
+  }, [annotations, adjustEdge, activeIntent, tool, editingKey, pickMode]);
 
   const handleRecolorPick = useCallback(
     (key: string, intent: Intent) => {
@@ -709,10 +747,11 @@ export function useMessagePicks(
   );
 
   const handleClearDraftPicks = useCallback(() => {
+    discardPendingBoxes();
     commitPicks(() => []);
     edit(null);
     setPickTrayOpen(false);
-  }, [commitPicks, edit]);
+  }, [commitPicks, discardPendingBoxes, edit]);
 
   const handleExpandPick = useCallback(
     (item: PickItem, scope: "block" | "message") => {
@@ -749,35 +788,44 @@ export function useMessagePicks(
   );
   const handleJumpToPick = useCallback(
     (pick: PickItem) => {
+      switchTool("pen");
       handleEditPagePick(pick.key);
-      setBoxArmed(false);
       jump(pick);
     },
-    [jump, handleEditPagePick],
+    [jump, handleEditPagePick, switchTool],
   );
   const handleCaptureBox = useCallback(
     async (box: ViewportRect) => {
       const appRoot = document.querySelector(".app") ?? document.body;
       const epoch = generation.current;
-      const item = await capturePageRegion(
-        box,
-        appRoot,
-        activeIntentRef.current,
-        activeWs.agents,
-        activeWs.messages,
-        activeWs.id,
-        asides,
-      );
-      if (!item || epoch !== generation.current) return;
-      commitPicks((prev) => [...prev, item]);
+      // Pointer-up commits the box. Reopening the toolbar while an image is
+      // decoding can start another crop before the first one settles.
+      setPendingBoxes((n) => n + 1);
+      try {
+        const item = await capturePageRegion(
+          box,
+          appRoot,
+          activeIntentRef.current,
+          activeWs.agents,
+          activeWs.messages,
+          activeWs.id,
+          asides,
+        );
+        if (!item || epoch !== generation.current) return;
+        commitPicks((prev) => [...prev, item]);
+      } finally {
+        if (epoch === generation.current) setPendingBoxes((n) => n - 1);
+      }
     },
     [activeWs, asides, commitPicks],
   );
 
   return {
     pickMode,
+    typing,
+    startTyping,
     activeIntent,
-    setActiveIntent,
+    setActiveIntent: choosePen,
     boxArmed,
     toggleBoxArmed,
     handleCaptureBox,
@@ -791,6 +839,7 @@ export function useMessagePicks(
     pickTrayOpen,
     setPickTrayOpen,
     enterPickMode,
+    pendingBox: pendingBoxes > 0,
     activate,
     exitPickMode,
     handleRecolorPick,

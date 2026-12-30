@@ -164,6 +164,23 @@
   gap: 8px;
   margin-top: 18px;
 }
+/* Keep adjacent actions in place when their labels switch to pending. */
+.dialog-codex-setup .btn-primary {
+  min-width: calc(10ch + 24px);
+}
+.ui-dialog .dialog-actions {
+  & .btn-primary {
+    min-width: calc(9ch + 24px);
+  }
+  & .btn-secondary[aria-busy] {
+    min-width: calc(12ch + 26px);
+  }
+}
+.dialog-actions button[aria-busy="true"],
+.ui-dialog-option[aria-busy="true"] {
+  opacity: 1;
+  cursor: progress;
+}
 .codex-auth-hint {
   align-self: flex-start;
   padding: 2px 8px;
@@ -199,6 +216,9 @@
   white-space: nowrap;
 }
 .codex-copy-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   flex-shrink: 0;
   padding: 4px 10px;
   font-size: var(--fs-text);
@@ -343,12 +363,6 @@
     overflow-wrap: anywhere;
   }
 }
-.dialog-help {
-  margin-top: 8px;
-  color: var(--text-muted);
-  font-size: var(--fs-meta);
-  line-height: 1.45;
-}
 .ui-dialog-overlay {
   z-index: calc(var(--z-modal) + 20);
 }
@@ -385,10 +399,11 @@
   gap: 7px;
 }
 .ui-dialog-option {
+  position: relative;
   width: 100%;
   min-width: 0;
   overflow-wrap: anywhere;
-  padding: 10px 12px;
+  padding: 10px 32px 10px 12px;
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
   background: var(--bg-tertiary);
@@ -396,6 +411,13 @@
   font-size: 13px;
   line-height: 1.5;
   text-align: left;
+  & > .action-spinning {
+    position: absolute;
+    right: 10px;
+    top: 50%;
+    translate: 0 -50%;
+    color: var(--accent-text);
+  }
   &:not(:disabled):is(:hover, :focus) {
     border-color: var(--accent);
     background: var(--bg-active);
@@ -405,11 +427,20 @@
     border-color: var(--focus-ring);
   }
 }
-.ui-dialog-sent {
-  margin-top: 12px;
-  color: var(--text-muted);
-  font-size: var(--fs-meta);
-  text-align: right;
+.ui-dialog-status {
+  & > span {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+  &:not(:empty, :has(span)) {
+    margin-top: 12px;
+    color: var(--text-muted);
+    font-size: var(--fs-meta);
+    text-align: right;
+  }
 }
 .toast:has(> .ui-dialog-alert) {
   z-index: var(--z-float);

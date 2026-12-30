@@ -11,8 +11,8 @@ it("does not count opening a chat file link as an explicit Files panel action", 
     async (page, { origin, seed }) => {
       await page.goto(origin);
       await page.locator(".messages", { hasText: "分成两件事" }).waitFor();
-      await page.locator(".ws-archive-toggle").click();
-      await page.locator(".task-item-archived", { hasText: "parser crash" }).click();
+      await page.getByRole("button", { name: "Archived", exact: true }).click();
+      await page.getByRole("button", { name: "Open archived parser crash" }).click();
       await page.locator(".messages .file-ref", { hasText: seed.fileLinks[0].label }).click();
       await page.locator(".files-panel .code-view").waitFor();
 

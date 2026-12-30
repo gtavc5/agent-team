@@ -160,6 +160,23 @@ function openPalette() {
   return screen.getByRole("combobox", { name: "Sessions, files, code…" });
 }
 
+it("loads the selected archive preview even after browsing many other sessions", async () => {
+  const archives = Array.from({ length: 10 }, (_, i) =>
+    workspace(`past-${i}`, { agents: session.agents, archivedAt: 100 - i }),
+  );
+  const sock = boot([], initFrame([session, ...archives]));
+  openPalette();
+  await act(() => vi.dynamicImportSettled());
+  fireEvent.click(screen.getByRole("button", { name: "Archived", pressed: false }));
+  await act(() => vi.dynamicImportSettled());
+  const field = screen.getByRole("combobox", { name: "Sessions, files, code…" });
+  for (const [i, ws] of archives.entries()) {
+    if (i) fireEvent.keyDown(field, { key: "ArrowDown" });
+    advanceTime(300);
+    expect(sock.frames("load_messages").at(-1)?.workspaceId).toBe(ws.id);
+  }
+});
+
 it("applies the session picker before cold Enter and consumes the warm prefix", async () => {
   mountStateApp(initFrame([workspace("Alpha"), workspace("Beta")], { sessionSearch: true }));
   const input = () =>
@@ -169,7 +186,8 @@ it("applies the session picker before cold Enter and consumes the warm prefix", 
     for (const value of prefix) fireEvent.change(input(), { target: { value } });
     fireEvent.keyDown(input(), { key: "Enter" });
     await act(() => vi.dynamicImportSettled());
-    expect(input().placeholder).toContain("Search in Beta");
+    expect(screen.getByRole("button", { name: "Choose session" }).textContent).toContain("Beta");
+    expect(input().placeholder).toBe("Search messages…");
     expect(input().value).toBe("");
     fireEvent.keyDown(input(), { key: "Escape" });
   }

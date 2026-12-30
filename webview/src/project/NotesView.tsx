@@ -340,13 +340,7 @@ export function NotesView({
         <NotesTree project={project} selected={file?.path ?? null} onSelect={onOpen} />
       </nav>
       <main className="bp-main bn-main">
-        {file ? (
-          <FilePreview project={project} nav={nav} onClose={onClose} />
-        ) : (
-          <div className="bp-empty">
-            The lead&apos;s notes: rules, ideas, what each objective found out. Pick one to read it.
-          </div>
-        )}
+        {file && <FilePreview project={project} nav={nav} onClose={onClose} />}
       </main>
     </div>
   );

@@ -168,19 +168,23 @@ it("renders cached overview immediately on reopen and range switch while refresh
   expect(screen.getByText("80%")).toBeTruthy();
   expect(screen.queryByText("Loading usage…")).toBeNull();
   expect(screen.getByText("Updating usage…")).toBeTruthy();
+  expect(button("Refresh").getAttribute("aria-busy")).toBe("false");
   act(() => reopenPending.resolve(new Response(null, { status: 503 })));
   expect(await screen.findByText("Update failed; showing previous results")).toBeTruthy();
   expect(screen.getByText("80%")).toBeTruthy();
 
   fireEvent.click(button("Refresh"));
   expect(lastQuery(secondMount)).toEqual({ range: "30d", granularity: "day", refresh: "1" });
-  expect(screen.getByText("Updating usage…")).toBeTruthy();
+  expect(button("Refresh").getAttribute("aria-busy")).toBe("true");
+  expect(screen.queryByText("Updating usage…")).toBeNull();
+  expect(screen.getByText("80%")).toBeTruthy();
   act(() =>
     refreshPending.resolve(
       overviewResponse({ input: 350, cacheRead: 650, cacheWrite: 0, output: 10 }),
     ),
   );
   expect(await screen.findByText("65%")).toBeTruthy();
+  expect(button("Refresh").getAttribute("aria-busy")).toBe("false");
   unmount2();
 
   const thirdMount = seqFetch(deferred<Response>().promise);

@@ -86,6 +86,12 @@ function WorkspaceModalsOpen(
       recheckingCodexAuth: s.recheckingCodexAuth,
       hosts: s.hosts,
       dirSuggestions: s.dirSuggestions,
+      archiveDeletionUnavailable:
+        !s.connected || !s.snapshotReady
+          ? "Reconnect to delete matches."
+          : !s.deleteArchivedMatches
+            ? "Update the YAAT server to delete matches."
+            : undefined,
     }),
     shallowEqual,
   );

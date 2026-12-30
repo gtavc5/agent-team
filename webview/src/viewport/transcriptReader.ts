@@ -692,9 +692,8 @@ export class TranscriptReader {
         }
         return;
       } else if (aside.hasMore && jump.asidePages >= JUMP_MAX_PAGES) {
-        // The reply exists beyond the bounded lookup: say so instead of
-        // silently highlighting the parent anchor as if the jump landed.
-        this.ctx.setNotice("That aside reply is older than the jump lookup limit.");
+        // Stopping early cannot establish whether the reply still exists.
+        this.ctx.setNotice("Couldn’t reach this older Aside reply.");
         return this.setState({ pendingJump: null });
       }
       // Exhausted aside history: fall through to the anchor landing below.
@@ -763,10 +762,12 @@ export class TranscriptReader {
       this.setState({ pendingJump: { ...jump, pages: jump.pages + 1 } });
     } else if (!this.ctx.refreshPending?.(ws.id)) {
       this.setState({ pendingJump: null });
-      if (jump.turn && ws.hasMore && jump.pages >= JUMP_MAX_PAGES)
-        this.ctx.setNotice("Reached history lookup limit");
-      else if (jump.fromSearch || jump.turn)
-        this.ctx.setNotice("That message is no longer in the history.");
+      if (jump.fromSearch || jump.turn)
+        this.ctx.setNotice(
+          ws.hasMore
+            ? "Couldn’t reach this older message."
+            : "That message is no longer in the history.",
+        );
     }
   }
 

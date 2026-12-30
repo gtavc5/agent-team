@@ -797,6 +797,9 @@
     flex: 1;
     overflow: hidden;
   }
+  .side-panel.maximized .ctx-bottom > :only-child {
+    grid-column: 1 / -1;
+  }
   .side-panel.maximized .ctx-root {
     overflow: hidden;
   }

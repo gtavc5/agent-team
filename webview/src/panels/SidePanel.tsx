@@ -8,7 +8,12 @@ import {
   type CSSProperties,
   type ReactNode,
 } from "react";
-import { PanelPenContext, requestBoxCapture, useBoxCaptureAvailable } from "../ui/selectionOverlay";
+import {
+  PanelPenContext,
+  requestBoxCapture,
+  useBoxCaptureAvailable,
+  useOnSelectionTyping,
+} from "../ui/selectionOverlay";
 import { Icon } from "../ui/Icon";
 
 const PANEL_MIN_WIDTH = 264;
@@ -90,6 +95,7 @@ export function SidePanel({
   useEffect(() => () => endResize(), [endResize]);
   const self = useRef<HTMLElement>(null);
   const canPick = useBoxCaptureAvailable();
+  useOnSelectionTyping(maximized ? onMaximize : undefined);
   const [pen, setPen] = useState(false);
   const inertRef = useRef(inert);
   inertRef.current = inert;

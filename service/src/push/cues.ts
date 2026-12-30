@@ -29,7 +29,9 @@ export class PushCues {
   private send(w: Workspace, agentId: string, trigger: PushNotice["trigger"], body: string) {
     const project = w.projectLink && this.projectName(w.projectLink.projectId);
     const sender = w.agents.get(agentId)?.info.name ?? w.name;
-    const title = `${(project || w.name).slice(0, 80)} / ${sender.slice(0, 80)}`;
+    const scope = project || w.name;
+    const title =
+      scope === sender ? scope.slice(0, 80) : `${scope.slice(0, 80)} / ${sender.slice(0, 80)}`;
     this.emit({ wsId: w.id, title, trigger, body });
   }
 
@@ -48,7 +50,7 @@ export class PushCues {
       this.failedOutages.add(outage);
     }
     w.hasTerminalFailure = true;
-    this.send(w, agentId, "failed", "Run failed — needs attention");
+    this.send(w, agentId, "failed", "Run failed");
   }
 
   terminal(w: Workspace, agentId: string, reply: Message, interrupted: boolean) {

@@ -1,6 +1,8 @@
+import { act } from "@testing-library/react";
 import { afterEach, expect, it } from "vitest";
 import { cdp, page, userEvent } from "vitest/browser";
-import { initFrame } from "../fakeSocket";
+import { summarizeSessionPreview, summarizeTurnProgress } from "../../../shared/peek-summary";
+import { FakeSocket, initFrame } from "../fakeSocket";
 import { agent, message, project, workspace } from "../helpers/fixtures";
 import {
   box,
@@ -67,7 +69,39 @@ function mountProjects(
   return mountSocketApp(lead1.id, initFrame([lead1, worker1, lead2, worker2, chat], { projects }));
 }
 
-it("reveals direct project actions on desktop hover at default 256px width without a three-dot menu", async () => {
+it("dismisses the offline test-push explanation when the socket opens", async () => {
+  await themedViewport(1280, 800, "light");
+  const { sock } = mountSocketApp();
+  await page.getByRole("button", { name: /^Debug tools/ }).click();
+  const send = page.getByRole("button", { name: "Send test push" });
+  const details = page.getByRole("group", { name: "Send test push" });
+  // Compare the same expanded strip on both sides of the action.
+  await Promise.all(
+    get(".sidebar-debug-strip")
+      .getAnimations()
+      .map((a) => a.finished),
+  );
+  const top = box(".search-bar").top;
+  await send.click();
+  await expect.element(details).toHaveTextContent("Push service offline");
+  expect(box(".search-bar").top).toBe(top);
+  act(() => sock.open());
+  await expect.element(details).not.toBeInTheDocument();
+  await expect.element(send).toHaveAttribute("title", "Send test push");
+});
+
+it("can start the first project from the Projects heading beside Chats", async () => {
+  await themedViewport(1280, 800, "light");
+  mountSocketApp(undefined, initFrame([]));
+  const sidebar = page.elementLocator(get("#workspace-sidebar"));
+  const projects = sidebar.getByRole("heading", { name: /^Projects/ });
+  await projects.getByRole("button", { name: "New project" }).click();
+  await expect.element(page.getByRole("dialog", { name: "New Project" })).toBeVisible();
+  await userEvent.keyboard("{Escape}");
+  await expect.element(sidebar.getByRole("button", { name: "New chat" })).toBeVisible();
+});
+
+it("keeps new session and Peek accessible beside the project menu at 256px", async () => {
   await themedViewport(1280, 800, "light");
   mountProjects();
 
@@ -75,19 +109,28 @@ it("reveals direct project actions on desktop hover at default 256px width witho
 
   const sidebar = page.elementLocator(get("#workspace-sidebar"));
   const currentHeader = get('[data-focus-project="p1"] .ws-group-header');
+  const projectAction = sidebar.getByRole("button", { name: "New project", exact: true });
+  await expect.element(projectAction).toBeVisible();
+  expect(sidebar.getByRole("button", { name: "New session", exact: true }).elements()).toHaveLength(
+    0,
+  );
   const avatar = get('[data-focus-project="p1"] .agent-stack');
   const avatarRightBefore = avatar.offsetLeft + avatar.offsetWidth;
   await sidebar.getByText("yaat", { exact: true }).hover();
 
-  const toggle = currentHeader.querySelector<HTMLButtonElement>(".ws-actions-toggle")!;
-  expect(getComputedStyle(toggle).display).toBe("none");
-
-  const addBtn = sidebar.getByTitle("New session in yaat");
-  const archiveBtn = sidebar.getByTitle("Archive yaat with its sessions");
-  const deleteBtn = currentHeader.querySelector<HTMLButtonElement>(".task-delete")!;
-  await expect.element(addBtn).toBeVisible();
-  await expect.element(archiveBtn).toBeVisible();
-  expect(box(deleteBtn).width).toBeGreaterThan(0);
+  const toggle = sidebar.getByTitle("Actions for yaat");
+  await expect.element(toggle).toBeVisible();
+  await expect.element(sidebar.getByTitle("New session in yaat")).toBeVisible();
+  expect(currentHeader.querySelector('[aria-label="Delete project"]')).toBeNull();
+  await toggle.click();
+  await expect
+    .element(page.getByRole("button", { name: "Archive project and sessions" }))
+    .toBeVisible();
+  await expect
+    .element(page.getByRole("button", { name: "Delete project", exact: true }))
+    .toBeVisible();
+  await userEvent.keyboard("{Escape}");
+  await expect.element(toggle).toHaveFocus();
 
   // Avatar stays anchored at the right edge; project title stays clearly readable.
   expect(avatar.offsetLeft + avatar.offsetWidth).toBe(avatarRightBefore);
@@ -100,13 +143,19 @@ it("reveals direct project actions on desktop hover at default 256px width witho
 
   await sidebar.getByText("other-proj", { exact: true }).hover();
   expect(getComputedStyle(otherStatus).display).toBe("none");
-  expect(getComputedStyle(otherHeader.querySelector(".ws-actions-toggle")!).display).toBe("none");
+  await expect.element(sidebar.getByTitle("Actions for other-proj")).toBeVisible();
   await expect.element(sidebar.getByTitle("New session in other-proj")).toBeVisible();
-  await expect.element(sidebar.getByTitle("Archive other-proj with its sessions")).toBeVisible();
+  await expect
+    .element(sidebar.getByRole("button", { name: "Peek other-proj", exact: true }))
+    .toBeVisible();
 
   // Direct single click on New session opens the new-session dialog without an intermediate menu.
   await sidebar.getByTitle("New session in other-proj").click();
-  await expect.element(page.getByRole("dialog")).toBeVisible();
+  const dialog = page.getByRole("dialog", { name: "New Session" });
+  await expect.element(dialog).toBeVisible();
+  await expect
+    .element(dialog.getByRole("combobox", { name: "Directory path" }))
+    .toHaveValue("/repo/other");
 });
 
 it("deletes a sealed project through its lead without offering session deletion", async () => {
@@ -120,11 +169,12 @@ it("deletes a sealed project through its lead without offering session deletion"
   const { sock } = mountSocketApp(lead.id, initFrame([lead, worker], { projects: [sealed] }));
   const sidebar = page.elementLocator(get("#workspace-sidebar"));
   await sidebar.getByText("History", { exact: true }).hover();
-  expect(
-    sidebar.getByRole("button", { name: "Delete session", exact: true }).elements(),
-  ).toHaveLength(0);
-  await sidebar.getByRole("button", { name: "Delete project", exact: true }).click();
-  const confirm = page.getByRole("dialog", { name: "Delete project History" });
+  await sidebar.getByTitle("Actions for History").click();
+  const menu = page.getByRole("region", { name: "Actions for History" });
+  await expect.element(menu).toBeVisible();
+  expect(menu.getByRole("button", { name: "Delete session" }).elements()).toHaveLength(0);
+  await menu.getByRole("button", { name: "Delete project", exact: true }).click();
+  const confirm = page.getByRole("dialog", { name: "Delete project History?" });
   await expect.element(confirm).toBeVisible();
   expect(sock.frames("delete_project", "delete_workspace")).toEqual([]);
   await confirm.getByRole("button", { name: "Delete project", exact: true }).click();
@@ -146,10 +196,30 @@ it("keeps direct project actions usable at minimum 200px desktop sidebar width b
 
   await sidebar.getByText("yaat", { exact: true }).hover();
   expect(getComputedStyle(branch).display).toBe("none");
-  expect(getComputedStyle(currentHeader.querySelector(".ws-actions-toggle")!).display).toBe("none");
+  await expect.element(sidebar.getByTitle("Actions for yaat")).toBeVisible();
   await expect.element(sidebar.getByTitle("New session in yaat")).toBeVisible();
-  await expect.element(sidebar.getByTitle("Archive yaat with its sessions")).toBeVisible();
+  await sidebar.getByTitle("Actions for yaat").click();
+  await expect
+    .element(page.getByRole("button", { name: "Archive project and sessions" }))
+    .toBeVisible();
   expect(box('[data-focus-project="p1"] .ws-group-label').width).toBeGreaterThan(20);
+});
+
+it("dismisses a chat deletion when the same session becomes a project lead", async () => {
+  await themedViewport(1280, 800, "light");
+  const chat = workspace("Research", { agents: [agent("writer")] });
+  const { sock } = mountSocketApp(chat.id, initFrame([chat]));
+  await page.getByText("Research", { exact: true }).first().hover();
+  await page.getByTitle("Actions for Research").click();
+  await page.getByRole("button", { name: "Delete chat", exact: true }).click();
+  const confirmation = page.getByRole("dialog", { name: "Delete Research?" });
+  await expect.element(confirmation).toBeVisible();
+  const lead = workspace(chat.id, { ...chat, projectLink: { role: "lead", projectId: "p" } });
+  socketReceiver(sock).receive(
+    initFrame([lead], { projects: [project("p", { leadWorkspaceId: lead.id })] }),
+  );
+  await expect.element(confirmation).not.toBeInTheDocument();
+  expect(sock.frames("delete_workspace", "delete_project")).toEqual([]);
 });
 
 it("confirms chat promotion in an anchored popover beside the sidebar before sending promote_chat", async () => {
@@ -158,9 +228,11 @@ it("confirms chat promotion in an anchored popover beside the sidebar before sen
   const sidebar = page.elementLocator(get("#workspace-sidebar"));
 
   await sidebar.getByText("gj75 gj76 check", { exact: true }).hover();
-  const trigger = sidebar.getByTitle("Promote to project");
+  const trigger = sidebar.getByTitle("Actions for gj75 gj76 check");
+  const promote = page.getByRole("button", { name: "Promote to project…" });
   await expect.element(trigger).toBeVisible();
   await trigger.click();
+  await promote.click();
 
   // Clicking Promote does NOT immediately fire promote_chat; it opens an anchored popover right of the sidebar.
   expect(sock.frames("promote_chat")).toHaveLength(0);
@@ -172,7 +244,7 @@ it("confirms chat promotion in an anchored popover beside the sidebar before sen
 
   const sidebarRect = box("#workspace-sidebar");
   const popoverRect = box(".promote-popover");
-  const triggerRect = box(".promote-trigger");
+  const triggerRect = box(trigger.element());
   expect(popoverRect.left).toBeGreaterThanOrEqual(sidebarRect.right);
   expect(Math.abs(popoverRect.top - triggerRect.top)).toBeLessThan(80);
 
@@ -180,10 +252,11 @@ it("confirms chat promotion in an anchored popover beside the sidebar before sen
   await userEvent.keyboard("{Escape}");
   expect(dialog.elements()).toHaveLength(0);
   expect(sock.frames("promote_chat")).toHaveLength(0);
-  expect(document.activeElement).toBe(get(".promote-trigger"));
+  await expect.element(trigger).toHaveFocus();
 
   // Reopen and confirm via the Promote button; sends promote_chat once without selecting the chat row.
   await trigger.click();
+  await promote.click();
   await expect.element(dialog).toBeVisible();
   await dialog.getByRole("button", { name: "Promote", exact: true }).click();
   expect(dialog.elements()).toHaveLength(0);
@@ -202,12 +275,13 @@ it.each([true, false])(
     ]);
     const sidebar = page.elementLocator(get("#workspace-sidebar"));
     await sidebar.getByText("gj75 gj76 check", { exact: true }).hover();
-    await sidebar.getByRole("button", { name: "Promote to project" }).click();
+    await sidebar.getByTitle("Actions for gj75 gj76 check").click();
+    await page.getByRole("button", { name: "Promote to project…" }).click();
     const dialog = page.getByRole("dialog", { name: "Promote gj75 gj76 check to project" });
     const picker = dialog.getByRole("combobox", { name: "Primary Lead" });
     await expect.element(picker).toHaveValue(hasDefault ? "a6" : "a5");
     await expect.element(picker).toHaveFocus();
-    await expect.element(dialog.getByText("The other agents stay in this session.")).toBeVisible();
+    await expect.element(dialog.getByText(/This can’t be undone/)).toBeVisible();
     if (hasDefault) await picker.selectOptions("a7");
     expect(sock.frames("promote_chat")).toHaveLength(0);
     await dialog.getByRole("button", { name: "Promote", exact: true }).click();
@@ -403,6 +477,124 @@ it("maps avatar rings cleanly, hides idle avatars, peeks idle rows via eye, and 
   expect(rowOf("Aside host").querySelector(".ring-error")).toBeNull();
 });
 
+it("previews the last speaker of cold sessions without requesting history", async () => {
+  await themedViewport(1280, 800, "light");
+  const agents = [agent("a", { name: "Lead" }), agent("b", { name: "Perseus", isDefault: false })];
+  const question = message("u", { kind: "user", agentId: null, content: "Review the menu" });
+  const reply = message("r", { agentId: "b", content: "Menu reviewed.", replyTo: question.id });
+  const latest = message("next", { kind: "user", agentId: null, content: "And the sidebar?" });
+  const active = workspace("active", { agents: [agent("other")] });
+  const replied = workspace("Reviewed", { agents, ...summarizeSessionPreview([question, reply]) });
+  const asked = workspace("Follow-up", {
+    agents,
+    ...summarizeSessionPreview([question, reply, latest]),
+  });
+  const { sock } = mountSocketApp(active.id, initFrame([active, replied, asked]));
+  const open = async (name: string) => {
+    await page.getByText(name, { exact: true }).hover();
+    await page.getByRole("button", { name: "Peek " + name, exact: true }).click();
+    return page.getByRole("region", { name: "Peek " + name });
+  };
+  const answered = await open("Reviewed");
+  await expect.element(answered.getByText("Perseus", { exact: true })).toBeVisible();
+  await expect.element(answered.getByText("Review the menu")).toBeVisible();
+  await expect.element(answered.getByText("Menu reviewed.")).toBeVisible();
+  await userEvent.keyboard("{Escape}");
+  const waiting = await open("Follow-up");
+  await expect.element(waiting.getByText("You", { exact: true })).toBeVisible();
+  await expect.element(waiting.getByText("And the sidebar?")).toBeVisible();
+  expect(waiting.element().textContent).not.toContain("Menu reviewed.");
+  expect(
+    sock
+      .frames("load_messages")
+      .filter((f) => f.workspaceId === replied.id || f.workspaceId === asked.id),
+  ).toHaveLength(0);
+});
+
+it("keeps live prompts attributed after reconnect and follows the next streamed reply", async () => {
+  await themedViewport(1280, 800, "light");
+  const question = message("user", {
+    kind: "user",
+    agentId: null,
+    to: "worker",
+    content: "Check the panel",
+  });
+  const turn = message("reply", {
+    agentId: "worker",
+    status: "streaming",
+    replyTo: question.id,
+    content: "",
+  });
+  const tail = [question, turn];
+  const active = workspace("active", { agents: [agent("other")] });
+  const room = workspace("Live", {
+    agents: [
+      agent("worker", {
+        name: "Perseus",
+        busy: true,
+        state: "working",
+        turnProgress: summarizeTurnProgress(tail, "worker"),
+      }),
+    ],
+    ...summarizeSessionPreview(tail),
+  });
+  const { sock } = mountSocketApp(active.id, initFrame([active, room]));
+  await page.getByRole("button", { name: "Agents in Live" }).click();
+  const peek = page.getByRole("region", { name: "Agents in Live" });
+  await expect.element(peek.getByText("Check the panel", { exact: true })).toBeVisible();
+  expect.soft(peek.element().textContent).toContain("You");
+  await expect
+    .poll(() => sock.frames("load_messages").some((f) => f.workspaceId === room.id))
+    .toBe(true);
+  // The first request can be lost before the server sends the live page.
+  act(() => {
+    sock.drop();
+    window.dispatchEvent(new Event("online"));
+  });
+  const next = FakeSocket.instances.at(-1)!;
+  expect(next).not.toBe(sock);
+  act(() => {
+    next.open();
+    next.receive(initFrame([active, room]));
+  });
+  await expect.element(peek.getByText("Check the panel", { exact: true })).toBeVisible();
+  await expect
+    .poll(() => next.frames("load_messages").map((f) => f.workspaceId))
+    .toContain(room.id);
+  const rx = socketReceiver(next, room.id);
+  rx.historyPage(room.id, tail);
+  rx.streamText(turn.id, "The panel is ready.");
+  await expect.element(peek.getByText("The panel is ready.")).toBeVisible();
+  expect(peek.element().textContent).toContain("Check the panel");
+});
+
+it("keeps a missed schedule with its owner when another agent replied last", async () => {
+  await themedViewport(1280, 800, "light");
+  const room = workspace("Reminders", {
+    agents: [agent("a", { name: "Lead" }), agent("b", { name: "Perseus", isDefault: false })],
+    ...summarizeSessionPreview([message("last", { agentId: "b", content: "Menu reviewed." })]),
+    schedules: [
+      {
+        id: "s",
+        workspaceId: "Reminders",
+        agentId: "a",
+        text: "Check reports",
+        trigger: { kind: "once", runAt: 1000 },
+        createdAt: 500,
+        createdBy: "user",
+        status: "missed",
+        triggerId: "t",
+      },
+    ],
+  });
+  mountSocketApp(room.id, initFrame([room]));
+  await page.getByRole("button", { name: "Agents in Reminders" }).click();
+  const peek = page.getByRole("region", { name: "Agents in Reminders" });
+  await expect.element(peek.getByText("Missed: Check reports")).toBeVisible();
+  expect(peek.element().textContent).toContain("Lead");
+  expect(peek.element().textContent).not.toContain("Menu reviewed.");
+});
+
 it("shows the actual sender once in Peek until the agent writes a reply", async () => {
   await themedViewport(1280, 800, "light");
   const ws = workspace("room", {
@@ -541,12 +733,17 @@ it("caps crowded project Peek to 3 entries with Show more and updates live on mo
   await userEvent.keyboard("{Control>}b{/Control}");
   const sidebar = page.elementLocator(get("#workspace-sidebar"));
 
-  // Other project shows at most 3 avatars + "+3" overflow badge.
-  const otherHeader = get('[data-focus-project="p2"] .ws-group-header');
-  expect(otherHeader.querySelectorAll(".activity-trigger > span:not(.activity-more)")).toHaveLength(
-    3,
-  );
-  expect(otherHeader.querySelector(".activity-more")?.textContent).toBe("+3");
+  // Three visible portraits share the same six destinations as the full Peek.
+  const crowded = sidebar.getByRole("button", { name: "Agents in busy-proj" });
+  expect(crowded.element().querySelectorAll(".agent-avatar")).toHaveLength(3);
+  expect(crowded.element().children).toHaveLength(3);
+  await crowded.click();
+  const projectPeek = page.getByRole("region", { name: "Agents in busy-proj" });
+  await projectPeek.getByRole("button", { name: "Show 3 more" }).click();
+  expect(
+    get(".activity-popover:popover-open").querySelectorAll(".activity-agent > button"),
+  ).toHaveLength(6);
+  await userEvent.keyboard("{Escape}");
 
   // Merged 4-Aside portrait still caps visible destination buttons at 3 + "Show 1 more".
   await sidebar.getByRole("button", { name: "Agents in Multi aside" }).click();

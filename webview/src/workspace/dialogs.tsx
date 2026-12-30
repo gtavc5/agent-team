@@ -7,7 +7,7 @@ import { ModelSelect } from "./ModelSelect";
 import type { AgentPreset, CodexAuthState, ModelOption, HostInfo } from "../domain/client";
 import { Avatar } from "./avatar";
 import { DialogFrame } from "./DialogFrame";
-import { copyText } from "../ui/clipboard";
+import { CopyButton } from "../ui/CopyButton";
 
 import { dedupeLogicalModels, isCodexSetup, needsCodexSetup, usableModels } from "./models";
 export { ConfirmDialog } from "./ConfirmDialog";
@@ -268,14 +268,8 @@ export function CodexSetupDialog({
   onRecheck: () => void;
   onClose: () => void;
 }) {
-  const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">("idle");
   const [checkRequested, setCheckRequested] = useState(false);
-  const copyTimerRef = useRef<ReturnType<typeof setTimeout>>(undefined);
   const sawRecheckingRef = useRef(false);
-
-  useEffect(() => {
-    return () => clearTimeout(copyTimerRef.current);
-  }, []);
 
   useEffect(() => {
     if (rechecking) {
@@ -288,33 +282,22 @@ export function CodexSetupDialog({
     }
   }, [rechecking, codexAuth?.authenticated, onClose]);
 
-  const handleCopy = async () => {
-    const ok = await copyText(CODEX_LOGIN_COMMAND);
-    setCopyState(ok ? "copied" : "failed");
-    clearTimeout(copyTimerRef.current);
-    copyTimerRef.current = setTimeout(() => setCopyState("idle"), 2000);
-  };
-
   const handleRecheck = () => {
     setCheckRequested(true);
     onRecheck();
   };
 
   const statusNote = (() => {
-    if (rechecking) return "Checking Codex sign-in…";
+    if (rechecking) return null;
     if (codexAuth?.authenticated) return "Codex is signed in.";
     if (codexAuth?.status === "error") {
-      return codexAuth.error
-        ? `Check failed: ${codexAuth.error}`
-        : "Check failed. Try Re-check again.";
+      return codexAuth.error ? `Check failed: ${codexAuth.error}` : "Check failed. Try again.";
     }
     if (codexAuth?.status === "unavailable") {
       return "Codex CLI binary is unavailable on the server.";
     }
     if (!codexAuth?.checkedAt) return "Waiting for the Codex sign-in status…";
-    return checkRequested
-      ? "Still not signed in. Finish running the command above, then click Re-check."
-      : null;
+    return checkRequested ? "Still signed out. Finish signing in, then select Re-check." : null;
   })();
 
   return (
@@ -326,18 +309,15 @@ export function CodexSetupDialog({
       onClose={onClose}
     >
       <p className="dialog-body">
-        Run this command in your terminal to sign in with your Codex account, then re-check to
-        unlock Codex models and quota:
+        Run this command on the computer running YAAT. After signing in, select Re-check.
       </p>
       <div className="codex-cmd-box">
         <code className="codex-cmd-code">{CODEX_LOGIN_COMMAND}</code>
-        <button
-          type="button"
+        <CopyButton
           className="btn-secondary codex-copy-btn"
-          onClick={() => void handleCopy()}
-        >
-          {copyState === "copied" ? "Copied" : copyState === "failed" ? "Copy failed" : "Copy"}
-        </button>
+          variant="menu"
+          text={() => CODEX_LOGIN_COMMAND}
+        />
       </div>
       {statusNote && (
         <p
@@ -356,6 +336,8 @@ export function CodexSetupDialog({
           type="button"
           className="btn-primary"
           disabled={rechecking}
+          aria-busy={rechecking}
+          aria-live="polite"
           onClick={handleRecheck}
         >
           {rechecking ? "Checking…" : "Re-check"}
@@ -427,9 +409,6 @@ export function CreateProjectDialog({
         />
         <span>Create without a Git repository</span>
       </label>
-      <p className="dialog-help">
-        A project without Git still has objectives, issues, notes and a lead session.
-      </p>
       <FormActions label="Create project" disabled={!canSubmit} onClose={cancel} />
     </DialogFrame>
   );
@@ -606,7 +585,7 @@ export function CreateWorkspaceDialog({
   onCreate: (name: string, path: string, hostId?: string, projectName?: string) => void;
   onListDirs: (prefix: string) => void;
   dirSuggestions: { prefix: string; dirs: string[] };
-  initialPath?: string;
+  initialPath: string;
   // Where the projects work (their repositories and worktrees): a folder
   // outside them all starts a project, which can be named here.
   projectFolders?: string[];
@@ -621,7 +600,7 @@ export function CreateWorkspaceDialog({
   } = useDirectoryField({
     onListDirs,
     dirSuggestions,
-    initialPath: initialPath ?? "~/",
+    initialPath,
     label: "Directory path",
     placeholder: "~/workspace/...",
   });

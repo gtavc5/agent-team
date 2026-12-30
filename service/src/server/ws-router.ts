@@ -461,6 +461,8 @@ export class WsMessageRouter {
         return transcript.search(ws, msg, (reply) => wsHub.sendJson(ws, reply));
 
       case "delete_workspace":
+        if (msg.sessionOnly && workspace?.projectLink?.role === "lead")
+          return reject("This session now leads a project. Use Delete project instead.");
         return this.projectAction(ws, () => workspaceHub.deleteWorkspace(msg.workspaceId));
 
       case "add_agent": {
@@ -522,7 +524,7 @@ export class WsMessageRouter {
         workspaceHub.applyPanelTools(workspace);
         residency.flush(workspaceId);
         for (const messageId of dropped)
-          wsHub.broadcastMessageRemoved(workspaceId, messageId, workspace.hasQueuedInput);
+          workspaceHub.broadcastMessageRemoved(workspaceId, messageId);
         wsHub.broadcastUI({ type: "agent_removed", workspaceId, agentId });
         const promoted = wasDefault && workspace.resolveAgent();
         if (promoted) wsHub.broadcastAgentUpdated(workspaceId, workspace.agentInfo(promoted));
@@ -590,6 +592,25 @@ export class WsMessageRouter {
         return;
       }
 
+      case "delete_archived_matches": {
+        // Validate the entire confirmation before removing any root. No await between
+        // the checks and deletion: a restore or a project change invalidates the set.
+        const valid = msg.targets.every(({ workspaceId, projectId, archivedAt }) => {
+          const w = registry.root(workspaceId);
+          if (!w || w.archivedAt !== archivedAt || w.sealed) return false;
+          const link = w.projectLink;
+          if (projectId === null) return !link;
+          if (link?.role !== "worker" || link.projectId !== projectId) return false;
+          const project = projects.get(projectId);
+          return project?.status === "active" && project.leadWorkspaceId !== workspaceId;
+        });
+        if (!valid)
+          return reject("Archive changed. Nothing was deleted. Review the matches and try again.");
+        return this.projectAction(ws, () => {
+          for (const { workspaceId } of msg.targets) void workspaceHub.deleteWorkspace(workspaceId);
+        });
+      }
+
       case "purge_archived": {
         // A project goes with its lead; only an explicit delete does that.
         const scope = msg.projectId;
@@ -647,13 +668,8 @@ export class WsMessageRouter {
         const cancelled = anyWorkspace.cancelQueued(messageId);
         if (cancelled) {
           residency.flush(anyWorkspace.id);
-          wsHub.broadcastMessageRemoved(anyWorkspace.id, messageId, anyWorkspace.hasQueuedInput);
-          if (anyWorkspace.aside) {
-            wsHub.broadcastUI({
-              type: "workspace_updated",
-              workspace: workspaceHub.listInfo(anyWorkspace),
-            });
-          } else {
+          workspaceHub.broadcastMessageRemoved(anyWorkspace.id, messageId);
+          if (!anyWorkspace.aside) {
             workspaceHub.flushPendingLeadTools(anyWorkspace);
             // Removing the queued row can restore the agent's forkable
             // reply; connected browsers must regain it without a fresh

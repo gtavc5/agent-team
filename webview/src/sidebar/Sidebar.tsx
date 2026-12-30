@@ -1,4 +1,3 @@
-import { telemetryTarget } from "../ui/telemetryEvents";
 import type { ArchiveActions } from "./ArchiveContents";
 import { LazyOverlay } from "../workspace/LazyOverlay";
 import { SidebarPopover } from "./SidebarPopover";
@@ -6,7 +5,6 @@ import type { QuotaState } from "../../../shared/quota";
 import {
   memo,
   useCallback,
-  useId,
   useState,
   useEffect,
   useLayoutEffect,
@@ -16,15 +14,12 @@ import {
 } from "react";
 import { reviewTagLabel, type Workspace, type Project, type SystemStatus } from "../domain/client";
 import { archivedFolderLabel, groupWorkspaces, type WorkspaceGroup } from "./groups";
+import { CopyButton } from "../ui/CopyButton";
 import { Icon, type IconName } from "../ui/Icon";
-import {
-  isSelectionOverlayActive,
-  isSelectionOverlayTarget,
-  useManagedPopover,
-} from "../ui/selectionOverlay";
+import { ReportingAction } from "../workspace/ReportSwitch";
 import {
   AgentStack,
-  hasActivePortraits,
+  buildPortraitRows,
   hasBusyAside,
   MobilePeekSheet,
   RowPeekButton,
@@ -37,7 +32,6 @@ import { RoleTag } from "../workspace/RoleTag";
 import { NameInput } from "../project/NameInput";
 import { ConfirmDialog } from "../workspace/ConfirmDialog";
 import { DialogFrame } from "../workspace/DialogFrame";
-import { createPortal } from "react-dom";
 import { QuotaPanel } from "./QuotaPanel";
 import { NeedsAvatars, NeedReasons, type Attention } from "../workspace/attention";
 import { StreamSilence } from "./StreamSilence";
@@ -55,202 +49,81 @@ function SessionCue({ workspace, connected }: { workspace: Workspace; connected:
   return connected ? <StreamSilence workspace={workspace} /> : null;
 }
 
-function GroupActions({ label, children }: { label: string; children: ReactNode }) {
-  const [open, setOpen] = useState(false);
-  const root = useRef<HTMLSpanElement>(null);
-  const trigger = useRef<HTMLButtonElement>(null);
-  useEffect(() => {
-    if (!open) return;
-    const outside = (e: PointerEvent) => {
-      if (root.current?.contains(e.target as Node) || isSelectionOverlayTarget(e.target)) return;
-      setOpen(false);
-    };
-    document.addEventListener("pointerdown", outside);
-    return () => document.removeEventListener("pointerdown", outside);
-  }, [open]);
-  return (
-    <span
-      className="ws-group-actions"
-      ref={root}
-      onBlur={(e) => {
-        // WebKit can blur the trigger without focusing the tapped action.
-        if (
-          e.relatedTarget &&
-          !e.currentTarget.contains(e.relatedTarget) &&
-          !isSelectionOverlayTarget(e.relatedTarget)
-        )
-          setOpen(false);
-      }}
-      onClickCapture={(e) => {
-        if (open && !trigger.current?.contains(e.target as Node)) setOpen(false);
-      }}
-      onKeyDown={(e) => {
-        if (open && e.key === "Escape" && !isSelectionOverlayActive()) {
-          e.preventDefault();
-          trigger.current?.focus();
-          setOpen(false);
-        }
-      }}
-    >
-      <button
-        ref={trigger}
-        type="button"
-        className="ws-actions-toggle"
-        aria-label={`Actions for ${label}`}
-        title={`Actions for ${label}`}
-        aria-expanded={open}
-        onClick={(e) => {
-          e.stopPropagation();
-          e.currentTarget.focus();
-          setOpen(!open);
-        }}
-      >
-        <Icon name="pending" />
-      </button>
-      {children}
-    </span>
-  );
+function showRowMenu(e: React.MouseEvent<HTMLElement>) {
+  // A touch hold belongs to Peek. Don't replace native text editing menus.
+  if ((e.target as Element).closest("input, select, [popover]")) return;
+  const trigger = e.currentTarget.querySelector<HTMLButtonElement>(".ws-actions-toggle");
+  if (!trigger || !window.matchMedia("(hover: hover)").matches) return;
+  e.preventDefault();
+  if (trigger.getAttribute("aria-expanded") !== "true") trigger.click();
 }
 
-function PromoteChatButton({
+function RowMenu({
   name,
-  agents,
   sidebarOpen,
-  onConfirm,
+  chat,
+  deletion,
+  children,
 }: {
   name: string;
-  agents: Workspace["agents"];
-  sidebarOpen: boolean;
-  onConfirm: (primaryAgentId?: string) => void;
+  sidebarOpen?: boolean;
+  chat?: { agents: Workspace["agents"]; promote: (primary?: string) => void };
+  deletion: ReactNode;
+  children: ReactNode;
 }) {
-  const id = useId();
-  const [open, setOpen] = useState(false);
-  const trigger = useRef<HTMLButtonElement>(null);
-  const panel = useRef<HTMLElement>(null);
-  const cancelRef = useRef<HTMLButtonElement>(null);
-  const pickerRef = useRef<HTMLSelectElement>(null);
+  const host = useRef<HTMLSpanElement>(null);
+  const [promoting, setPromoting] = useState(false);
   const [choice, setChoice] = useState<string>();
-  const primaryAgentId =
+  const agents = chat?.agents ?? [];
+  const primary =
     agents.length > 1
-      ? (
-          agents.find((agent) => agent.id === choice) ??
-          agents.find((agent) => agent.isDefault) ??
-          agents[0]
-        ).id
+      ? (agents.find((a) => a.id === choice) ?? agents.find((a) => a.isDefault) ?? agents[0]).id
       : undefined;
-  const close = useCallback(() => {
-    const el = panel.current;
-    if (el && typeof el.hidePopover === "function") {
-      try {
-        if (el.matches(":popover-open")) el.hidePopover();
-      } catch {}
-    }
-    setOpen(false);
+  const focusMenu = useCallback((node: HTMLDivElement | null) => {
+    node?.querySelector("button")?.focus({ preventScroll: true });
   }, []);
-  const syncManagedPopover = useManagedPopover(panel, trigger, {
-    restoreFocusOnEscape: true,
-    onDismiss: () => setOpen(false),
-  });
-
-  useLayoutEffect(() => {
-    const el = panel.current;
-    if (!open) {
-      syncManagedPopover(false);
-      return;
-    }
-    if (el && typeof el.showPopover === "function") {
-      try {
-        if (!el.matches(":popover-open")) el.showPopover();
-      } catch {}
-    }
-    syncManagedPopover(true);
-    (pickerRef.current ?? cancelRef.current)?.focus({ preventScroll: true });
-  }, [open, syncManagedPopover]);
-
-  useEffect(() => {
-    if (!sidebarOpen && open) close();
-  }, [sidebarOpen, open, close]);
-
-  useEffect(() => {
-    if (!open || !trigger.current || typeof IntersectionObserver === "undefined") return;
-    const observer = new IntersectionObserver(([entry]) => {
-      if (!entry.isIntersecting) close();
-    });
-    observer.observe(trigger.current);
-    const closeForDialog = () => {
-      if (document.activeElement?.closest('[aria-modal="true"]')) close();
-    };
-    closeForDialog();
-    document.addEventListener("focusin", closeForDialog);
-    return () => {
-      document.removeEventListener("focusin", closeForDialog);
-      observer.disconnect();
-    };
-  }, [open, close]);
-
   return (
-    <>
-      <button
-        ref={trigger}
-        type="button"
-        className="task-archive promote-trigger"
-        aria-label="Promote to project"
-        title="Promote to project"
-        aria-expanded={open}
-        aria-controls={open ? id : undefined}
-        onClick={(e) => {
-          e.stopPropagation();
-          setChoice(undefined);
-          setOpen((prev) => !prev);
+    <span
+      className="row-menu-host"
+      ref={host}
+      onClick={(e) => e.stopPropagation()}
+      onKeyDown={(e) => e.stopPropagation()}
+    >
+      <SidebarPopover
+        label={`Actions for ${name}`}
+        heading={null}
+        icon="pending"
+        sidebarOpen={sidebarOpen ?? true}
+        triggerClass="ws-actions-toggle"
+        className={promoting ? "promote-popover" : "row-menu-popover"}
+        onOpenChange={(open) => {
+          if (!open) {
+            setPromoting(false);
+            setChoice(undefined);
+          }
         }}
       >
-        <Icon name="up" />
-      </button>
-      {open &&
-        createPortal(
-          <section
-            id={id}
-            ref={panel}
-            className="promote-popover"
-            role="dialog"
-            aria-label={`Promote ${name} to project`}
-            popover="manual"
-            data-popover-surface=""
-            onClick={(e) => e.stopPropagation()}
-            onKeyDown={(e) => e.stopPropagation()}
-            onToggle={(event) => {
-              if (event.newState === "closed") {
-                syncManagedPopover(false);
-                setOpen(false);
-              }
-            }}
-          >
-            <header>
-              <h2>Promote to project?</h2>
-              <button
-                type="button"
-                aria-label="Close promote confirmation"
-                title="Close"
-                onClick={() => {
-                  close();
-                  trigger.current?.focus({ preventScroll: true });
-                }}
-              >
-                <Icon name="close" />
-              </button>
-            </header>
-            <p className="promote-body">
-              Turn <strong className="promote-target">{name}</strong> into a project lead. You can
-              add sessions and attach a repo later; this cannot be undone.
-            </p>
-            {primaryAgentId !== undefined && (
-              <>
+        {(open) =>
+          open &&
+          (promoting && chat ? (
+            <div
+              role="dialog"
+              aria-label={`Promote ${name} to project`}
+              className="promote-content"
+            >
+              <header>
+                <h2>Promote {name} to a project?</h2>
+              </header>
+              <p className="promote-body">
+                This chat becomes the lead session. This can’t be undone.
+              </p>
+              {primary !== undefined && (
                 <label className="promote-primary">
                   Primary Lead
                   <Icon name="lead" />
                   <select
-                    ref={pickerRef}
-                    value={primaryAgentId}
+                    autoFocus
+                    value={primary}
                     onChange={(event) => setChoice(event.target.value)}
                   >
                     {agents.map((agent) => (
@@ -260,36 +133,59 @@ function PromoteChatButton({
                     ))}
                   </select>
                 </label>
-                <p className="promote-body">The other agents stay in this session.</p>
-              </>
-            )}
-            <div className="promote-actions">
-              <button
-                ref={cancelRef}
-                type="button"
-                className="btn-secondary"
-                onClick={() => {
-                  close();
-                  trigger.current?.focus({ preventScroll: true });
-                }}
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                className="btn-primary"
-                onClick={() => {
-                  close();
-                  onConfirm(primaryAgentId);
-                }}
-              >
-                Promote
-              </button>
+              )}
+              <div className="promote-actions">
+                <button
+                  type="button"
+                  autoFocus={primary === undefined}
+                  className="btn-secondary"
+                  onClick={(e) => {
+                    e.currentTarget.closest("section")?.hidePopover();
+                    host.current?.querySelector("button")?.focus({ preventScroll: true });
+                  }}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  className="btn-primary"
+                  onClick={(e) => {
+                    e.currentTarget.closest("section")?.hidePopover();
+                    chat.promote(primary);
+                  }}
+                >
+                  Promote
+                </button>
+              </div>
             </div>
-          </section>,
-          document.body,
-        )}
-    </>
+          ) : (
+            <div
+              className="row-menu-items"
+              ref={focusMenu}
+              onClick={(e) => {
+                const action = (e.target as Element).closest("button");
+                if (action && !action.matches(".copy-menu-item"))
+                  e.currentTarget.closest("section")?.hidePopover();
+              }}
+            >
+              {children}
+              {chat && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setPromoting(true);
+                  }}
+                >
+                  <Icon name="lead" /> Promote to project…
+                </button>
+              )}
+              {deletion}
+            </div>
+          ))
+        }
+      </SidebarPopover>
+    </span>
   );
 }
 
@@ -312,6 +208,10 @@ export interface SidebarProps extends ArchiveActions {
   now?: number;
   onSelect: (wsId: string, source?: "project" | "session") => void;
   onOpenPalette: () => void;
+  onViewChanges: (wsId: string) => void;
+  onSearchSession: (wsId: string) => void;
+  onCopySessionLink: (wsId: string, signal: AbortSignal) => Promise<void>;
+  onSetReporting: (wsId: string, reports: boolean) => void;
   onCreateChat: () => void;
   onPromote: (wsId: string, primaryAgentId?: string) => void;
   onAttach: (projectId: string, root: string) => void;
@@ -319,11 +219,10 @@ export interface SidebarProps extends ArchiveActions {
   onOrderSessions: (projectId: string, ids: string[]) => void;
   onDelete: (wsId: string) => void;
   onDeleteProject?: (projectId: string) => void;
-  onCreate: () => void;
-  onCreateProject?: () => void;
+  onCreateProject: () => void;
   onCreateIn: (cwd: string) => void;
   onReplayDemo: () => void;
-  onDebugSnapshot: () => void | Promise<unknown>;
+  onDebugSnapshot: (localFeedback: () => boolean) => void | Promise<unknown>;
   onArchiveWorkspace?: (wsId: string) => void;
   onArchiveProject?: (projectId: string) => void;
   onRenameChat?: (workspaceId: string, title: string) => void;
@@ -407,7 +306,6 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
   const [deleteId, setDeleteId] = useState<string | null>(null);
   const [attach, setAttach] = useState<Project | null>(null);
   const [renaming, setRenaming] = useState<string | null>(null);
-  const [archiveId, setArchiveId] = useState<string | null>(null);
   const [mobilePeek, setMobilePeek] = useState<{
     label: string;
     sessionIds: string[];
@@ -451,13 +349,10 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
       },
       onTouchEnd: clearLongPress,
       onTouchCancel: clearLongPress,
-      onContextMenu: (e: React.MouseEvent<HTMLElement>) => {
-        if (suppressClick.current) e.preventDefault();
-      },
     };
   }
   const activeFailureSources = p.attention?.activeFailureSources;
-  const deleting = p.workspaces.find((ws) => ws.id === deleteId);
+  const deleting = p.workspaces.find((ws) => ws.id === deleteId && ws.projectLink?.role !== "lead");
   const model = useMemo(
     () => groupWorkspaces(p.workspaces, p.projects, p.projectOrder, p.sessionOrder),
     [p.workspaces, p.projects, p.projectOrder, p.sessionOrder],
@@ -473,11 +368,11 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
         g.live.concat(g.past).some((w) => w.id === p.peekWsId) ||
         g.lead?.id === p.peekWsId),
   );
-  const activeArchive = current?.past.find((w) => w.id === p.activeWsId);
-  const activeArchiveId = activeArchive?.projectLink?.projectId;
-  useLayoutEffect(() => {
-    if (activeArchiveId) setArchiveId(activeArchiveId);
-  }, [activeArchive?.id, activeArchiveId]);
+  const active = p.workspaces.find((ws) => ws.id === p.activeWsId);
+  const activeProject = active?.projectLink && owners.get(active.projectLink.projectId);
+  const activeArchive = active?.archivedAt != null ? active : undefined;
+  const archiveCount =
+    model.archived.length + groups.filter((g) => g.project.archivedAt != null).length;
   const list = useRef<HTMLDivElement>(null);
   const lastPositions = useRef(new Map<string, number>());
   const previous = useRef(p.committedProjectId);
@@ -519,7 +414,7 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
       );
     }
     lastPositions.current = next;
-  }, [p.committedProjectId, model, p.peekWsId, archiveId]);
+  }, [p.committedProjectId, model, p.peekWsId]);
 
   const dragImage = useRef<HTMLSpanElement>(null);
   const drag = useRef<{ id: string; project?: string } | null>(null);
@@ -619,16 +514,29 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
     const owner = ws.projectLink && owners.get(ws.projectLink.projectId);
     const project = ws.projectLink?.role === "lead" ? owner?.id : undefined;
     if (owner?.status === "sealed" && (!project || !p.onDeleteProject)) return null;
-    return rowAction(
-      "close",
-      project ? "Delete project" : "Delete session",
-      () => {
-        if (project && p.onDeleteProject) p.onDeleteProject(project);
-        else setDeleteId(ws.id);
-      },
-      "task-delete",
+    const label = project ? "Delete project" : owner ? "Delete session" : "Delete chat";
+    return (
+      <button
+        type="button"
+        title={label}
+        aria-label={label}
+        className="row-menu-delete"
+        onClick={() => {
+          if (project && p.onDeleteProject) p.onDeleteProject(project);
+          else setDeleteId(ws.id);
+        }}
+      >
+        <Icon name="trash" />
+        {label}…
+      </button>
     );
   }
+
+  function contextMenu(e: React.MouseEvent<HTMLElement>) {
+    if (suppressClick.current || longPressTimer.current) e.preventDefault();
+    else showRowMenu(e);
+  }
+
   function renameInput(
     { id, name }: Workspace | Project,
     label: string,
@@ -646,6 +554,12 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
       />
     );
   }
+  const peekOptions = {
+    activeWsId: p.activeWsId,
+    asideActivity: p.asideActivity,
+    activeFailureSources,
+  };
+  const peekActions = { sidebarOpen: p.sidebarOpen ?? true, onPeek: p.onPeek };
   function sessionRow(ws: Workspace, group?: WorkspaceGroup, peek = false) {
     const archived = ws.archivedAt != null;
     const canRename = !group && !archived && !ws.projectLink && p.onRenameChat;
@@ -659,14 +573,7 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
       ? "idle"
       : workspaceStatus(ws, hasBusyAside(p.asideActivity?.get(ws.id)));
     const rowMode = group ? "worker" : "chat";
-    const rowHasAvatars =
-      !archived &&
-      hasActivePortraits([ws], {
-        activeWsId: p.activeWsId,
-        mode: rowMode,
-        asideActivity: p.asideActivity,
-        activeFailureSources,
-      });
+    const portraits = archived ? [] : buildPortraitRows([ws], { ...peekOptions, mode: rowMode });
     const owner = ws.projectLink && owners.get(ws.projectLink.projectId);
     const canArchive =
       !archived &&
@@ -686,6 +593,7 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
         {...(!archived ? longPressProps(ws.name, [ws], rowMode) : {})}
         className={`task-item ${archived ? "task-item-archived " : ""}${ws.id === p.activeWsId ? "active" : ""}`}
         title={ws.cwd}
+        onContextMenu={contextMenu}
         onClick={() => {
           if (suppressClick.current) {
             suppressClick.current = false;
@@ -694,17 +602,8 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
           (archived || owner?.archivedAt != null ? p.onPeek : p.onSelect)(ws.id);
         }}
       >
-        {rowHasAvatars && (
-          <AgentStack
-            onPeek={p.onPeek}
-            activeWsId={p.activeWsId}
-            asideActivity={p.asideActivity}
-            activeFailureSources={activeFailureSources}
-            label={ws.name}
-            sessions={[ws]}
-            mode={rowMode}
-            sidebarOpen={p.sidebarOpen ?? true}
-          />
+        {portraits.length > 0 && (
+          <AgentStack {...peekActions} label={ws.name} rows={portraits} mode={rowMode} />
         )}
         <div className="task-info">
           <div className="task-name">
@@ -736,44 +635,57 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
           {folder && <div className="task-meta">{folder}</div>}
         </div>
         <span className="task-hover">
-          {!archived && !rowHasAvatars && (
-            <RowPeekButton
-              label={ws.name}
-              sessions={[ws]}
-              activeWsId={p.activeWsId}
-              mode={rowMode}
-              sidebarOpen={p.sidebarOpen ?? true}
-              asideActivity={p.asideActivity}
-              activeFailureSources={activeFailureSources}
-              onPeek={p.onPeek}
-            />
-          )}
-          {canRename &&
-            ws.id === p.activeWsId &&
-            rowAction("pen", "Rename chat", () => setRenaming(ws.id))}
-          {!archived && !ws.projectLink && (
-            <PromoteChatButton
-              name={ws.name}
-              agents={ws.agents}
-              sidebarOpen={p.sidebarOpen ?? true}
-              onConfirm={(primaryAgentId) => p.onPromote(ws.id, primaryAgentId)}
-            />
-          )}
           {canArchive &&
             rowAction("archive", "Archive session", () => p.onArchiveWorkspace!(ws.id))}
-          {archived && owner?.status !== "sealed" && (
-            <button
-              type="button"
-              className="btn-inline"
-              onClick={(e) => {
-                e.stopPropagation();
-                p.onRestore(ws.id);
-              }}
-            >
-              Restore
+          {archived &&
+            owner?.status !== "sealed" &&
+            rowAction("undo", "Restore session", () => p.onRestore(ws.id))}
+          <RowMenu
+            deletion={deleteButton(ws)}
+            name={ws.name}
+            sidebarOpen={p.sidebarOpen}
+            chat={
+              !archived && !ws.projectLink
+                ? { agents: ws.agents, promote: (primary) => p.onPromote(ws.id, primary) }
+                : undefined
+            }
+          >
+            <button type="button" onClick={() => p.onViewChanges(ws.id)}>
+              <Icon name="changes" />
+              View changes
             </button>
+            <button type="button" onClick={() => p.onSearchSession(ws.id)}>
+              <Icon name="search" />
+              Search in session
+            </button>
+            <CopyButton
+              variant="menu"
+              label="Copy session link"
+              source={ws.id}
+              copy={(signal) => p.onCopySessionLink(ws.id, signal)}
+            />
+            {canRename && (
+              <button type="button" onClick={() => setRenaming(ws.id)}>
+                <Icon name="pen" />
+                Rename chat
+              </button>
+            )}
+            {owner?.status !== "sealed" && (
+              <ReportingAction
+                link={ws.projectLink}
+                onSet={(reports) => p.onSetReporting(ws.id, reports)}
+              />
+            )}
+          </RowMenu>
+          {!archived && portraits.length === 0 && (
+            <RowPeekButton
+              {...peekActions}
+              {...peekOptions}
+              label={ws.name}
+              sessions={[ws]}
+              mode={rowMode}
+            />
           )}
-          {deleteButton(ws)}
         </span>
       </div>
     );
@@ -789,23 +701,18 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
       .concat(expanded ? [] : items)
       .filter((w) => w !== peek && w.archivedAt == null);
     const groupMode = expanded ? "lead" : "project";
-    const groupHasAvatars = hasActivePortraits(sessions, {
-      activeWsId: p.activeWsId,
-      mode: groupMode,
-      asideActivity: p.asideActivity,
-      activeFailureSources,
-    });
+    const portraits = buildPortraitRows(sessions, { ...peekOptions, mode: groupMode });
     const git = lead?.git;
     const editing = renaming === id;
     const canEdit = project.status !== "sealed" && !project.archivedAt;
     const leadDelete = lead && (canEdit || project.status === "sealed") && deleteButton(lead);
     const hasActions = canEdit || Boolean(leadDelete);
-    const open = archiveId === id;
     const target = lead ?? items[0] ?? past[0];
     return (
       <div key={id} className={`ws-group${peek ? " ws-peek" : ""}`} data-focus-project={id}>
         <div
           className={`ws-group-header ws-group-project${lead?.id === p.activeWsId ? " active" : ""}${expanded ? " current" : ""}`}
+          onContextMenu={editing ? undefined : contextMenu}
           title={lead ? `Open the lead of ${name}` : (project.root ?? "No repository")}
           role="button"
           tabIndex={0}
@@ -823,17 +730,8 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
             else p.onSelect(target.id, "project");
           }}
         >
-          {groupHasAvatars && (
-            <AgentStack
-              onPeek={p.onPeek}
-              activeWsId={p.activeWsId}
-              asideActivity={p.asideActivity}
-              activeFailureSources={activeFailureSources}
-              label={name}
-              sessions={sessions}
-              mode={groupMode}
-              sidebarOpen={p.sidebarOpen ?? true}
-            />
+          {portraits.length > 0 && (
+            <AgentStack {...peekActions} label={name} rows={portraits} mode={groupMode} />
           )}
           {peek && <Icon name="eye" />}
           {editing ? (
@@ -876,20 +774,8 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
               )}
             </span>
           )}
-          {!editing && hasActions && (
-            <GroupActions label={name}>
-              {!groupHasAvatars && sessions.length > 0 && (
-                <RowPeekButton
-                  label={name}
-                  sessions={sessions}
-                  activeWsId={p.activeWsId}
-                  mode={groupMode}
-                  sidebarOpen={p.sidebarOpen ?? true}
-                  asideActivity={p.asideActivity}
-                  activeFailureSources={activeFailureSources}
-                  onPeek={p.onPeek}
-                />
-              )}
+          {!editing && (hasActions || (portraits.length === 0 && sessions.length > 0)) && (
+            <span className="ws-group-actions">
               {canEdit &&
                 rowAction(
                   project.root ? "plus" : "folder",
@@ -900,67 +786,39 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
                   },
                   "ws-group-add",
                 )}
-              {canEdit &&
-                rowAction(
-                  "archive",
-                  `Archive ${name} with its sessions`,
-                  () => p.onArchiveProject?.(id),
-                  "task-archive ws-group-archive",
-                )}
-              {leadDelete}
-            </GroupActions>
-          )}
-          {!editing && !hasActions && !groupHasAvatars && sessions.length > 0 && (
-            <span className="ws-group-actions">
-              <RowPeekButton
-                label={name}
-                sessions={sessions}
-                activeWsId={p.activeWsId}
-                mode={groupMode}
-                sidebarOpen={p.sidebarOpen ?? true}
-                asideActivity={p.asideActivity}
-                activeFailureSources={activeFailureSources}
-                onPeek={p.onPeek}
-              />
+              {hasActions && (
+                <RowMenu deletion={leadDelete} name={name} sidebarOpen={p.sidebarOpen}>
+                  {canEdit && p.onRenameProject && (
+                    <button type="button" onClick={() => setRenaming(id)}>
+                      <Icon name="pen" />
+                      Rename project
+                    </button>
+                  )}
+                  {canEdit && p.onArchiveProject && (
+                    <button type="button" onClick={() => p.onArchiveProject?.(id)}>
+                      <Icon name="archive" />
+                      Archive project and sessions
+                    </button>
+                  )}
+                </RowMenu>
+              )}
+              {portraits.length === 0 && sessions.length > 0 && (
+                <RowPeekButton
+                  {...peekActions}
+                  {...peekOptions}
+                  label={name}
+                  sessions={sessions}
+                  mode={groupMode}
+                />
+              )}
             </span>
           )}
         </div>
         {peek && <div className="ws-group-items">{sessionRow(peek, group, true)}</div>}
-        {expanded && (items.length > 0 || past.length > 0) && (
+        {expanded && (items.length > 0 || (activeArchive && activeProject === project)) && (
           <div className="ws-group-items">
             {items.map((w) => sessionRow(w, group))}
-            {past.length > 0 && (
-              <>
-                <div
-                  className="ws-archive-toggle"
-                  role="button"
-                  tabIndex={0}
-                  onKeyDown={activate}
-                  aria-expanded={open}
-                  {...telemetryTarget("sidebar.archive_toggle")}
-                  onClick={() => setArchiveId(open ? null : id)}
-                >
-                  <span className="events-toggle" aria-hidden="true">
-                    <Icon name="chevron" />
-                  </span>
-                  Archived<span className="ws-group-count">{past.length}</span>
-                  {open && canEdit && (
-                    <button
-                      type="button"
-                      className="ws-archived-purge"
-                      title={`Delete the archived sessions of ${name}`}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        p.onPurgeArchived(id);
-                      }}
-                    >
-                      Clear
-                    </button>
-                  )}
-                </div>
-                {open && past.map((w) => sessionRow(w, group))}
-              </>
-            )}
+            {activeArchive && activeProject === project && sessionRow(activeArchive, group)}
           </div>
         )}
       </div>
@@ -972,8 +830,6 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
         connected={p.connected}
         sidebarOpen={p.sidebarOpen ?? true}
         systemStatus={p.systemStatus}
-        onCreate={p.onCreate}
-        onCreateProject={p.onCreateProject}
         onUsage={() => p.onOpenUsage?.()}
         onReplayDemo={p.onReplayDemo}
         onDebugSnapshot={p.onDebugSnapshot}
@@ -986,9 +842,12 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
         <NeedsYou attention={p.attention} sidebarOpen={p.sidebarOpen} onPeek={p.onPeek} />
         <span ref={dragImage} aria-hidden="true" className="ws-drag-image" />
         <div className="task-list" ref={list} data-offline={!p.connected ? "" : undefined}>
-          {current && <h3 className="ws-section">Current project</h3>}
+          <h3 className="ws-section">
+            {current ? "Current project" : "Projects"}
+            {rowAction("plus", "New project", p.onCreateProject, "btn-inline icon-btn")}
+          </h3>
           {current && renderGroup(current)}
-          {other.length > 0 && <h3 className="ws-section">Other projects</h3>}
+          {current && other.length > 0 && <h3 className="ws-section">Other projects</h3>}
           {other.map(renderGroup)}
           <h3 className="ws-section">
             Chats
@@ -1003,19 +862,20 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
             </button>
           </h3>
           {chats.map((w) => sessionRow(w))}
+          {activeArchive && !activeProject && sessionRow(activeArchive)}
         </div>
         <SidebarPopover
           label="Archived"
+          heading={null}
           sidebarOpen={p.sidebarOpen ?? true}
+          telemetry="sidebar.archive_toggle"
           triggerClass="archive-trigger"
           className="archive-popover"
           triggerContent={
             <>
               <Icon name="archive" />
               Archived
-              <span className="ws-group-count">
-                {model.archived.length + groups.filter((g) => g.project.archivedAt != null).length}
-              </span>
+              <span className="ws-group-count">{archiveCount}</span>
             </>
           }
         >
@@ -1023,7 +883,15 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
             open && (
               <LazyOverlay
                 loader={loadArchive}
-                properties={{ ...model, p, now: p.now }}
+                contentKey={current?.project.id}
+                properties={{
+                  ...model,
+                  p,
+                  now: p.now,
+                  current: current?.project,
+                  defaultTab: active && !activeProject ? "Chats" : current ? "Current" : "All",
+                  onRequestDelete: setDeleteId,
+                }}
                 loading={<span role="status">Loading archive…</span>}
                 error={(retry) => (
                   <button type="button" className="btn-ghost" onClick={retry}>
@@ -1075,7 +943,11 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
         <ConfirmDialog
           telemetryAction="confirm.delete_session"
           title={`Delete ${deleting.name}?`}
-          body="This session and its message history will be deleted."
+          body={
+            deleting.projectLink
+              ? "Permanently deletes this session, its messages and Asides."
+              : "Permanently deletes this chat, its messages, Asides and unshared scratch files."
+          }
           confirmLabel="Delete session"
           danger
           onConfirm={() => p.onDelete(deleting.id)}

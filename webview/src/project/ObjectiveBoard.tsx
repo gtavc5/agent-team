@@ -202,12 +202,7 @@ export function ObjectiveBoard({
       <main className="bp-main" ref={mainRef}>
         {!filter.archive && broken.map(brokenFile)}
         {objectives.length === 0 ? (
-          broken.length === 0 && (
-            <div className="bp-empty">
-              No objectives yet. Tell the lead what you want done, put off or dropped; it keeps the
-              board.
-            </div>
-          )
+          broken.length === 0 && <div className="bp-empty">No objectives yet.</div>
         ) : shown.length === 0 ? (
           <div className="bp-empty">
             {filter.archive && !filter.search && !filter.area

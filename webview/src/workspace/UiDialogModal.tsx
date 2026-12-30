@@ -1,5 +1,6 @@
 import { QuestionForm } from "./QuestionForm";
 import type { UiDialogAnswer, UiDialogRequest } from "../domain/client";
+import { Icon } from "../ui/Icon";
 import { CopyButton } from "../ui/CopyButton";
 import { formatDialogCountdown, useCountdownNow } from "../ui/useCountdownNow";
 
@@ -14,14 +15,17 @@ export function UiDialogModal({
   dialog: UiDialogRequest;
   onDraftChange: (dialog: UiDialogRequest, value: string) => void;
   onStop?: () => void;
-  onRespond: (dialog: UiDialogRequest, answer: UiDialogAnswer) => boolean;
+  onRespond: (dialog: UiDialogRequest, answer: UiDialogAnswer, optionIndex?: number) => boolean;
 }) {
   const value = dialog.draft ?? dialog.prefill ?? "";
   const answered = dialog.answeredEpoch !== undefined;
+  const cancelling = answered && !!dialog.cancelling;
+  const submitting = answered && !dialog.cancelling;
   const now = useCountdownNow(dialog.expiresAt);
   const countdown = formatDialogCountdown(dialog.expiresAt, now);
   const expired = Boolean(dialog.expired || countdown.expired);
   const submitDisabled = answered || expired;
+  const rejection = expired && dialog.rejection === "Expired" ? undefined : dialog.rejection;
   const respond = (answer: UiDialogAnswer) => {
     if (answered) return;
     if (expired && !answer.cancelled) return;
@@ -33,9 +37,10 @@ export function UiDialogModal({
       type="button"
       className="btn-secondary"
       disabled={answered}
+      aria-busy={cancelling}
       onClick={() => respond({ cancelled: true })}
     >
-      Cancel
+      {cancelling ? "Cancelling…" : "Cancel"}
     </button>
   );
 
@@ -45,7 +50,8 @@ export function UiDialogModal({
       titleAside={
         <span
           className={`ui-dialog-countdown${expired ? " expired" : ""}`}
-          aria-label="Time remaining"
+          aria-label={expired ? undefined : "Time remaining"}
+          role={expired ? "status" : undefined}
         >
           {expired ? "Expired" : countdown.label}
         </span>
@@ -79,9 +85,13 @@ export function UiDialogModal({
               className="ui-dialog-option"
               data-dialog-primary={index === 0 ? "" : undefined}
               disabled={submitDisabled}
-              onClick={() => respond({ value: option })}
+              aria-busy={submitting && dialog.answeredOption === index}
+              onClick={() => onRespond(dialog, { value: option }, index)}
             >
               {option}
+              {submitting && dialog.answeredOption === index && (
+                <Icon name="refresh" className="action-spinning" />
+              )}
             </button>
           ))}
         </div>
@@ -94,10 +104,11 @@ export function UiDialogModal({
             type="button"
             className="btn-primary"
             data-dialog-primary
+            aria-busy={submitting}
             disabled={submitDisabled}
             onClick={() => respond({ confirmed: true })}
           >
-            Confirm
+            {submitting ? "Waiting…" : "Confirm"}
           </button>
         </div>
       )}
@@ -142,21 +153,26 @@ export function UiDialogModal({
               />
             )}
             {cancel}
-            <button type="submit" className="btn-primary" disabled={submitDisabled}>
-              Submit
+            <button
+              type="submit"
+              className="btn-primary"
+              disabled={submitDisabled}
+              aria-busy={submitting}
+            >
+              {submitting ? "Waiting…" : "Submit"}
             </button>
           </div>
         </form>
       )}
 
       {dialog.method === "select" && <div className="dialog-actions">{cancel}</div>}
-      {(answered || expired || dialog.rejection) && (
-        <div className="ui-dialog-sent" role="status">
-          {answered
-            ? "Answer sent; waiting for the session…"
-            : (dialog.rejection ?? "This request has expired.")}
-        </div>
-      )}
+      <div className="ui-dialog-status" role="status">
+        {answered ? (
+          <span>{cancelling ? "Waiting for cancellation…" : "Waiting for the session…"}</span>
+        ) : (
+          rejection
+        )}
+      </div>
     </DialogFrame>
   );
 }

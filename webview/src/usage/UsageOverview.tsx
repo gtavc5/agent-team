@@ -698,11 +698,10 @@ function Ranking({
     <div className="usage-rank-pane">
       <div className={`usage-rank-head${isSession ? " usage-rank-head-session" : ""}`}>
         <h3>Top {isSession ? "sessions" : "models"}</h3>
-        {filterControl || (
-          <span className={isSession ? "usage-rank-hint" : undefined}>
-            {isSession ? "Click to open workspace" : "Click row to spotlight at stack base"}
-          </span>
-        )}
+        {filterControl ||
+          (!isSession && visible.some((row) => "model" in row && row.model) && (
+            <span>Select a model to highlight it in the chart</span>
+          ))}
         {isSession && unattributed && unattributed.calls > 0 && (
           <span
             className="usage-rank-unattributed"
@@ -793,14 +792,12 @@ function Ranking({
               );
             })}
           </div>
-          {isSession && otherSessions && (
+          {isSession && otherSessions && otherSessions.count > 0 && (
             <div className="usage-rank-foot">
               <span>
-                {otherSessions.count > 0
-                  ? `Other ${otherSessions.count} ${otherSessions.count === 1 ? "workspace" : "workspaces"}`
-                  : `All ${visible.length} ${visible.length === 1 ? "workspace" : "workspaces"} listed`}
+                {`Other ${otherSessions.count} ${otherSessions.count === 1 ? "workspace" : "workspaces"}`}
               </span>
-              <strong>{compact.format(otherSessions.count > 0 ? otherSessions.tokens : 0)}</strong>
+              <strong>{compact.format(otherSessions.tokens)}</strong>
             </div>
           )}
         </>

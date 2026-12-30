@@ -28,7 +28,7 @@ export function PaletteHost(
     setInitial((prev) => ({ ...prev, composing: true, enter: false, move: 0 }));
   }
   function commit(text: string, compositionEnd = initial.compositionEnd) {
-    const quick = props.focusSearch ? matchQuickPrefix(text) : null;
+    const quick = props.focusSearch && !props.initialScope ? matchQuickPrefix(text) : null;
     setPicker(quick?.kind === "picker" ? quick.picker : undefined);
     setInitial((prev) => ({
       ...prev,
@@ -57,7 +57,7 @@ export function PaletteHost(
             <Icon name="search" />
             <input
               data-dialog-focus
-              placeholder="Sessions, files, code…"
+              placeholder={props.initialScope ? "Search messages…" : "Search…"}
               role="combobox"
               aria-expanded="false"
               aria-busy="true"

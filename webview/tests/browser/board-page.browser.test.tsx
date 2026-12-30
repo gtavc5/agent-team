@@ -53,7 +53,7 @@ it("offers unseal and confirmed project deletion from a sealed Board without exp
 
     await actions.click();
     await button("Delete project", menu).click();
-    const confirmation = page.getByRole("dialog", { name: "Delete project History" });
+    const confirmation = page.getByRole("dialog", { name: "Delete project History?" });
     await expect.element(confirmation).toBeVisible();
     expect(sock.frames("delete_project")).toEqual([]);
     await button("Delete project", confirmation).click();

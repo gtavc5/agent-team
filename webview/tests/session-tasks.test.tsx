@@ -42,10 +42,12 @@ describe("a session's background work, in its card", () => {
     const container = panel([card]);
     expect(container.querySelectorAll(".tp-task")).toHaveLength(1);
     expect(container.querySelector(".tp-when")?.textContent).toBe("Queued");
-    expect(within(container).getByRole("button", { name: "Stop Queued child" })).toBeTruthy();
+    expect(
+      within(container).getByRole("button", { name: "Cancel task: Queued child" }),
+    ).toBeTruthy();
   });
 
-  it("summarizes background work only when folded and keeps Stop everything available", () => {
+  it("summarizes background work only when folded and keeps the session-wide stop available", () => {
     const card = ws("readonly", [
       agent("a", {
         state: "working",
@@ -66,7 +68,8 @@ describe("a session's background work, in its card", () => {
     fireEvent.click(row.getByRole("button", { name: /Unfold/ }));
     expect(row.getByText("foreground child")).toBeTruthy();
     expect(row.queryByText(/1 in background/)).toBeNull();
-    expect(row.queryByRole("button", { name: "Stop foreground child" })).toBeNull();
-    expect(row.getByRole("button", { name: "Stop everything" })).toBeTruthy();
+    expect(row.queryByRole("button", { name: "Cancel task: foreground child" })).toBeNull();
+    expect(row.getByRole("button", { name: "Background task actions" })).toBeTruthy();
+    expect(row.getByRole("button", { name: "Stop a" })).toBeTruthy();
   });
 });

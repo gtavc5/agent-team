@@ -1,7 +1,9 @@
+import { flushEffects } from "./helpers/appTestKit";
 import { afterEach, expect, it, vi } from "vitest";
 import { fireEvent, render } from "@testing-library/react";
 import { EventItem, MessageItem } from "../src/chat/messages";
 import { loadMath, MdBlock } from "../src/chat/markdown";
+import { documentPlugins } from "../src/documents/documentPlugins";
 import { MAX_COPY_HTML } from "../src/ui/clipboard";
 import { planSource } from "../src/ui/planSource";
 import type { Message } from "../src/domain/client";
@@ -213,6 +215,7 @@ it.each(["missing", "denied", "failed"])(
     const { getByRole, findByRole } = render(
       <>
         <textarea defaultValue="draft" />
+        <MdBlock extensions={documentPlugins("guide", "My guide.md")}>{"## Start here"}</MdBlock>
         <MdBlock>{"```sh\nls foo_bar/\n```"}</MdBlock>
       </>,
     );
@@ -220,7 +223,10 @@ it.each(["missing", "denied", "failed"])(
     draft.focus();
     fireEvent.click(getByRole("button", { name: "Copy" }));
     await findByRole("button", { name: mode === "failed" ? "Copy failed" : "Copied" });
-    expect(copied).toEqual(["ls foo_bar/"]);
+    const anchor = getByRole("button", { name: "Copy link to section" });
+    await flushEffects(() => fireEvent.click(anchor));
+    expect(anchor.getAttribute("aria-label")).toBe(mode === "failed" ? "Copy failed" : "Copied");
+    expect(copied).toEqual(["ls foo_bar/", "./My%20guide.md#start-here"]);
     expect(document.activeElement).toBe(draft);
     expect(document.querySelectorAll("textarea")).toHaveLength(1);
   },

@@ -458,12 +458,7 @@ export function IssueBoard({
           </div>
         ))}
         {!fullModule && byId.size === 0 ? (
-          brokenModules.length === 0 && (
-            <div className="bp-empty">
-              No issues yet. The agents record the known defects here, each with its evidence and
-              the objectives that work on it, and delete one once its fix is merged.
-            </div>
-          )
+          brokenModules.length === 0 && <div className="bp-empty">No issues yet.</div>
         ) : !fullModule && shownIssues.length === 0 ? (
           <div className="bp-empty">Nothing matches.</div>
         ) : (

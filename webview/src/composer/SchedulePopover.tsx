@@ -21,14 +21,14 @@ export function SchedulePopover({
   const [open, setOpen] = useState(false);
   const root = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
-  const missed = schedules.some((schedule) => schedule.status === "missed");
+  const missedCount = schedules.filter((schedule) => schedule.status === "missed").length;
   const nextRunAt = schedules.reduce(
     (earliest, schedule) => Math.min(earliest, schedule.trigger.runAt),
     Infinity,
   );
   const hasNext = Number.isFinite(nextRunAt);
-  const triggerTitle = missed
-    ? "Missed scheduled messages"
+  const triggerTitle = missedCount
+    ? `${missedCount} missed`
     : hasNext
       ? schedules.length === 1
         ? `Scheduled for ${formatScheduleTime(nextRunAt)}`
@@ -74,17 +74,17 @@ export function SchedulePopover({
       <button
         ref={trigger}
         type="button"
-        className={`composer-schedule-trigger${missed ? " has-missed" : ""}`}
+        className={`composer-schedule-trigger${missedCount ? " has-missed" : ""}`}
         title={triggerTitle}
-        aria-label={missed ? `${schedules.length} unsent` : triggerTitle}
+        aria-label={triggerTitle}
         aria-expanded={open}
         aria-controls={open ? id : undefined}
         onClick={() => setOpen(!open)}
       >
-        {missed ? (
+        {missedCount ? (
           <span className="clip">
-            {schedules.length}
-            <span className="composer-schedule-suffix"> unsent</span>
+            {missedCount}
+            <span className="composer-schedule-suffix"> missed</span>
           </span>
         ) : (
           <>
@@ -118,11 +118,8 @@ export function SchedulePopover({
                   <div className="schedule-meta">
                     <time dateTime={date.toISOString()}>{formatScheduleTime(trigger.runAt)}</time>
                     {agent && <span>{agent.name}</span>}
-                    {status === "scheduled" && <span>Scheduled</span>}
                     {status === "due_waiting" && <span>Waiting to send</span>}
-                    {status === "missed" && (
-                      <span className="attention-missed">Missed, not sent</span>
-                    )}
+                    {status === "missed" && <span className="attention-missed">Missed</span>}
                   </div>
                   <div className="schedule-actions">
                     {status === "missed" ? (
