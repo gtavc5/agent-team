@@ -37,6 +37,7 @@ export interface AcpConfig {
   ignoredBinary?: true;
   binding_idle_seconds?: number;
   permissions?: "default" | "auto_edit" | "yolo";
+  exclude_builtin_skills?: string[];
   proxy?: AcpProxyConfig;
 }
 
@@ -110,13 +111,37 @@ export function readAcp(input: unknown): AcpConfig | undefined {
     throw new RuntimeConfigError(
       "pi.acp.binding_idle_seconds must be an integer from 1 to 2147483",
     );
+  const exclude_builtin_skills = readSkillDirNames(
+    raw.exclude_builtin_skills,
+    "pi.acp.exclude_builtin_skills",
+  );
   const proxy = readAcpProxy(raw.proxy);
   return {
     ...(Object.hasOwn(raw, "binary") && { ignoredBinary: true }),
     permissions,
     ...(binding_idle_seconds !== undefined && { binding_idle_seconds }),
+    ...(exclude_builtin_skills !== undefined && { exclude_builtin_skills }),
     ...(proxy && { proxy }),
   };
+}
+
+function readSkillDirNames(input: unknown, field: string): string[] | undefined {
+  if (input === undefined) return undefined;
+  if (!Array.isArray(input)) {
+    throw new RuntimeConfigError(`${field} must be an array of skill directory names`);
+  }
+  const names: string[] = [];
+  for (const entry of input) {
+    if (typeof entry !== "string") {
+      throw new RuntimeConfigError(`${field} must be an array of skill directory names`);
+    }
+    const name = entry.trim();
+    if (!name || name === "." || name === ".." || /[/\\\r\n\0]/.test(name)) {
+      throw new RuntimeConfigError(`${field} must contain plain skill directory names`);
+    }
+    names.push(name);
+  }
+  return [...new Set(names)];
 }
 
 export function applyRuntimeEnvironment(proxy?: ProxyConfig) {

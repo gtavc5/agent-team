@@ -16,7 +16,7 @@
 #
 # Reload behavior:
 #   - Changes to `[browser]`, `[preview]`, `[runtime]`, `[server.proxy]`, `[hosts.*]`, and `[pi.acp]`
-#     (including `permissions` and `[pi.acp.proxy]`)
+#     (including `permissions`, `exclude_builtin_skills`, and `[pi.acp.proxy]`)
 #     require a service restart.
 #   - Other settings (including `[server].remote_uploads_url`, `[server].restart_command`,
 #     and `[auth]`) hot-reload automatically, except removing `[auth]` while bound to a
@@ -149,6 +149,9 @@ delegation = "proactive"
 # Binding timeout: positive integer seconds, default 300 (5 minutes); PI_ANTIGRAVITY_BINDING_IDLE_MS wins.
 # binding_idle_seconds = 300
 # permissions = "yolo"  # default | auto_edit | yolo (default: yolo)
+# Built-in agy skill directories excluded in YAAT's private ACP home (default omits 5 redundant
+# skills while keeping agy-customizations; set [] to keep all built-in skills).
+# exclude_builtin_skills = ["antigravity_guide", "conversations", "run-workflow", "swarm_monitor", "swarm_pane"]
 
 # Built-in loopback CCPA proxy for Antigravity ACP traffic (restart required).
 # An existing AGY_ACP_CCPA_BASE_URL environment variable takes precedence.

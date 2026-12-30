@@ -5,7 +5,11 @@ import { acpProfileLayout, ensurePrivateDir, restrictPrivateFile } from "../stor
 import { inspectAcpRuntime } from "./agy";
 import { syncAgyLogin } from "./auth";
 import { AntigravityAcpError } from "./primitives/errors";
-import { resolvePiAgentDir } from "./primitives/config";
+import {
+  DEFAULT_EXCLUDED_BUILTIN_SKILLS,
+  loadConfig,
+  resolvePiAgentDir,
+} from "./primitives/config";
 import { ACP, ACP_MCP_TIMEOUT_SECONDS, ACP_PREPARE_STEP } from "./primitives/constants";
 import { resolveNodeBinary, resolveSupervisorEntry } from "./acp/process";
 import { nativeAgyPermissionPolicy } from "./acp/native-cli";
@@ -16,7 +20,12 @@ function shellArg(value: string) {
   return process.platform === "win32" ? `"${value}"` : `'${value.replaceAll("'", "'\\''")}'`;
 }
 
-export function configureAgyHome(home: string, dist: string, node: string) {
+export function configureAgyHome(
+  home: string,
+  dist: string,
+  node: string,
+  excludedBuiltinSkills: readonly string[] = DEFAULT_EXCLUDED_BUILTIN_SKILLS,
+) {
   const dir = path.join(home, "config");
   ensurePrivateDir(dir, home);
   function config(name: string, value: unknown) {
@@ -41,6 +50,21 @@ export function configureAgyHome(home: string, dist: string, node: string) {
       PreToolUse: [{ matcher: ".*", hooks: [{ type: "command", command }] }],
     },
   });
+  // Top-level `exclude` with segment-anchored `/builtin/skills/<dir>` suffixes filters only
+  // agy's bundled skills without touching workspace `.agents/skills/` or triggering extra scans.
+  const exclude = [
+    ...new Set(
+      excludedBuiltinSkills
+        .map((name) => name.trim())
+        .filter((name) => name && name !== "." && name !== ".." && !/[/\\\r\n\0]/.test(name))
+        .map((name) => `/builtin/skills/${name}`),
+    ),
+  ];
+  if (exclude.length > 0) {
+    config("skills.json", { exclude });
+  } else {
+    fs.rmSync(path.join(dir, "skills.json"), { force: true });
+  }
 }
 
 export function prepareAgy(signal?: AbortSignal) {
@@ -49,7 +73,12 @@ export function prepareAgy(signal?: AbortSignal) {
   const runtime = inspectAcpRuntime();
   if (runtime.error === ACP_PREPARE_STEP) throw new AntigravityAcpError("spawn", runtime.error);
   const credentialId = syncAgyLogin(home, process.env);
-  configureAgyHome(home, path.dirname(resolveSupervisorEntry()), resolveNodeBinary());
+  configureAgyHome(
+    home,
+    path.dirname(resolveSupervisorEntry()),
+    resolveNodeBinary(),
+    loadConfig().excludedBuiltinSkills,
+  );
   return { command: runtime.value, credentialId, home };
 }
 export type AgySession = ReturnType<typeof prepareAgy>;
