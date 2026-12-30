@@ -2,7 +2,11 @@ import { useId, useRef, type ComponentProps } from "react";
 import { createPortal } from "react-dom";
 import { exitPopup } from "../ui/useExitMotion";
 import { usePreviewSource } from "../media/usePreviewSource";
-import { requestBoxCapture, useBoxCaptureAvailable } from "../ui/selectionOverlay";
+import {
+  requestBoxCapture,
+  useBoxCaptureAvailable,
+  useOnSelectionTyping,
+} from "../ui/selectionOverlay";
 import { Icon } from "../ui/Icon";
 import { imageDownloadLink } from "../ui/downloadUrl";
 import { useDialogKeys } from "../workspace/DialogFrame";
@@ -37,6 +41,7 @@ export function ImageLightbox({
 }) {
   const titleId = useId();
   const canPick = useBoxCaptureAvailable();
+  useOnSelectionTyping(onClose);
   const panel = useRef<HTMLDivElement>(null);
   useDialogKeys(panel, { onEscape: onClose, priority: 3 });
   const link = imageDownloadLink(src, suggestedName);

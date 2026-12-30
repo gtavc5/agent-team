@@ -1,19 +1,19 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { act, render, fireEvent, within } from "@testing-library/react";
+import { render, fireEvent } from "@testing-library/react";
 import { imageDownloadLink } from "../src/ui/downloadUrl";
-import { StepTimeline } from "../src/chat/StepTimeline";
-import { NestedTraceContext } from "../src/chat/TimelineCards";
-import {
-  attachTranscriptTailSlack,
-  hasTranscriptTailSlack,
-} from "../src/viewport/transcriptTailSlack";
-import { scrollFollowsTail } from "../src/viewport/readingAnchor";
-import { isAtBottom } from "../src/viewport/viewportHeal";
 import { MessageItem, EventItem, BannerItem } from "../src/chat/messages";
 import { ConfirmDialog } from "../src/workspace/dialogs";
 import type { Message, StreamEvent } from "../src/domain/client";
 import { summarizeEvent } from "../../service/src/workspace/summary";
 import { formatPiToolUse } from "../../service/src/session/pi-tool-format";
+import {
+  loadFixture,
+  readRecording,
+  recordingPath,
+  replay,
+} from "../../service/tests/snap/harness";
+import { captures } from "../../service/tests/snap/pi-captures";
+import { nativeTape } from "../../service/tests/snap/native-tools";
 import { applyEventsToMessage } from "../src/state/stream";
 import { agent as makeAgent, message } from "./helpers/fixtures";
 import { advanceTime, event as ev, messageView } from "./helpers/appTestKit";
@@ -33,24 +33,21 @@ const streaming = (id: string, fields: Partial<Message> = {}) =>
 const readAtStart = ev("tool_use", { toolName: "Read", content: "**Read** `a`", contentOffset: 0 });
 
 describe("EventItem", () => {
-  it("opens Markdown sources on live and reloaded WebSearch cards", () => {
-    const call = ev("tool_use", {
-      toolName: "WebSearch",
-      toolUseId: "search",
-      content: "**WebSearch** `RFC 9110`",
-    });
-    const result = ev("tool_result", {
-      toolUseId: "search",
-      isMarkdown: true,
-      content: "Status **418** is reserved.\n\nSources:\n[1] [httpwg.org](https://httpwg.org)",
-    });
-    const [card] = applyEventsToMessage(streaming("search"), [call, result]).events!;
+  it("opens Markdown sources on live and reloaded WebSearch cards", async () => {
+    const { tape } = await nativeTape();
+    const { events, messages } = await replay("pi", tape, captures["antigravity-acp-turn"]);
+    const call = events.find((e) => e.toolName === "WebSearch")!;
+    const [card] = applyEventsToMessage(
+      streaming("search"),
+      events.filter((e) => e.toolUseId === call.toolUseId),
+    ).events!;
+    const saved = messages.at(-1)!.events!.find((e) => e.toolUseId === call.toolUseId)!;
     for (const reload of [false, true]) {
       const view = render(
         reload ? (
           <EventItem
-            ev={summarizeEvent({ ...card, kind: "tool_use" })}
-            onLoadDetails={() => view.rerender(viewEvent(card))}
+            ev={summarizeEvent(saved)}
+            onLoadDetails={() => view.rerender(viewEvent(saved))}
           />
         ) : (
           viewEvent(card)
@@ -200,17 +197,19 @@ describe("message status row", () => {
   const base = turn("m", { content: "done", timestamp: Date.UTC(2026, 0, 1, 10, 30), events: [] });
   const view = (fields: Partial<Message> = {}) => viewMessage({ ...base, ...fields });
 
-  it("labels a context estimate and clears it on an explicit unknown boundary", () => {
-    const { container, rerender } = render(
-      view({ context: { tokens: 449, window: 272000, estimated: true } }),
-    );
-    expect(container.textContent).toContain("0% / 272k");
-    expect(container.querySelector('[title^="Context estimate"]')?.getAttribute("title")).toContain(
-      "449",
-    );
-    rerender(view({ context: null }));
-    expect(container.textContent).toContain("ctx unknown");
-    expect(container.textContent).not.toContain("272k");
+  it("keeps the original reply's model visible after a Codex model switch", async () => {
+    const tape = readRecording(recordingPath("codex", "session-lifecycle"));
+    const fixture = await loadFixture("codex", "session-lifecycle");
+    const { workspace } = await replay("codex", tape, fixture);
+    const { agents, messages } = workspace.getInfo();
+    expect(agents[0].model).toBe("gpt-6-luna");
+    const replies = messages.filter((m) => m.kind === "agent");
+    const show = messageView(agents);
+    const dom = render(show(replies[0]));
+    expect(dom.getByText("gpt 6.3 astra [1m]")).toBeTruthy();
+    expect(dom.queryByText("gpt 6 luna")).toBeNull();
+    dom.rerender(show(replies.at(-1)!));
+    expect(dom.getByText("gpt 6 luna")).toBeTruthy();
   });
 
   it("places agent effort inline on Line 1 and timestamp + context on Line 2 without effort prefix", () => {
@@ -317,38 +316,75 @@ it("shows a live branch and its PR, and removes stale git data when absent", asy
   expect(view.container.textContent).toBe("");
 });
 
+it("keeps Pi thinking expandable through settlement and shows the reported context estimate", async ({
+  onTestFinished,
+}) => {
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+  onTestFinished(() => {
+    vi.useRealTimers();
+  });
+  const tape = readRecording(recordingPath("pi", "basic-turn"));
+  const { events, workspace } = await replay("pi", tape, captures["basic-turn"]);
+  const { agents, messages } = workspace.getInfo();
+  const show = messageView(agents);
+  const reply = messages.at(-1)!;
+  const [start, first, next, close, final] = events.filter(
+    (e) => e.kind === "thinking_delta" || e.kind === "thinking",
+  );
+  for (const open of [false, true]) {
+    let msg = applyEventsToMessage(streaming(reply.id, { agentId: reply.agentId }), [start]);
+    const view = render(show(msg));
+    const advance = (event: StreamEvent) => {
+      msg = applyEventsToMessage(msg, [event]);
+      view.rerender(show(msg));
+    };
+    const box = view.container.querySelector(".step-group")!;
+    const header = box.querySelector(".step-header")!;
+    expect(view.queryByRole("button", { name: "Expand steps" })).toBeNull();
+    advance(first);
+    expect(view.container.querySelector(".step-group")).toBe(box);
+    expect(box.querySelector(".step-header")).toBe(header);
+    const toggle = view.getByRole("button", { name: "Expand steps" });
+    if (open) {
+      fireEvent.click(toggle);
+      expect(view.getByText("Collapse steps")).toBeTruthy();
+      expect(box.querySelector(".live-thinking")?.textContent).toBe(first.content);
+    }
+    advance(next);
+    advanceTime(100);
+    const draft = first.content + next.content;
+    expect(toggle.getAttribute("aria-expanded")).toBe(String(open));
+    expect(box.querySelector(".live-thinking")?.textContent).toBe(open ? draft : undefined);
+    advance(close);
+    expect(view.container.querySelector(".step-group")).toBe(box);
+    expect(box.querySelector("button")).toBe(toggle);
+    expect(toggle.getAttribute("aria-expanded")).toBe(String(open));
+    expect(box.querySelector(".chip-live, .step-summary")).toBeNull();
+    expect(box.querySelector(".live-thinking")?.textContent).toBe(open ? draft : undefined);
+    expect(view.container.querySelector(".turn-footer")).toBeNull();
+    advance(final);
+    expect(view.container.querySelector(".step-group")).toBe(box);
+    expect(toggle.getAttribute("aria-expanded")).toBe(String(open));
+    expect(box.querySelector(".step-summary")!.textContent).toBe("1 thinking");
+    expect(box.querySelector(".event-content")?.textContent).toBe(open ? final.content : undefined);
+    view.unmount();
+  }
+  const { container, rerender } = render(show(reply));
+  expect(container.textContent).toContain("0% / 272k");
+  expect(container.querySelector('[title^="Context estimate"]')?.getAttribute("title")).toContain(
+    "449",
+  );
+  rerender(show({ ...reply, context: null }));
+  expect(container.textContent).toContain("ctx unknown");
+  expect(container.textContent).not.toContain("272k");
+});
+
 describe("live thinking", () => {
   beforeEach(() => vi.useFakeTimers());
   afterEach(() => vi.useRealTimers());
   const live = (fields?: Partial<Message>) => streaming("m", fields);
-  const viewLive = (fields: Partial<Message>) => viewMessage(live(fields));
-  const viewAtStart = (liveThinking: string) =>
-    viewLive({ liveThinking, liveThinkingSince: 10_000 });
   const thought = (content: string, startedAt = Date.now()) =>
     ev("thinking_delta", { startedAt, content });
-
-  it("turns the same empty thinking box into an expandable trace when text arrives", () => {
-    vi.setSystemTime(10_000);
-    const { container, rerender, getByRole, queryByRole } = render(viewAtStart(""));
-    expect(queryByRole("button", { name: "Expand steps" })).toBeNull();
-    const box = container.querySelector(".step-group")!;
-    const header = container.querySelector(".step-header")!;
-
-    rerender(viewAtStart("Weighing the options."));
-    expect(container.querySelector(".step-group")).toBe(box);
-    expect(container.querySelector(".step-header")).toBe(header);
-    const toggle = getByRole("button", { name: "Expand steps" });
-    fireEvent.click(toggle);
-    expect(container.querySelector(".trace-collapse")?.textContent).toBe("Collapse steps");
-    expect(container.querySelector(".live-thinking")!.textContent).toContain(
-      "Weighing the options.",
-    );
-
-    rerender(viewAtStart("Weighing the options. Still thinking."));
-    expect(toggle.getAttribute("aria-expanded")).toBe("true");
-    advanceTime(100);
-    expect(container.querySelector(".live-thinking")!.textContent).toContain("Still thinking.");
-  });
 
   it("coalesces live thinking deltas but renders the settled event immediately", () => {
     const startedAt = 10_000;
@@ -408,35 +444,6 @@ describe("live thinking", () => {
     view.unmount();
     expect(vi.getTimerCount()).toBe(timers);
   });
-
-  it.each([false, true])(
-    "keeps the first-thinking box across the closing flush (open: %s)",
-    (open) => {
-      const { container, rerender } = render(viewLive({}));
-      let msg = applyEventsToMessage(live(), [thought("Reasoned.")]);
-      const advance = (event: StreamEvent) => {
-        msg = applyEventsToMessage(msg, [event]);
-        rerender(viewMessage(msg));
-      };
-      rerender(viewMessage(msg));
-      const box = container.querySelector(".step-group")!;
-      const toggle = box.querySelector("button")!;
-      if (open) fireEvent.click(toggle);
-
-      advance(ev("thinking_delta", { durationMs: 6_000, thinkingFollows: true }));
-      expect(container.querySelector(".step-group")).toBe(box);
-      expect(box.querySelector("button")).toBe(toggle);
-      expect(toggle.getAttribute("aria-expanded")).toBe(String(open));
-      expect(box.querySelector(".chip-live, .step-summary")).toBeNull();
-      expect(box.querySelector(".live-thinking")?.textContent).toBe(open ? "Reasoned." : undefined);
-      expect(container.querySelector(".turn-footer")).toBeNull();
-      advance(ev("thinking", { content: "Reasoned.", durationMs: 6_000 }));
-      expect(container.querySelector(".step-group")).toBe(box);
-      expect(toggle.getAttribute("aria-expanded")).toBe(String(open));
-      expect(box.querySelector(".step-summary")!.textContent).toBe("1 thinking");
-      expect(box.querySelector(".event-content")?.textContent).toBe(open ? "Reasoned." : undefined);
-    },
-  );
 
   it("drops the open draft when a duration-only close has no persisted thinking", () => {
     const initial = applyEventsToMessage(live(), [thought("Discarded draft.")]);
@@ -686,201 +693,4 @@ it.each([
   const url = new URL(link.href, document.baseURI);
   expect(url.pathname).toBe("/uploads/shot.png");
   expect(Object.fromEntries(url.searchParams)).toEqual({ name, download: "1" });
-});
-
-describe("StepTimeline left-rail skip-to-end", () => {
-  const events: StreamEvent[] = [
-    ev("thinking", { content: "Checking layout." }),
-    ev("tool_use", { toolName: "Read", content: "**Read** `a.ts`" }),
-  ];
-
-  function mockRect(el: Element, top: number, bottom: number) {
-    vi.spyOn(el, "getBoundingClientRect").mockReturnValue({
-      top,
-      bottom,
-      left: 0,
-      right: 400,
-      width: 400,
-      height: bottom - top,
-      x: 0,
-      y: top,
-      toJSON: () => ({}),
-    });
-  }
-
-  function renderInScroller({
-    nested = false,
-    defaultOpen = true,
-  }: { nested?: boolean; defaultOpen?: boolean } = {}) {
-    const timeline = (
-      <StepTimeline blocks={[{ kind: "steps", events }]} defaultOpen={defaultOpen} />
-    );
-    return render(
-      <div className="messages">
-        {nested ? (
-          <NestedTraceContext.Provider value={true}>{timeline}</NestedTraceContext.Provider>
-        ) : (
-          timeline
-        )}
-      </div>,
-    );
-  }
-
-  afterEach(() => {
-    vi.restoreAllMocks();
-    vi.unstubAllGlobals();
-  });
-
-  it("toggles cleanly from both .trace-header-toggle and .step-header without double-firing", () => {
-    const { container } = renderInScroller({ defaultOpen: false });
-    const toggle = container.querySelector<HTMLButtonElement>(
-      ".step-group > .trace-header-toggle",
-    )!;
-    const header = container.querySelector<HTMLElement>(".step-group > .step-header")!;
-    expect(toggle.getAttribute("aria-expanded")).toBe("false");
-
-    fireEvent.click(toggle);
-    expect(toggle.getAttribute("aria-expanded")).toBe("true");
-    fireEvent.click(header);
-    expect(toggle.getAttribute("aria-expanded")).toBe("false");
-    fireEvent.click(header);
-    expect(toggle.getAttribute("aria-expanded")).toBe("true");
-    fireEvent.click(toggle);
-    expect(toggle.getAttribute("aria-expanded")).toBe("false");
-  });
-
-  it("shows the sticky skip button only on an outer open StepBox scrolled mid-trace", () => {
-    const observed = new Map<Element, () => void>();
-    vi.stubGlobal(
-      "ResizeObserver",
-      class {
-        private targets: Element[] = [];
-        constructor(private resized: () => void) {}
-        observe(target: Element) {
-          this.targets.push(target);
-          observed.set(target, this.resized);
-        }
-        disconnect() {
-          for (const target of this.targets) observed.delete(target);
-        }
-      },
-    );
-    vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => {
-      cb(0);
-      return 1;
-    });
-    const { container, queryByRole } = renderInScroller();
-    const scroller = container.querySelector<HTMLElement>(".messages")!;
-    const header = container.querySelector<HTMLElement>(".step-header")!;
-    const footer = container.querySelector<HTMLElement>(".trace-collapse-footer")!;
-
-    // At top: header visible -> hidden.
-    mockRect(scroller, 0, 500);
-    mockRect(header, 10, 34);
-    mockRect(footer, 800, 828);
-    fireEvent.scroll(scroller);
-    expect(queryByRole("button", { name: "Jump to end of steps" })).toBeNull();
-
-    // Single-update jump from below viewport straight into the middle -> visible.
-    mockRect(header, 620, 644);
-    mockRect(footer, 1400, 1428);
-    fireEvent.scroll(scroller);
-    expect(queryByRole("button", { name: "Jump to end of steps" })).toBeNull();
-    mockRect(header, -100, -76);
-    mockRect(footer, 800, 828);
-    fireEvent.scroll(scroller);
-    expect(queryByRole("button", { name: "Jump to end of steps" })).not.toBeNull();
-
-    // Near tail: footer inside reading viewport -> hidden.
-    mockRect(footer, 460, 488);
-    fireEvent.scroll(scroller);
-    expect(queryByRole("button", { name: "Jump to end of steps" })).toBeNull();
-
-    // A tool fold can move the footer without changing its size or scrolling the host.
-    mockRect(footer, 800, 828);
-    act(() => observed.get(footer.closest(".chat-fold-body")!)?.());
-    expect(queryByRole("button", { name: "Jump to end of steps" })).not.toBeNull();
-
-    // Nested inside a subagent: never renders a competing guide rail or skip button.
-    const nested = renderInScroller({ nested: true });
-    const nestedScroller = nested.container.querySelector<HTMLElement>(".messages")!;
-    const nestedGroup = nested.container.querySelector<HTMLElement>(".step-group")!;
-    const nestedHeader = nested.container.querySelector<HTMLElement>(".step-header")!;
-    const nestedFooter = nested.container.querySelector<HTMLElement>(".trace-collapse-footer")!;
-    mockRect(nestedScroller, 0, 500);
-    mockRect(nestedHeader, -100, -76);
-    mockRect(nestedFooter, 800, 828);
-    fireEvent.scroll(nestedScroller);
-    expect(nestedGroup.classList.contains("step-group-nested")).toBe(true);
-    expect(nestedGroup.querySelector(".step-rail-col")).toBeNull();
-    expect(within(nestedGroup).queryByRole("button", { name: "Jump to end of steps" })).toBeNull();
-  });
-
-  it("scrolls BottomCollapse into view without collapsing, respects reduced motion, keeps follow off via tail slack, and preserves BottomCollapse focus restore", () => {
-    const scrollTo = vi.fn();
-    let reduced = false;
-    vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => {
-      cb(0);
-      return 1;
-    });
-    vi.stubGlobal("matchMedia", () => ({
-      get matches() {
-        return reduced;
-      },
-      addEventListener() {},
-      removeEventListener() {},
-    }));
-
-    const { container, getByRole } = renderInScroller();
-    const scroller = container.querySelector<HTMLElement>(".messages")!;
-    const header = container.querySelector<HTMLElement>(".step-header")!;
-    const footer = container.querySelector<HTMLElement>(".trace-collapse-footer")!;
-    const toggle = container.querySelector<HTMLButtonElement>(
-      ".step-group > .trace-header-toggle",
-    )!;
-    const onPin = vi.fn();
-    const slack = attachTranscriptTailSlack(scroller, scroller, onPin);
-    try {
-      Object.defineProperty(scroller, "scrollHeight", { value: 1600, configurable: true });
-      Object.defineProperty(scroller, "clientHeight", { value: 500, configurable: true });
-      scroller.scrollTop = 200;
-      scroller.scrollTo = scrollTo;
-
-      mockRect(scroller, 0, 500);
-      mockRect(header, -120, -96);
-      mockRect(footer, 900, 928);
-      fireEvent.scroll(scroller);
-
-      const skip = getByRole("button", { name: "Jump to end of steps" });
-      fireEvent.click(skip, { detail: 1 });
-      expect(scrollTo).toHaveBeenLastCalledWith({ top: 1078, behavior: "smooth" });
-      expect(hasTranscriptTailSlack(scroller)).toBe(false);
-      expect(footer.classList.contains("landed")).toBe(true);
-      expect(toggle.getAttribute("aria-expanded")).toBe("true");
-
-      // Reduced motion uses instant scroll and skips landing highlight.
-      footer.classList.remove("landed");
-      reduced = true;
-      fireEvent.click(skip, { detail: 0 });
-      expect(scrollTo).toHaveBeenLastCalledWith({ top: 1078, behavior: "instant" });
-      expect(footer.classList.contains("landed")).toBe(false);
-      expect(document.activeElement).toBe(footer.querySelector("button"));
-
-      // Commit a reserved near-tail landing before resize can restore the old anchor.
-      reduced = false;
-      mockRect(footer, 1400, 1428);
-      fireEvent.click(skip, { detail: 1 });
-      expect(scrollTo).toHaveBeenLastCalledWith({ top: 1578, behavior: "instant" });
-      expect(hasTranscriptTailSlack(scroller)).toBe(true);
-      expect(onPin).toHaveBeenCalledTimes(1);
-      expect(scrollFollowsTail(false, 1578, 200, 0, isAtBottom(scroller, 1), true)).toBe(false);
-
-      // Existing BottomCollapse closes the group and restores focus to .trace-header-toggle.
-      fireEvent.click(footer.querySelector<HTMLButtonElement>("button")!);
-      expect(toggle.getAttribute("aria-expanded")).toBe("false");
-      expect(document.activeElement).toBe(toggle);
-    } finally {
-      slack.dispose();
-    }
-  });
 });

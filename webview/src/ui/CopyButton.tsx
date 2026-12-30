@@ -7,15 +7,21 @@ type CopyProps = {
   label?: string;
   icon?: "copy" | "copyPath" | "copyImage";
   className?: string;
+  variant?: "menu" | "anchor";
+  role?: "menuitem";
+  onDismissedFailure?: () => void;
   disabled?: boolean;
   // A viewer can replace the source without remounting the toolbar.
   source?: unknown;
 } & ({ text: () => string } | { copy: (signal: AbortSignal) => Promise<void> });
 
 export function CopyButton(props: CopyProps) {
+  const { label: labelProp, icon = "copy", className, disabled, source, variant } = props;
   const tr = useT();
-  const { label = tr("copy"), icon = "copy", className, disabled, source } = props;
-  const [feedback, setFeedback] = useState<"" | "copied" | "failed">("");
+  const [feedback, setFeedback] = useState("");
+  const label = labelProp ?? tr("copy");
+  const feedbackText =
+    feedback === "Copied" ? tr("copied") : feedback === "Copy failed" ? tr("copyFailed") : feedback;
   const pending = useRef<AbortController | null>(null);
   const timer = useRef<ReturnType<typeof setTimeout>>(undefined);
   useEffect(() => {
@@ -33,6 +39,7 @@ export function CopyButton(props: CopyProps) {
     pending.current = controller;
     clearTimeout(timer.current);
     setFeedback("");
+    timer.current = setTimeout(() => setFeedback("Copying…"), 180);
     let ok = false;
     try {
       if ("text" in props) ok = await copyText(props.text());
@@ -43,24 +50,42 @@ export function CopyButton(props: CopyProps) {
     } catch {
       // The platform can reject a clipboard write even after activation.
     }
-    if (controller.signal.aborted) return;
+    if (controller.signal.aborted) {
+      // A dismissed reply menu can no longer surface a rejected clipboard write.
+      if (!ok) props.onDismissedFailure?.();
+      return;
+    }
+    clearTimeout(timer.current);
     pending.current = null;
-    setFeedback(ok ? "copied" : "failed");
+    setFeedback(ok ? "Copied" : "Copy failed");
     timer.current = setTimeout(() => setFeedback(""), 1500);
   }
 
-  const shown =
-    feedback === "copied" ? tr("copied") : feedback === "failed" ? tr("copyFailed") : label;
+  const busy = feedback === "Copying…";
+  const base = variant === "menu" ? "copy-menu-item" : "copy-btn";
   return (
     <button
       type="button"
-      className={className ? `copy-btn ${className}` : "copy-btn"}
-      aria-label={shown}
-      title={shown}
+      role={props.role}
+      className={className ? `${base} ${className}` : base}
+      data-feedback={feedback || undefined}
+      aria-live="polite"
+      aria-busy={busy || undefined}
+      aria-label={feedbackText || label}
+      title={feedbackText || label}
       disabled={disabled}
       onClick={() => void copy()}
     >
-      <Icon name={!feedback ? icon : feedback === "copied" ? "check" : "alert"} />
+      {busy ? (
+        <Icon name="refresh" className="action-spinning" />
+      ) : feedback ? (
+        <Icon name={feedback === "Copied" ? "check" : "alert"} />
+      ) : variant === "anchor" ? (
+        "#"
+      ) : (
+        <Icon name={icon} />
+      )}
+      {variant === "menu" && <span className="clip">{feedbackText || label}</span>}
     </button>
   );
 }

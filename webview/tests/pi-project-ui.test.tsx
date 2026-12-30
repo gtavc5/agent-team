@@ -120,6 +120,18 @@ it(
         fireEvent.click(app.getByRole("button", { name: "Open session" }));
         return request;
       };
+      await openDialog(() => native.play(requests(dialogs).find((f) => f.method === "select")!));
+      const selection = holdHubReply(hub.sockets.at(-1)!, (f) => f.type === "ui_dialog_resolved");
+      fireEvent.click(app.getByRole("button", { name: "Deny" }));
+      const releaseSelection = await selection;
+      fireEvent.click(app.getByText("Archive", { selector: ".sidebar *", exact: true }));
+      fireEvent.click(app.getByTitle("w2"));
+      expect(app.getByRole("button", { name: "Deny", busy: true })).toBeTruthy();
+      expect(app.getByRole("button", { name: "Allow", busy: false })).toBeTruthy();
+      act(() => releaseSelection());
+      await native.expect({ type: "extension_ui_response", id: "recorded-select", value: "Deny" });
+      fireEvent.click(app.getByText("Archive", { selector: ".sidebar *", exact: true }));
+
       const owner = await openDialog(() =>
         native.play(requests(dialogs).find((f) => f.method === "input")!),
       );

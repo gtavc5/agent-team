@@ -88,17 +88,6 @@ describe("the issues view", () => {
     expect(rows().sort()).toEqual(["F7", "badge", "label"]);
   });
 
-  it("exposes the full tag in the issue list and detail", () => {
-    const longTag = "cross-platform-".repeat(6);
-    const { container } = issuePage(project, [
-      mod("m", { issues: [issue("a", { tags: [longTag] })] }),
-    ]);
-    const tag = container.querySelector<HTMLElement>(".bi-tag")!;
-    expect(tag.title).toBe(longTag);
-    fireEvent.click(tag);
-    expect(within(screen.getByRole("complementary")).getByText(longTag).title).toBe(longTag);
-  });
-
   it("lists readable issues alongside a broken issue file warning", () => {
     const { container } = issuePage();
     expect(rows()).toContain("09-23#12");
@@ -124,19 +113,6 @@ describe("the issues view", () => {
     expect(screen.getByRole("button", { name: "Objectives" }).getAttribute("aria-pressed")).toBe(
       "true",
     );
-  });
-
-  it("steps back with Escape: the search, then the issue, then the page", () => {
-    const { container, onClose } = issuePage();
-    const search = screen.getByPlaceholderText("Search issues…");
-    fireEvent.change(search, { target: { value: "cuda" } });
-    fireEvent.keyDown(search, { key: "Escape" });
-    expect((search as HTMLInputElement).value).toBe("");
-    fireEvent.click(container.querySelector('[data-issue="10-06#1"]')!);
-    fireEvent.keyDown(document.body, { key: "Escape" });
-    expect(container.querySelector(".bp-detail")).toBeNull();
-    fireEvent.keyDown(document.body, { key: "Escape" });
-    expect(onClose).toHaveBeenCalled();
   });
 });
 
@@ -178,26 +154,6 @@ describe("issue filter and link boundaries", () => {
     expect(chip.getAttribute("aria-pressed")).toBe("true");
     fireEvent.click(chip);
     expect(rows()).toEqual(["b"]);
-  });
-
-  it("shows an id that is in two modules once, and says so", () => {
-    const m = [
-      mod("one", { issues: [issue("F7")] }),
-      mod("two", { issues: [issue("F7", { text: "other" })] }),
-    ];
-    const { container } = issuePage(project, m);
-    expect(rows()).toEqual(["F7"]);
-    expect(container.querySelector(".bp-broken")!.textContent).toContain("F7");
-  });
-
-  it("links the issues an issue's text names", () => {
-    const m = [mod("m", { issues: [issue("a", { text: "Same root as b#1." }), issue("b#1")] })];
-    const { container } = issuePage(project, m);
-    fireEvent.click(container.querySelector('[data-issue="a"]')!);
-    fireEvent.click(
-      screen.getByRole("complementary", { name: "Issue a" }).querySelector(".issue-ref")!,
-    );
-    expect(screen.getByRole("complementary", { name: "Issue b#1" })).toBeTruthy();
   });
 });
 

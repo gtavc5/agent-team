@@ -1,5 +1,7 @@
-import { useMedia } from "../ui/useMedia";
+import type { GitInfo, PrInfo } from "../domain/client";
+import { GitBar } from "../workspace/GitBar";
 import { usePanelT } from "../ui/i18n/panels";
+import { useMedia } from "../ui/useMedia";
 import { PHONE } from "../ui/viewportFacts";
 import { ActionMenu } from "../ui/ActionMenu";
 import { Icon, type IconName } from "../ui/Icon";
@@ -52,23 +54,44 @@ function panelButton(item: RailItem, showLabel: boolean) {
 export function Rail({
   items,
   className,
-  compact,
+  git,
+  pr,
 }: {
   items: RailItem[];
   className: "side-rail" | "header-rail";
-  compact?: boolean;
+  git?: GitInfo | null;
+  pr?: PrInfo | null;
 }) {
-  const t = usePanelT();
   const phone = useMedia(PHONE);
+  const t = usePanelT();
   // Unmount the phone menu on rotation, even if its popover was open.
   if (phone !== (className === "header-rail")) return null;
-  const primary = (item: RailItem) => !phone || (!compact && (item.page || item.id === "files"));
+  const changes = phone && git?.branch ? items.find((item) => item.id === "changes") : null;
   return (
-    <nav className={className} aria-label={t("panelsNavLabel")} data-compact={compact || undefined}>
-      {items.filter(primary).map((item) => panelButton(item, false))}
+    <nav className={className} aria-label={t("panelsNavLabel")}>
+      {!phone && items.map((item) => panelButton(item, false))}
+      {changes && git && (
+        <button
+          type="button"
+          className="rail-branch"
+          aria-label={changes.label}
+          aria-description={git.branch ?? undefined}
+          aria-pressed={changes.active}
+          title={changes.label}
+          {...telemetryTarget(changes.telemetry)}
+          onClick={changes.onClick}
+        >
+          <GitBar git={git} pr={null} />
+        </button>
+      )}
       {phone && (
         <ActionMenu label="More panels" triggerClass="rail-btn" listClass="rail-actions">
-          {items.filter((item) => !primary(item)).map((item) => panelButton(item, true))}
+          {items.map((item) => panelButton(item, true))}
+          {(git?.branch || pr) && (
+            <div className="rail-git">
+              <GitBar git={git ?? null} pr={pr ?? null} />
+            </div>
+          )}
         </ActionMenu>
       )}
     </nav>

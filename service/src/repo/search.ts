@@ -33,25 +33,21 @@ async function source(
   clauses: readonly (readonly string[])[],
   excludes: readonly string[],
   signal: AbortSignal,
-  limit = 16,
+  limit: number,
   fallback = false,
 ): Promise<RepoHit[]> {
   // Match any positive term so path+content conjunctions (e.g. "alpha beta" where
   // "alpha" is in the filename and "beta" is in the line) work in any word order.
   const anchors = [...new Set(clauses.flat().filter((t): t is string => !!t))];
   if (anchors.length === 0) return [];
-  const needsLineFilter = excludes.length > 0 || clauses.some((c) => c.length > 1);
   const patternArgs = anchors.flatMap((a) => ["-e", a]);
   const hits: RepoHit[] = [];
-  const perFile = new Map<string, number>();
   const args = fallback
     ? // Match `rg` and `git ls-files --cached --others --exclude-standard`: include
       // untracked non-ignored files (honors .gitignore by default).
       ["grep", "--untracked", "-n", "-I", "-i", "-F", "-z", ...patternArgs, "--"]
     : [
         "--no-config",
-        "--threads",
-        "1",
         "--sort",
         "path",
         "--null",
@@ -59,11 +55,6 @@ async function source(
         "--with-filename",
         "--fixed-strings",
         "--ignore-case",
-        "--max-columns",
-        "400",
-        // Keep upstream count uncapped when post-filtering exclusions/conjunctions so
-        // excluded lines earlier in a file cannot starve valid matches below them.
-        ...(!needsLineFilter ? ["--max-count", "4"] : []),
         ...patternArgs,
         ".",
       ];
@@ -78,21 +69,35 @@ async function source(
   proc.on("error", (e: NodeJS.ErrnoException) => {
     missing = e.code === "ENOENT";
   });
+  // Minified bundles can be a single enormous line. Bound the decoded record
+  // before building lowercase copies, then resume at the next match.
+  const maxRecord = 1_048_576;
+  let skipping = false;
   let buffer = "";
   try {
     for await (const block of proc.stdout.setEncoding("utf8")) {
       buffer += block;
       for (;;) {
-        const nul = buffer.indexOf("\0");
+        const nul = skipping ? -1 : buffer.indexOf("\0");
         const end = buffer.indexOf("\n", nul + 1);
-        if (nul < 0 || end < 0) break;
+        if ((!skipping && nul < 0) || end < 0) {
+          if (skipping || buffer.length > maxRecord) {
+            skipping = true;
+            buffer = "";
+          }
+          break;
+        }
+        if (skipping || end > maxRecord) {
+          skipping = false;
+          buffer = buffer.slice(end + 1);
+          continue;
+        }
         const filePath = buffer.slice(0, nul).replace(/^\.([/\\])/, "");
-        const match = /^(\d+)[:\0](.*)/.exec(buffer.slice(nul + 1, end));
+        const record = buffer.slice(nul + 1, end);
+        const match = /^(\d+)[:\0]/.exec(record);
         buffer = buffer.slice(end + 1);
         if (!match) continue;
-        const lineCount = perFile.get(filePath) ?? 0;
-        if (lineCount >= 4) continue;
-        const fullLine = match[2];
+        const fullLine = record.slice(match[0].length).replace(/\r$/, "");
         const combined = `${filePath}\n${fullLine}`;
         // Evaluate exclusions and conjunctions on the full unclipped line before counting.
         if (excludesMatch(combined, excludes)) continue;
@@ -105,7 +110,6 @@ async function source(
         const hitTerm =
           matchedClause.find((t) => lineLower.includes(t.toLowerCase())) ?? matchedClause[0];
         const at = Math.max(0, lineLower.indexOf(hitTerm.toLowerCase()));
-        perFile.set(filePath, lineCount + 1);
         hits.push({
           kind: "code",
           path: filePath,
@@ -114,7 +118,6 @@ async function source(
         });
         if (hits.length >= limit) return hits;
       }
-      if (buffer.length > 1_048_576) break;
     }
   } finally {
     if (proc.exitCode === null && proc.pid) proc.kill();
@@ -124,11 +127,51 @@ async function source(
     : hits;
 }
 
+async function matchingPaths(
+  cwd: string,
+  parsed: ParsedSearchQuery,
+  signal: AbortSignal,
+  limit: number,
+): Promise<string[]> {
+  const proc = spawn(
+    "git",
+    ["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--deduplicate"],
+    { cwd, signal, timeout: 3000, ...hiddenConsoleOptions, stdio: ["ignore", "pipe", "ignore"] },
+  );
+  proc.on("error", () => {});
+  const hits: { path: string; score: number }[] = [];
+  const compare = (a: (typeof hits)[number], b: (typeof hits)[number]) =>
+    b.score - a.score || a.path.length - b.path.length || a.path.localeCompare(b.path);
+  // Rank before trimming so later best matches can displace earlier paths.
+  const trim = () => {
+    hits.sort(compare);
+    if (hits.length > limit) hits.length = limit;
+  };
+  let tail = "";
+  try {
+    for await (const block of proc.stdout.setEncoding("utf8")) {
+      const paths = (tail + block).split("\0");
+      tail = paths.pop()!;
+      for (const path of paths) {
+        if (!path || excludesMatch(path, parsed.excludes)) continue;
+        const score = scoreFileClauses(path, parsed.clauses);
+        if (score < 0) continue;
+        hits.push({ path, score });
+        if (hits.length >= 2 * limit) trim();
+      }
+    }
+  } finally {
+    if (proc.exitCode === null && proc.pid) proc.kill();
+  }
+  trim();
+  return hits.map((hit) => hit.path);
+}
+
 export async function repoHits(
   cwd: string,
   parsed: ParsedSearchQuery,
   signal: AbortSignal,
-  limit = 16,
+  limit: number,
 ): Promise<RepoHit[]> {
   const lineMatch =
     parsed.clauses.length === 1 && parsed.clauses[0].length === 1
@@ -139,26 +182,7 @@ export async function repoHits(
     .filter((c) => c.length > 0);
   if (codeClauses.length === 0) return [];
   const [files, code] = await Promise.all([
-    exec("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard"], {
-      cwd,
-      signal,
-      timeout: 3000,
-      maxBuffer: 16 * 1024 * 1024,
-      ...hiddenConsoleOptions,
-    })
-      .then(({ stdout }) =>
-        stdout
-          .split("\0")
-          .flatMap((p) => {
-            if (!p || excludesMatch(p, parsed.excludes)) return [];
-            const score = scoreFileClauses(p, parsed.clauses);
-            return score >= 0 ? [{ path: p, score }] : [];
-          })
-          .sort((a, b) => b.score - a.score || a.path.length - b.path.length)
-          .slice(0, limit)
-          .map((item) => item.path),
-      )
-      .catch(() => []),
+    matchingPaths(cwd, parsed, signal, limit).catch(() => []),
     source(cwd, codeClauses, parsed.excludes, signal, limit).catch(() => []),
   ]);
   return [

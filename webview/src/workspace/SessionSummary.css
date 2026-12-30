@@ -1,0 +1,6 @@
+.session-summary {
+  display: block;
+  font-size: var(--fs-meta);
+  line-height: 1.4;
+  color: var(--text-muted);
+}

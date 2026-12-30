@@ -10,11 +10,6 @@ export interface ParsedSearchQuery {
   authors: string[];
 }
 
-type QueryToken =
-  | { kind: "term"; text: string; quoted: boolean }
-  | { kind: "exclude"; text: string }
-  | { kind: "author"; text: string };
-
 function normalizeQuotes(text: string) {
   return text.replace(/[“”＂]/g, '"').replace(/[‘’]/g, "'");
 }
@@ -31,33 +26,25 @@ function normalizeSearchQuery(text: string) {
 // - "quoted phrase" -> literal positive term
 // - unquoted uppercase OR / AND between positive terms -> disjunction / conjunction
 export function parseSearchQuery(query: string, { dictation = true } = {}): ParsedSearchQuery {
-  const raw = [
-    ...(dictation ? normalizeSearchQuery(query) : query).matchAll(
-      /from:"([^"]+)"|from:(\S+)|-"([^"]+)"|-([^\s"-]\S*)|"([^"]+)"|(\S+)/gi,
-    ),
-  ];
-  const tokens: QueryToken[] = [];
-  for (const m of raw) {
-    if (m[1] !== undefined || m[2] !== undefined) {
-      const text = (m[1] ?? m[2]).trim();
-      if (text) tokens.push({ kind: "author", text });
-    } else if (m[3] !== undefined || m[4] !== undefined) {
-      const text = (m[3] ?? m[4]).trim();
-      if (text) tokens.push({ kind: "exclude", text });
-    } else if (m[5] !== undefined) {
-      tokens.push({ kind: "term", text: m[5], quoted: true });
-    } else if (m[6] !== undefined) {
-      tokens.push({ kind: "term", text: m[6], quoted: false });
-    }
-  }
   const excludes: string[] = [];
   const authors: string[] = [];
   const terms: ParsedTerm[] = [];
-  for (const tok of tokens) {
-    if (tok.kind === "exclude") excludes.push(tok.text);
-    else if (tok.kind === "author") authors.push(tok.text);
-    else terms.push({ text: tok.text, quoted: tok.quoted });
+  const source = dictation ? normalizeSearchQuery(query) : query;
+  const pattern = /from:"([^"]+)"|from:(\S+)|-"([^"]+)"|-([^\s"-]\S*)|"([^"]+)"|(\S+)/gi;
+  for (const match of source.matchAll(pattern)) {
+    const author = match[1] ?? match[2];
+    const exclude = match[3] ?? match[4];
+    if (author !== undefined) {
+      const text = author.trim();
+      if (text) authors.push(text);
+    } else if (exclude !== undefined) {
+      const text = exclude.trim();
+      if (text) excludes.push(text);
+    } else {
+      terms.push({ text: match[5] ?? match[6], quoted: match[5] !== undefined });
+    }
   }
+
   // A lone -term with no positive terms or author filter (e.g. searching "-Wall")
   // has nothing to exclude from, so search for it literally.
   if (terms.length === 0 && authors.length === 0 && excludes.length > 0) {
@@ -69,23 +56,17 @@ export function parseSearchQuery(query: string, { dictation = true } = {}): Pars
       authors: [],
     };
   }
-  if (terms.length === 0) return { clauses: [], richClauses: [], excludes, authors };
-
-  const isUnquotedOr = (t: ParsedTerm) => !t.quoted && t.text === "OR";
-  const isUnquotedAnd = (t: ParsedTerm) => !t.quoted && t.text === "AND";
-  const isOperator = (t: ParsedTerm) => isUnquotedOr(t) || isUnquotedAnd(t);
-
+  const isOperator = (t: ParsedTerm) => !t.quoted && (t.text === "OR" || t.text === "AND");
   const richClauses: ParsedTerm[][] = [];
   let current: ParsedTerm[] = [];
-  for (let i = 0; i < terms.length; i++) {
-    const token = terms[i];
+  for (const [i, token] of terms.entries()) {
     const next = terms[i + 1];
-    if (isUnquotedOr(token) && current.length > 0 && next && !isOperator(next)) {
-      richClauses.push(current);
-      current = [];
-    } else if (isUnquotedAnd(token) && current.length > 0 && next && !isOperator(next)) {
-      // Explicit AND is equivalent to space; do not treat it as a literal word.
-      continue;
+    if (isOperator(token) && current.length && next && !isOperator(next)) {
+      // AND acts like whitespace. Only OR starts a new clause.
+      if (token.text === "OR") {
+        richClauses.push(current);
+        current = [];
+      }
     } else {
       current.push(token);
     }

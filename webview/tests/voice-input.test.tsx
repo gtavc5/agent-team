@@ -36,13 +36,13 @@ it.each(["qwen", "gemini"] as const)(
       { initialProps: "a" },
     );
     act(() => result.current.start());
-    expect(result.current.error).toMatch(/#.*Voice/);
+    expect(result.current.error).toContain("Sidebar → Voice");
     expect(result.current.pending).toBe(false);
     expect(result.current.canRetry).toBe(false);
     rerender("b");
     expect(result.current.error).toBeNull();
     rerender("a");
-    expect(result.current.error).toMatch(/#.*Voice/);
+    expect(result.current.error).toContain("Sidebar → Voice");
     act(() => result.current.dismissError());
     expect(result.current.error).toBeNull();
   },

@@ -1,8 +1,6 @@
-import { useLocaleOverride, setLocaleOverride } from "../ui/i18n/core";
-import { tWorkspace, useWorkspaceT } from "../ui/i18n/workspace";
-import { t } from "../ui/i18n/chat";
-import { Toast } from "../ui/Toast";
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { useLocaleOverride, setLocaleOverride } from "../ui/i18n/core";
+import { useWorkspaceT } from "../ui/i18n/workspace";
 import type { SystemStatus } from "../domain/client";
 import { formatBytes } from "../ui/format";
 import { Icon } from "../ui/Icon";
@@ -13,6 +11,7 @@ import { Appearance } from "./Appearance";
 import { SidebarDisclosure } from "./SidebarDisclosure";
 import { quotaTone } from "./quota";
 import { usePush } from "./usePush";
+import { FeedbackButton, type ActionStatus } from "./FeedbackButton";
 
 const STATUS_COLORS = { danger: "var(--error)", warn: "var(--warning)", normal: "var(--accent)" };
 
@@ -41,15 +40,14 @@ function StatusBar({ label, pct, extra }: { label: string; pct: number; extra?: 
 }
 
 export function SystemStatusPanel({ status }: { status: SystemStatus }) {
-  const tr = useWorkspaceT();
   const memPct = Math.round((status.memUsed / status.memTotal) * 100);
 
   return (
     <div className="system-status-panel">
       <div className="system-status-grid">
-        <StatusBar label={tr("cpuLabel")} pct={status.cpuUsage} />
+        <StatusBar label="CPU" pct={status.cpuUsage} />
         <StatusBar
-          label={tr("memLabel")}
+          label="Mem"
           pct={memPct}
           extra={`${formatBytes(status.memUsed)} / ${formatBytes(status.memTotal)}`}
         />
@@ -58,28 +56,10 @@ export function SystemStatusPanel({ status }: { status: SystemStatus }) {
   );
 }
 
-const SNAPSHOT_FEEDBACK = {
-  saving: "savingSnapshot",
-  saved: "savedSnapshot",
-  error: "failedSnapshot",
-} as const;
-
-type SnapshotState = { phase: "idle" | "saving-dismissed" | keyof typeof SNAPSHOT_FEEDBACK };
-
-function visibleDebugStatus(snapshot: SnapshotState, push: ReturnType<typeof usePush>["status"]) {
-  const { phase } = snapshot;
-  if (phase !== "idle" && phase !== "saving-dismissed") {
-    return { source: "snapshot", text: tWorkspace(SNAPSHOT_FEEDBACK[phase]), tone: phase } as const;
-  }
-  return push && ({ source: "push", ...push } as const);
-}
-
 export function SidebarDebug({
   connected,
   sidebarOpen,
   systemStatus,
-  onCreate,
-  onCreateProject,
   onUsage,
   onReplayDemo,
   onDebugSnapshot,
@@ -88,39 +68,23 @@ export function SidebarDebug({
   connected: boolean;
   sidebarOpen: boolean;
   systemStatus: SystemStatus | null;
-  onCreate: () => void;
-  onCreateProject?: () => void;
   onUsage: () => void;
   onReplayDemo: () => void;
-  onDebugSnapshot: () => void | Promise<unknown>;
+  onDebugSnapshot: (localFeedback: () => boolean) => void | Promise<unknown>;
   children: ReactNode;
 }) {
   const tr = useWorkspaceT();
   const push = usePush(connected);
-  const debug = new URLSearchParams(window.location.search).get("debug") === "1";
   const localeOverride = useLocaleOverride();
+  const debug = new URLSearchParams(window.location.search).get("debug") === "1";
   const [debugOpen, setDebugOpen] = useState(debug);
   const [health, setHealth] = useState<"unknown" | "healthy" | "unhealthy">("unknown");
-  const [snapshot, setSnapshot] = useState<SnapshotState>({ phase: "idle" });
-  const snapshotUpload = useRef<symbol | null>(null);
+  const [snapshot, setSnapshot] = useState<ActionStatus>();
+  const [saving, setSaving] = useState(false);
   const debugId = useId();
   const debugTrigger = useRef<HTMLButtonElement>(null);
   const debugStrip = useRef<HTMLDivElement>(null);
   const previousSidebarOpen = useRef(sidebarOpen);
-  useEffect(
-    () => () => {
-      snapshotUpload.current = null;
-    },
-    [],
-  );
-  useEffect(() => {
-    if (snapshot.phase !== "saved" && snapshot.phase !== "error") return;
-    const timer = setTimeout(
-      () => setSnapshot((current) => (current === snapshot ? { phase: "idle" } : current)),
-      snapshot.phase === "error" ? 5000 : 3000,
-    );
-    return () => clearTimeout(timer);
-  }, [snapshot]);
   useEffect(() => {
     setHealth("unknown");
     if (!connected) return;
@@ -178,92 +142,62 @@ export function SidebarDebug({
     };
   }, [debugOpen]);
 
-  const dismissSnapshotStatus = () => {
-    // A push action takes over the feedback, not the in-flight upload guard.
-    setSnapshot(({ phase }) => ({
-      phase: phase === "saving" || phase === "saving-dismissed" ? "saving-dismissed" : "idle",
-    }));
-  };
-  const saveSnapshot = () => {
-    if (snapshotUpload.current) return;
-    // Guard synchronously, before the button's disabled state can render.
-    const upload = (snapshotUpload.current = Symbol());
-    push.clearStatus();
-    setSnapshot({ phase: "saving" });
-    let pending: Promise<unknown>;
+  async function saveSnapshot() {
+    if (saving) return;
+    setSaving(true);
+    setSnapshot({ text: "Saving snapshot…" });
+    const localFeedback = () => !!debugStrip.current?.classList.contains("open");
     try {
-      pending = Promise.resolve(onDebugSnapshot());
-    } catch (err) {
-      pending = Promise.reject(err instanceof Error ? err : new Error(String(err)));
+      const path = await onDebugSnapshot(localFeedback);
+      setSnapshot({
+        text: "Snapshot saved",
+        tone: "saved",
+        detail: typeof path === "string" ? path : undefined,
+      });
+    } catch (e) {
+      setSnapshot({
+        text: "Snapshot failed",
+        tone: "error",
+        detail: e instanceof Error ? e.message : String(e),
+      });
+    } finally {
+      setSaving(false);
     }
-    const settle = (phase: "saved" | "error") => {
-      if (snapshotUpload.current !== upload) return;
-      snapshotUpload.current = null;
-      setSnapshot((current) => ({ phase: current.phase === "saving" ? phase : "idle" }));
-    };
-    // Rejection must not close the strip; inline status and App toast surface it.
-    void pending.then(
-      () => settle("saved"),
-      () => settle("error"),
-    );
-  };
+  }
   const toggleDebug = () => setDebugOpen((v) => !v);
   const diagnosticsState = !connected ? "offline" : health === "unhealthy" ? "unhealthy" : null;
   const triggerAbnormal = diagnosticsState !== null && !debugOpen;
   const triggerLabel = triggerAbnormal
-    ? tr("debugToolsStatus", { state: tr(diagnosticsState) })
-    : tr("debugTools");
+    ? `Debug tools (service diagnostics ${diagnosticsState})`
+    : "Debug tools";
   const diagnosticsLabel = diagnosticsState
-    ? tr("diagnosticsStatus", { state: tr(diagnosticsState) })
-    : tr("serviceDiagnostics");
-  const snapshotBusy = snapshot.phase === "saving" || snapshot.phase === "saving-dismissed";
-  const status = visibleDebugStatus(snapshot, push.status);
+    ? `Service diagnostics (${diagnosticsState})`
+    : "Service diagnostics";
   return (
     <>
       <div className="sidebar-header">
         <div className="sidebar-actions">
-          <button
-            type="button"
+          <FeedbackButton
+            icon="bell"
+            label="Notifications"
             className="sidebar-push"
-            aria-label={tr("notifications")}
-            aria-pressed={push.subscribed}
-            aria-disabled={push.unavailable || push.busy}
-            title={push.hint}
-            onClick={() => {
-              if (push.busy) return;
-              dismissSnapshotStatus();
-              void push.toggle().then((explain) => {
-                if (explain) setDebugOpen(true);
-              });
-            }}
-          >
-            <Icon name="bell" />
-          </button>
+            hint={push.hint}
+            pressed={push.subscribed}
+            busy={push.busy}
+            disabled={push.unavailable}
+            status={push.status}
+            visible={sidebarOpen}
+            onRun={() => void push.toggle()}
+          />
           {window.yaatTheme && (
             <Appearance controller={window.yaatTheme} sidebarOpen={sidebarOpen} />
           )}
+          <VoiceSettings sidebarOpen={sidebarOpen} />
+          <BrowserBridgeStatus connected={connected} sidebarOpen={sidebarOpen} />
           <button
             type="button"
-            aria-label={tr("newSession")}
-            title={tr("newSession")}
-            onClick={() => onCreate()}
-          >
-            <Icon name="plus" />
-          </button>
-          {onCreateProject && (
-            <button
-              type="button"
-              aria-label={tr("newProject")}
-              title={tr("newProject")}
-              onClick={onCreateProject}
-            >
-              <Icon name="newProject" />
-            </button>
-          )}
-          <button
-            type="button"
-            title={tr("openUsage")}
-            aria-label={tr("openUsage")}
+            title="Usage"
+            aria-label="Usage"
             aria-haspopup="dialog"
             onClick={onUsage}
           >
@@ -292,7 +226,7 @@ export function SidebarDebug({
         className="sidebar-debug-strip"
         open={debugOpen}
         role="group"
-        aria-label={tr("debugTools")}
+        aria-label="Debug tools"
       >
         <select
           className="sidebar-language"
@@ -311,21 +245,17 @@ export function SidebarDebug({
           </option>
         </select>
         <Previews sidebarOpen={sidebarOpen} />
-        <VoiceSettings sidebarOpen={sidebarOpen} />
-        <BrowserBridgeStatus connected={connected} sidebarOpen={sidebarOpen} />
-        <button
-          type="button"
+        <FeedbackButton
+          icon="testPush"
+          label="Send test push"
           className="sidebar-debug-action sidebar-debug-test"
-          aria-label={tr("sendTestPush")}
-          title={tr("sendTestPush")}
-          disabled={!connected || push.testing}
-          onClick={() => {
-            dismissSnapshotStatus();
-            void push.testPush();
-          }}
-        >
-          <Icon name="testPush" />
-        </button>
+          busy={push.testing}
+          status={push.testStatus}
+          disabled={!connected}
+          hint={connected ? "Send test push" : "Push service offline"}
+          visible={sidebarOpen && debugOpen}
+          onRun={() => void push.testPush()}
+        />
         <a
           className="sidebar-debug-action"
           href="api/diagnostics?format=text"
@@ -340,44 +270,23 @@ export function SidebarDebug({
         <button
           type="button"
           className="sidebar-debug-action"
-          aria-label={tr("replayDemoTitle")}
-          title={tr("replayDemoTitle")}
+          aria-label="Replay demo"
+          title="Replay demo"
           onClick={onReplayDemo}
         >
           <Icon name="play" />
         </button>
-        <button
-          type="button"
+        <FeedbackButton
+          icon="camera"
+          label="Capture debug snapshot"
           className="sidebar-debug-action"
-          aria-label={tr("saveDebugSnapshotTitle")}
-          aria-busy={snapshotBusy}
-          title={
-            snapshotBusy ? t("snapshotSaving") : `${tr("saveDebugSnapshotTitle")} (Alt+Shift+S)`
-          }
-          aria-keyshortcuts="Alt+Shift+S"
-          disabled={snapshotBusy}
-          onMouseDown={(e) => e.preventDefault()}
-          onClick={saveSnapshot}
-        >
-          <Icon name="camera" />
-        </button>
-        {status && (
-          <div
-            className="sidebar-debug-status"
-            key={status.source}
-            role="status"
-            title={status.source === "push" ? status.text : undefined}
-            aria-live={status.source === "snapshot" ? "polite" : undefined}
-          >
-            <Toast
-              role="presentation"
-              title={status.text}
-              tone={
-                status.tone === "saved" ? "success" : status.tone === "error" ? "error" : "info"
-              }
-            />
-          </div>
-        )}
+          shortcut="Alt+Shift+S"
+          hint="Capture debug snapshot (Alt+Shift+S)"
+          busy={saving}
+          status={snapshot}
+          visible={sidebarOpen && debugOpen}
+          onRun={() => void saveSnapshot()}
+        />
       </SidebarDisclosure>
       {children}
       {systemStatus && (

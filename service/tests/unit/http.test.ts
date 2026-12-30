@@ -7,6 +7,7 @@ import { afterAll, beforeAll, expect, it, onTestFinished } from "vitest";
 import { resolveFilePath } from "../../src/repo/files";
 import { Auth } from "../../src/server/auth";
 import { HttpHandler } from "../../src/server/http";
+import { recordUsage } from "../../src/usage/ledger";
 import {
   closeLoopback,
   listenOnLoopback,
@@ -53,6 +54,38 @@ afterAll(async () => {
 
 it("returns 401 instead of a login redirect for an unauthenticated raw preview", async () => {
   expect((await request("/api/file/raw?ws=w1&path=preview.png")).status).toBe(401);
+});
+
+it("serves explicit usage windows longer than 90 days with an exclusive end", async () => {
+  const since = Date.UTC(2025, 0, 1, 13);
+  const until = Date.UTC(2025, 6, 1, 13);
+  for (const timestamp of [since - 1, since, until - 1, until]) {
+    recordUsage(base, {
+      id: String(timestamp),
+      source: "pi",
+      unit: "inference",
+      sessionId: "usage-range-test",
+      timestamp,
+      model: "example",
+      input: 1,
+      cacheRead: 0,
+      cacheWrite: 0,
+      output: 0,
+      price: { kind: "unpriced", usd: null },
+    });
+  }
+  const response = await authenticated(`/api/usage/overview?since=${since}&until=${until}`);
+  expect(response.status).toBe(200);
+  expect(JSON.parse(response.body.toString())).toMatchObject({
+    since,
+    until,
+    count: 2,
+    input: 2,
+    trend: [
+      { day: "2025-01-01", input: 1 },
+      { day: "2025-07-01", input: 1 },
+    ],
+  });
 });
 
 it("redirects a nested upload to the login page under the proxy mount", async () => {

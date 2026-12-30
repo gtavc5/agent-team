@@ -2,6 +2,8 @@ import { writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { join } from "node:path";
 import { afterEach, expect, it, onTestFinished, vi } from "vitest";
+import { createBridgeServer } from "../../../scripts/browser-bridge.mjs";
+import { BrowserBridgeController } from "../../src/server/browser-bridge";
 import { Server } from "../../src/server/server";
 import { listenOnLoopback } from "./helpers/http-test-scenarios";
 import { startSeededServer } from "./helpers/seeded-server";
@@ -34,6 +36,42 @@ port = ${port}
     bindError: { code: "EADDRINUSE" },
   });
 });
+
+it.each([
+  ["edge", "edge://inspect/#remote-debugging"],
+  ["chrome", "chrome://inspect/#remote-debugging"],
+  [undefined, "chrome://inspect/#remote-debugging or edge://inspect/#remote-debugging"],
+] as const)(
+  "projects remote-debugging guidance from the client status (%s)",
+  async (browser, url) => {
+    const dir = testDirectory("bridge-status-");
+    const client = createBridgeServer({
+      userDataDir: dir,
+      browser,
+      socketPath: join(dir, "tabs.sock"),
+    });
+    onTestFinished(() => client.close());
+    const port = await client.listen();
+    const controller = new BrowserBridgeController({
+      port: 0,
+      http_endpoint: `http://127.0.0.1:${port}`,
+    });
+    onTestFinished(() => controller.close());
+    await controller.start();
+    const { state, browser: projected, detail } = await controller.status();
+    expect(state).toBe("waiting_for_chrome");
+    expect(projected).toBe(browser);
+    expect(detail).toBe(`Enable remote debugging at ${url}.`);
+    if (!browser) {
+      const reply = await fetch(`${controller.sessionEnv().YAAT_BROWSER_BRIDGE_URL}/yaat/rpc`, {
+        method: "POST",
+        headers: { origin: "https://example.test" },
+        body: JSON.stringify({ op: "bg.click", params: { targetId: "page", selector: "button" } }),
+      });
+      expect(reply.status).toBe(403);
+    }
+  },
+);
 
 it("refuses starting without [auth] on non-loopback hosts and keeps [auth] active on hot-reload", async () => {
   const noAuthBase = testDirectory("no-auth-bind-");

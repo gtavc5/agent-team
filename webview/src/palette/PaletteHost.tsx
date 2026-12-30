@@ -18,19 +18,20 @@ export function PaletteHost(
   const tr = usePaletteT();
   const [picker, setPicker] = useState<Picker>();
   // Keep the modal and the first keystrokes while the search chunk loads.
-  const [initial, setInitial] = useState({
+  const [initial, setInitial] = useState(() => ({
+    openedAt: performance.now(),
     text: "",
     move: 0,
     enter: false,
     focused: false,
     composing: false,
     compositionEnd: -Infinity,
-  });
+  }));
   function beginComposition() {
     setInitial((prev) => ({ ...prev, composing: true, enter: false, move: 0 }));
   }
   function commit(text: string, compositionEnd = initial.compositionEnd) {
-    const quick = props.focusSearch ? matchQuickPrefix(text) : null;
+    const quick = props.focusSearch && !props.initialScope ? matchQuickPrefix(text) : null;
     setPicker(quick?.kind === "picker" ? quick.picker : undefined);
     setInitial((prev) => ({
       ...prev,
@@ -59,7 +60,7 @@ export function PaletteHost(
             <Icon name="search" />
             <input
               data-dialog-focus
-              placeholder={tr("sessionsFilesCode")}
+              placeholder={props.initialScope ? "Search messages…" : tr("sessionsFilesCode")}
               role="combobox"
               aria-expanded="false"
               aria-busy="true"

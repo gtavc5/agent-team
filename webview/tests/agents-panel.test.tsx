@@ -3,6 +3,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { fireEvent, within } from "@testing-library/react";
 import type { AgentInfo, ModelOption, Objective, Project, Workspace } from "../src/domain/client";
 import { renderAgents } from "./helpers/agentsPanel";
+import { AgentsPanel } from "../src/panels/AgentsPanel";
 import { agent as makeAgent } from "./helpers/fixtures";
 import panelFixture from "./fixtures/agents-panel-sessions.json";
 import { receive } from "./helpers/stateTestKit";
@@ -76,12 +77,42 @@ it("shows decisions on folded running workers, separates review and never report
   expect(busy.getByText("Quick")).toBeTruthy();
   expect(busy.getByLabelText("Time remaining").textContent).toMatch(/s left/);
   expect(busy.getByRole("link").textContent).toContain("#42");
-  expect(busy.getByText("no checks")).toBeTruthy();
+  expect(busy.getByText("Checks unavailable")).toBeTruthy();
   fireEvent.click(busy.getByRole("button", { name: "Open & answer" }));
   expect(actions.onOpen).toHaveBeenCalledWith(working.id);
   const review = within(within(container).getByRole("region", { name: idle.name }));
   expect(review.getByText("Your review")).toBeTruthy();
   expect(review.queryByRole("link")).toBeNull();
+});
+
+it("offers Set as default only on eligible standby agents in a Chat", () => {
+  const primary = agent("Laffey");
+  const standby = agent("Ayanami", { isDefault: false });
+  const chat = ws("Chat", { agents: [primary, standby] });
+  const { container, rerender, actions } = renderAgents([chat]);
+  const panel = within(container);
+  const show = (session: Workspace, owner?: Project) =>
+    rerender(
+      <AgentsPanel
+        sessions={[session]}
+        project={owner}
+        activeWsId={session.id}
+        connected
+        models={[]}
+        actions={actions}
+      />,
+    );
+  const selectDefault = () => panel.queryByText("Set as default", { selector: "button" });
+  expect(selectDefault()?.closest('[role="group"]')?.getAttribute("aria-label")).toBe(
+    "Actions for Ayanami",
+  );
+  expect(panel.queryByRole("img", { name: /^Primary Lead/ })).toBeNull();
+  show({ ...chat, agents: [standby] });
+  expect(selectDefault()).toBeNull();
+  show({ ...chat, archivedAt: NOW });
+  expect(selectDefault()).toBeNull();
+  show(chat, { ...project, status: "sealed" });
+  expect(selectDefault()).toBeNull();
 });
 
 describe("the agents panel in the app", () => {
@@ -95,6 +126,48 @@ describe("the agents panel in the app", () => {
     return app;
   };
   const card = () => sessionCard("modules");
+  it("moves the primary Lead mark on live default updates without renaming either agent", async () => {
+    const primary = agent("Laffey");
+    const standby = agent("Ayanami", { isDefault: false });
+    const session = { ...lead, agents: [primary, standby] };
+    const app = bootProjectApp([session], [project], session.id);
+    await openAgents();
+    const panel = within(sessionCard(session.name));
+    const label = "Primary Lead — receives worker reports and project messages";
+    const checkMark = (name: string) => {
+      const mark = panel.getByRole("img", { name: label });
+      expect(mark.title).toBe(label);
+      expect(mark.previousElementSibling?.textContent).toBe(name);
+    };
+    checkMark(primary.name);
+    fireEvent.click(panel.getByRole("button", { name: /^Unfold / }));
+    checkMark(primary.name);
+    const actions = (name: string) =>
+      panel.getByLabelText(`Actions for ${name}`, { selector: "[popover]" });
+    const setPrimary = { selector: "button" };
+    const actionName = "Set as primary Lead";
+    expect(within(actions(primary.name)).queryByText(actionName, setPrimary)).toBeNull();
+    const standbyActions = actions(standby.name);
+    // jsdom has no native popover API.
+    standbyActions.hidePopover = vi.fn();
+    fireEvent.click(within(standbyActions).getByText(actionName, setPrimary));
+    expect(app.sock.frames("set_default_agent")).toEqual([
+      { type: "set_default_agent", workspaceId: session.id, agentId: standby.id },
+    ]);
+    checkMark(primary.name);
+    for (const agent of [
+      { ...primary, isDefault: false },
+      { ...standby, isDefault: true },
+    ]) {
+      app.recv({ type: "agent_updated", workspaceId: session.id, agent });
+    }
+    checkMark(standby.name);
+    expect(panel.getByText(primary.name, { exact: true })).toBeTruthy();
+    expect(panel.getByText(standby.name, { exact: true })).toBeTruthy();
+    expect(within(actions(primary.name)).getByText(actionName, setPrimary)).toBeTruthy();
+    expect(within(actions(standby.name)).queryByText(actionName, setPrimary)).toBeNull();
+    app.unmount();
+  });
   it("shows a Codex goal live via agent_updated and matches a fresh snapshot", async () => {
     const initial = agent("codex", { model: "gpt-6-astra", goal: null });
     const active = { ...initial, goal: "Ship Slice 1" };

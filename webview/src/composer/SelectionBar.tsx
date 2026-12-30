@@ -3,6 +3,7 @@ import { AgentAvatar } from "../workspace/avatar";
 import { clipAsidePreview, type AgentInfo, type Workspace } from "../domain/client";
 import type { ComposerDraftStore, ComposerDraftTarget } from "./draftStore";
 import { trackRegion } from "./regionCapture";
+import { SendAvatar } from "./SendAvatar";
 import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Icon } from "../ui/Icon";
@@ -212,6 +213,7 @@ function BoxCaptureOverlay({
 
 interface SelectionRouting {
   recipient: AgentInfo | null;
+  suggestion?: AgentInfo;
   workspace: Workspace;
   asides: Workspace[];
   draftTarget: ComposerDraftTarget;
@@ -221,6 +223,7 @@ interface SelectionRouting {
 
 function TrayFooter({
   recipient,
+  suggestion,
   workspace,
   asides,
   draftTarget,
@@ -232,13 +235,17 @@ function TrayFooter({
   const [menu, setMenu] = useState<"recipient" | "room" | null>(null);
   const { text, note, asideScope } = store.getSnapshot();
   const choose = (agent: AgentInfo) => {
-    const token = "@" + agent.name;
-    const replace = (value: string, match: { start: number; end: number }) =>
-      value.slice(0, match.start) + token + value.slice(match.end);
-    const match = agentMentions(text, workspace.agents)[0];
-    const spoken = agentMentions(note, workspace.agents)[0];
-    if (!match && spoken) store.setNote(draftTarget.key, replace(note, spoken));
-    else store.replaceComposerText(draftTarget, match ? replace(text, match) : token + " " + text);
+    const matches = agentMentions(`${text}\n\n${note}`, workspace.agents);
+    const split = text.length + 2;
+    let written = text;
+    let spoken = note;
+    for (const { start, end } of matches.reverse()) {
+      if (start < split) written = written.slice(0, start) + "@" + agent.name + written.slice(end);
+      else spoken = spoken.slice(0, start - split) + "@" + agent.name + spoken.slice(end - split);
+    }
+    if (written !== text) store.replaceComposerText(draftTarget, written);
+    if (spoken !== note) store.setNote(draftTarget.key, spoken);
+    store.setRecipient(draftTarget, matches.length ? null : agent.id);
     setMenu(null);
   };
   const anchor =
@@ -319,6 +326,19 @@ function TrayFooter({
             <Icon name="chevronDown" className="pick-tray-caret" />
           </button>
         )}
+        {suggestion && (
+          <button
+            type="button"
+            className="recipient-chip ghost"
+            aria-label={`Switch to ${suggestion.name}`}
+            title={`Switch to ${suggestion.name}`}
+            onClick={() => choose(suggestion)}
+          >
+            <Icon name="arrowLeft" />
+            <AgentAvatar agent={suggestion} size={18} inline />
+            <span className="clip">{suggestion.name}</span>
+          </button>
+        )}
         <button
           type="button"
           className="pick-btn-attach"
@@ -342,6 +362,7 @@ export function SelectionBar({
   activeIntent,
   onSelectIntent,
   boxArmed,
+  typing,
   onToggleBox,
   onCaptureBox,
   editingPick,
@@ -361,7 +382,9 @@ export function SelectionBar({
   onJump,
   onClear,
   onExit,
+  onType,
   onSendNow,
+  pendingBox,
   canSend,
   targetBusy,
   voice,
@@ -373,6 +396,7 @@ export function SelectionBar({
   activeIntent: Intent;
   onSelectIntent: (intent: Intent) => void;
   boxArmed: boolean;
+  typing: boolean;
   onToggleBox: () => void;
   onCaptureBox: (box: ViewportRect) => void | Promise<void>;
   editingPick: PickItem | null;
@@ -392,7 +416,9 @@ export function SelectionBar({
   onJump: (pick: PickItem) => void;
   onClear: () => void;
   onExit: () => void;
+  onType: () => void;
   onSendNow: () => void;
+  pendingBox: boolean;
   canSend: boolean;
   targetBusy?: boolean;
   voice: VoiceRecorderController;
@@ -402,58 +428,62 @@ export function SelectionBar({
 }) {
   const shellRef = useRef<HTMLDivElement>(null);
   const [dragOffset, setDragOffset] = useState({ x: 0, y: 0 });
-  const [dockBottom, setDockBottom] = useState<number | null>(null);
+  const { store } = routing;
+  const slot = useCallback(
+    () =>
+      store.textareaRef.current?.closest(".input-area")?.querySelector<HTMLElement>(".pick-slot"),
+    [store],
+  );
+  const clampOffset = useCallback(
+    (x: number, y: number) => {
+      const base = slot()?.getBoundingClientRect();
+      const shell = shellRef.current;
+      if (!base || !shell) return { x, y };
+      const vv = window.visualViewport;
+      const width = Math.max(
+        ...Array.from(shell.children, (el) => el.getBoundingClientRect().width),
+      );
+      const left = base.left + (base.width - width) / 2;
+      const top = base.bottom - 11 - shell.offsetHeight;
+      const minX = (vv?.offsetLeft ?? 0) + 8 - left;
+      const maxX = (vv?.offsetLeft ?? 0) + (vv?.width || innerWidth) - 8 - left - width;
+      const header = document.querySelector(".chat-header")?.getBoundingClientRect();
+      const minY = (header?.bottom ?? vv?.offsetTop ?? 0) + 8 - top;
+      return {
+        x: Math.round(Math.max(Math.min(0, minX), Math.min(Math.max(0, maxX), x))),
+        y: Math.round(Math.min(0, Math.max(minY, y))),
+      };
+    },
+    [slot],
+  );
 
-  const clampOffset = useCallback((x: number, y: number, currentBottom: number | null) => {
-    const vv = window.visualViewport;
-    const vw = vv?.width || window.innerWidth || 390;
-    const vh = vv?.height || window.innerHeight || 844;
-    const vvTop = vv?.offsetTop || 0;
-    const maxDx = Math.max(0, (vw - (shellRef.current?.offsetWidth ?? 0)) / 2 - 8);
-    const nextX = Math.max(-maxDx, Math.min(maxDx, x));
-    const headerRect = document.querySelector(".chat-header")?.getBoundingClientRect();
-    const composerRect = document.querySelector(".input-area")?.getBoundingClientRect();
-    const dockHeight = shellRef.current?.getBoundingClientRect().height || 52;
-    const baseBottom = currentBottom ?? 72;
-    const baseTop = vh + vvTop - baseBottom - dockHeight;
-    const minTop = (headerRect && headerRect.height > 0 ? headerRect.bottom : vvTop) + 8;
-    const maxBottom = (composerRect && composerRect.height > 0 ? composerRect.top : vh + vvTop) - 8;
-    const maxTop = Math.max(minTop, maxBottom - dockHeight);
-    const minDy = Math.min(0, minTop - baseTop);
-    const maxDy = Math.max(0, maxTop - baseTop);
-    const nextY = Math.max(minDy, Math.min(maxDy, y));
-    return { x: Math.round(nextX), y: Math.round(nextY) };
-  }, []);
-
-  useEffect(() => {
+  useLayoutEffect(() => {
+    const anchor = slot();
+    const shell = shellRef.current;
+    if (!anchor || !shell) return;
+    // Follow the actual composer through keyboard resizing. Only animate
+    // the gap to it, never a second estimate of the keyboard's movement.
+    const nativeAnchor =
+      window.CSS?.supports?.("width: anchor-size(width)") && CSS.supports("bottom: anchor(bottom)");
     const measure = () => {
-      const area = document.querySelector(".input-area");
-      let nextBottom: number | null = null;
-      if (area) {
-        const rect = area.getBoundingClientRect();
-        if (rect.height > 0) {
-          const vh = window.visualViewport?.height || window.innerHeight;
-          const vvTop = window.visualViewport?.offsetTop || 0;
-          nextBottom = Math.max(68, Math.round(vh + vvTop - rect.top + 8));
-          setDockBottom(nextBottom);
-        }
+      if (!nativeAnchor) {
+        const rect = anchor.getBoundingClientRect();
+        shell.style.bottom = window.innerHeight - rect.bottom + "px";
+        shell.style.left = rect.left + rect.width / 2 + "px";
+        shell.style.width = rect.width + "px";
       }
+      if (typing) return;
       setDragOffset((prev) => {
-        if (prev.x === 0 && prev.y === 0) return prev;
-        const clamped = clampOffset(prev.x, prev.y, nextBottom ?? dockBottom);
-        return clamped.x === prev.x && clamped.y === prev.y ? prev : clamped;
+        if (!prev.x && !prev.y) return prev;
+        const next = clampOffset(prev.x, prev.y);
+        return next.x === prev.x && next.y === prev.y ? prev : next;
       });
     };
     measure();
-    const area = document.querySelector(".input-area");
-    const header = document.querySelector(".chat-header");
-    const shell = shellRef.current;
     const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(measure) : null;
-    if (ro) {
-      if (area) ro.observe(area);
-      if (header) ro.observe(header);
-      if (shell) ro.observe(shell);
-    }
+    ro?.observe(anchor);
+    ro?.observe(shell);
+    if (anchor.parentElement) ro?.observe(anchor.parentElement);
     window.addEventListener("resize", measure);
     window.visualViewport?.addEventListener("resize", measure);
     window.visualViewport?.addEventListener("scroll", measure);
@@ -463,7 +493,7 @@ export function SelectionBar({
       window.visualViewport?.removeEventListener("resize", measure);
       window.visualViewport?.removeEventListener("scroll", measure);
     };
-  }, [clampOffset, dockBottom, trayOpen]);
+  }, [clampOffset, slot, typing]);
   const dragRef = useRef<{
     id: number;
     startX: number;
@@ -493,11 +523,7 @@ export function SelectionBar({
     if (!drag || drag.id !== e.pointerId) return;
     e.preventDefault();
     setDragOffset(
-      clampOffset(
-        drag.origX + (e.clientX - drag.startX),
-        drag.origY + (e.clientY - drag.startY),
-        dockBottom,
-      ),
+      clampOffset(drag.origX + (e.clientX - drag.startX), drag.origY + (e.clientY - drag.startY)),
     );
   };
 
@@ -516,6 +542,7 @@ export function SelectionBar({
   const note = annotationNote?.trim() ?? "";
   const isRecording = voice.phase === "recording";
   const isTranscribing = voice.phase === "transcribing" || voice.requesting;
+  const bare = !isRecording && !isTranscribing && !note && !store.getSnapshot().text.trim();
   const canReview = count > 0 || !!note || isRecording || isTranscribing;
   const trayVisible = trayOpen && canReview;
   const boxLabel = boxArmed ? "Switch to text highlighting" : "Select a page region";
@@ -536,7 +563,8 @@ export function SelectionBar({
     : targetBusy
       ? "Queue selections"
       : "Send selections";
-  const sendEnabled = !routing.disabled && !isTranscribing && (canSend || isRecording);
+  const sendEnabled =
+    !routing.disabled && !pendingBox && !isTranscribing && (canSend || isRecording);
 
   const handleSendClick = () => {
     if (isRecording) {
@@ -550,18 +578,22 @@ export function SelectionBar({
 
   useLayoutEffect(() => {
     promoteSelectionLayers();
-  }, [boxArmed, pageRegions.length]);
+  }, [boxArmed, typing, pageRegions.length]);
 
   return createPortal(
     <>
       {pageRegions.length > 0 && (
-        <div popover="manual" className="page-box-layer" aria-hidden={boxArmed || undefined}>
+        <div
+          popover={typing ? undefined : "manual"}
+          className={`page-box-layer${typing ? " is-typing" : ""}`}
+          aria-hidden={boxArmed || typing || undefined}
+        >
           {pageRegions.map((p) => (
             <PageBoxStrip
               key={p.key}
               pick={p}
               editingKey={editingPick?.key}
-              onEdit={boxArmed ? undefined : onEditPagePick}
+              onEdit={boxArmed || typing ? undefined : onEditPagePick}
             />
           ))}
         </div>
@@ -571,18 +603,19 @@ export function SelectionBar({
 
       <div
         ref={shellRef}
-        popover="manual"
+        popover={typing ? undefined : "manual"}
         data-ui-busy=""
-        className={`pick-shell is-floating${boxArmed ? " is-box-armed" : ""}`}
+        className={`pick-shell${typing ? " is-typing" : ""}`}
         role="region"
         aria-label="Selection toolbar"
         onPointerDown={(e) => e.stopPropagation()}
-        style={{
-          ...(dockBottom != null ? { bottom: `${dockBottom}px` } : {}),
-          ...(dragOffset.x !== 0 || dragOffset.y !== 0
-            ? { transform: `translate3d(${dragOffset.x}px, ${dragOffset.y}px, 0)` }
-            : {}),
-        }}
+        style={
+          typing
+            ? undefined
+            : {
+                transform: `translate3d(${dragOffset.x}px, ${dragOffset.y - 11}px, 0)`,
+              }
+        }
       >
         <VoiceErrorBanner voice={voice} />
         {trayVisible && (
@@ -766,18 +799,25 @@ export function SelectionBar({
                 )}
               </div>
             )}
-            <TrayFooter {...routing} first={picks[0]} onExit={onExit} />
+            <TrayFooter
+              {...routing}
+              disabled={routing.disabled || pendingBox}
+              first={picks[0]}
+              onExit={onExit}
+            />
           </div>
         )}
 
         <div
+          data-bare={bare || undefined}
           className={`pick-bar${editingPick ? " is-editing" : ""}${liveExcerpt ? " is-painting" : ""}${boxArmed ? " is-box-armed" : ""}`}
         >
           <button
             type="button"
             className="pick-dock-grip"
             aria-label="Move toolbar"
-            title="Drag to move"
+            disabled={typing}
+            title={typing ? undefined : "Drag to move"}
             onPointerDown={onGripDown}
             onPointerMove={onGripMove}
             onPointerUp={onGripUp}
@@ -811,11 +851,7 @@ export function SelectionBar({
                 onClick={handleSendClick}
               >
                 <Icon name={targetBusy ? "queue" : "up"} />
-                {routing.recipient && (
-                  <span className="pick-send-avatar" title={routing.recipient.name}>
-                    <AgentAvatar agent={routing.recipient} size={16} />
-                  </span>
-                )}
+                <SendAvatar agent={routing.recipient} />
               </button>
             </>
           ) : editingPick ? (
@@ -943,6 +979,17 @@ export function SelectionBar({
               </button>
               <button
                 type="button"
+                className="pick-dock-icon pick-dock-keyboard"
+                aria-pressed={typing}
+                aria-label="Type a note"
+                title="Type a note"
+                disabled={routing.disabled || isRecording || isTranscribing}
+                onClick={onType}
+              >
+                <Icon name="keyboard" />
+              </button>
+              <button
+                type="button"
                 className={`pick-dock-mic${isRecording ? " is-recording" : ""}${isTranscribing ? " is-transcribing" : ""}${note ? " has-note" : ""}`}
                 onClick={() => {
                   if (isRecording) voice.finish("draft");
@@ -970,15 +1017,10 @@ export function SelectionBar({
                 disabled={!sendEnabled}
                 aria-label={sendLabel}
                 title={sendLabel}
-
                 onClick={handleSendClick}
               >
                 <Icon name={targetBusy ? "queue" : "up"} />
-                {routing.recipient && (
-                  <span className="pick-send-avatar" title={routing.recipient.name}>
-                    <AgentAvatar agent={routing.recipient} size={16} />
-                  </span>
-                )}
+                <SendAvatar agent={routing.recipient} />
               </button>
             </>
           )}

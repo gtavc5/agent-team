@@ -338,10 +338,13 @@ function AsideCardBody({
               type="button"
               className="btn-inline icon-btn aside-stop-btn"
               aria-label="Stop aside"
-              title="Stop aside"
+              title="Stop current Aside turns"
               onClick={(e) => {
                 e.stopPropagation();
-                client.interrupt(aside.id);
+                client.interrupt(
+                  aside.id,
+                  streamingAgents.map((agent) => agent.id),
+                );
               }}
             >
               <Icon name="stop" />

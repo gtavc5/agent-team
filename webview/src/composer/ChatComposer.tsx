@@ -3,6 +3,7 @@ import { useT } from "../ui/i18n/chat";
 import { TargetAgentSelect } from "./TargetAgentSelect";
 import { Toast } from "../ui/Toast";
 import { agentMentions, asideMentions, mentionTrigger } from "../../../shared/mentions";
+import { resolveRecipient } from "../../../shared/recipients";
 import {
   lazy,
   Suspense,
@@ -30,6 +31,7 @@ import {
   useConnectionStatus,
   useServerClient,
   useServerSelector,
+  useWorkspaceAsides,
 } from "../state/serverContext";
 import { exitPopup } from "../ui/useExitMotion";
 import { formatShortDateTime } from "../ui/format";
@@ -41,18 +43,18 @@ import { telemetryTarget } from "../ui/telemetryEvents";
 import { PHONE } from "../ui/viewportFacts";
 import { fitComposer } from "../viewport/fitComposer";
 import { ExtensionNotices, ExtensionUi } from "../workspace/ExtensionUi";
-import { agentQueues } from "../workspace/agents";
+import { agentQueues, canInterruptTurn } from "../workspace/agents";
 import { AgentAvatar, Avatar } from "../workspace/avatar";
 import { shortModel } from "../workspace/models";
 import { AsideComposerBar, useAsideScope } from "./AsideComposerBar";
-import { AsideModelList } from "./AsideModelList";
 import { PenTools } from "./PenTools";
 import { SchedulePopover } from "./SchedulePopover";
+import { SendAvatar } from "./SendAvatar";
 import { StopControl } from "./StopControl";
 import type { ComposerDraftStore, ComposerDraftTarget } from "./draftStore";
 import { useComposerDraftState } from "./useComposerDraft";
 
-import type { Activation } from "./CaptureTools";
+import type { Activation, PickDisplay } from "./CaptureTools";
 import type { TranscriptReader } from "../viewport/transcriptReader";
 
 let captureToolsPromise: Promise<typeof import("./CaptureTools")> | null = null;
@@ -60,6 +62,9 @@ function loadCaptureTools() {
   return (captureToolsPromise ??= import("./CaptureTools"));
 }
 const CaptureTools = lazy(loadCaptureTools);
+const AsideModelList = lazy(async () => ({
+  default: (await import("./AsideModelList")).AsideModelList,
+}));
 
 function blurActiveTextInput() {
   const active = document.activeElement;
@@ -86,7 +91,7 @@ function commandLabel(cmd: CommandInfo): [IconName, string] {
       case "model":
         return ["diamond", "Switch model, keeping the conversation"];
       case "fast":
-        return ["bolt", "Toggle Fast for this session or all sessions"];
+        return ["bolt", "/fast on for this agent · /fast 8h or /fast reset for all sessions"];
       case "goal":
         return ["pin", "Set, inspect or clear a persistent goal"];
       case "context":
@@ -115,6 +120,8 @@ function chooseSuggestion<T extends { name: string }>(
 ): boolean {
   if (!options.length) return false;
   const { key } = event;
+  if (key === "Tab" && (event.shiftKey || event.ctrlKey || event.altKey || event.metaKey))
+    return false;
   if (!["ArrowDown", "ArrowUp", "Enter", "Tab", "Escape"].includes(key)) return false;
   event.preventDefault();
   if (key === "Escape") dismiss();
@@ -165,7 +172,6 @@ export interface ChatComposerProps {
   onExitAsideScope?: () => void;
   onSelectAsideAgent?: (agentId: string | null) => void;
   onFocusMainComposer?: () => void;
-  onCreateWorkspace?: () => void;
 }
 
 type MentionCandidate = {
@@ -196,7 +202,6 @@ export const ChatComposer = memo(function ChatComposer({
   onExitAsideScope,
   onSelectAsideAgent,
   onFocusMainComposer,
-  onCreateWorkspace,
 }: ChatComposerProps) {
   const client = useServerClient();
   const tr = useT();
@@ -211,7 +216,7 @@ export const ChatComposer = memo(function ChatComposer({
     annotations,
     text,
     note,
-    recoveredRecipient,
+    targetAgentId,
     sending,
     uploading,
     asideScope,
@@ -249,7 +254,8 @@ export const ChatComposer = memo(function ChatComposer({
   const { handleSelectTarget, setDiscussionRounds } = draftStore;
   const [activation, setActivation] = useState<Activation | null>(null);
   const [capturing, setCapturing] = useState(false);
-  const [picking, setPicking] = useState(false);
+  const [picking, setPicking] = useState<PickDisplay>(null);
+  const [pendingBox, setPendingBox] = useState(false);
   const draftKey = draftTarget?.key ?? workspace.id;
   const agents = isLiveAside && resolvedAside ? resolvedAside.agents : workspace.agents;
   const hasAgents = isDraftAside || agents.length > 0;
@@ -265,6 +271,14 @@ export const ChatComposer = memo(function ChatComposer({
   }, [canBoxFromOverlay, draftKey]);
   const [mentionQuery, setMentionQuery] = useState<string | null>(null);
   const [mentionIdx, setMentionIdx] = useState(0);
+  const [dismissed, setDismissed] = useState<{
+    draft: typeof draftTarget;
+    quote: typeof quotedMsg;
+    annotations: typeof annotations;
+  }>();
+  useEffect(() => {
+    if (!text && !note && !quotedMsg && !annotations.length) setDismissed(undefined);
+  }, [text, note, quotedMsg, annotations]);
   const [asideInviting, setAsideInviting] = useState(false);
   const [showCommands, setShowCommands] = useState(false);
   const [confirmFast, setConfirmFast] = useState<{
@@ -328,53 +342,76 @@ export const ChatComposer = memo(function ChatComposer({
       ? (agents.find((a) => a.id === predictedAsideAgentId) ?? null)
       : null;
   const routingText = [text, note].join("\n\n");
+  // Composer quotes always use a sources tuple; only Aside bundles become wire sources.
+  const roomQuote =
+    !quotedMsg?.aside && quotedMsg?.sources.length === 1 && quoteWsId === workspace.id
+      ? primaryQuote
+      : undefined;
+  const needsCapture = activation || annotations.length > 0 || note;
+  const asides = useWorkspaceAsides(needsCapture ? workspace.id : null);
+  const route = inAsideScope
+    ? null
+    : resolveRecipient(
+        workspace,
+        routingText,
+        targetAgentId,
+        quotedMsg?.aside &&
+          (!quotedMsg.aside.parentWorkspaceId || quotedMsg.aside.parentWorkspaceId === workspace.id)
+          ? { anchorMessageId: quotedMsg.aside.anchorMessageId }
+          : roomQuote,
+        dismissed?.draft === draftTarget &&
+          dismissed.quote === quotedMsg &&
+          dismissed.annotations === annotations,
+        { annotations, asides },
+      );
+  const multiple = route && route.mentions.length > 1;
+  const anchor =
+    multiple && roomQuote
+      ? workspace.messages.find((m) => m.id === roomQuote.messageId)
+      : undefined;
+  const alreadyAnchored = useServerSelector(
+    (s) =>
+      !!anchor &&
+      s.asides.some(
+        ({ aside }) =>
+          aside?.parentWorkspaceId === workspace.id && aside.anchorMessageId === anchor.id,
+      ),
+  );
+  const canContinue =
+    anchor &&
+    !alreadyAnchored &&
+    (anchor.status === "done" || anchor.status === "error" || anchor.status === "outcome_unknown");
   const mentioned = isLiveAside
     ? asideMentions(
         routingText,
         agents.map((a) => ({ ...a, presetName: resolvedAside?.aside?.advisors[a.id]?.presetName })),
       )
-    : agentMentions(routingText, agents).slice(0, 1);
-  const { effectiveAgent: mainTargetAgent, targetAgents: mainTargetAgents } = targetState;
-  const targetAgent = isDraftAside
-    ? null
-    : inAsideScope
-      ? retryTargetAgents[0] ||
-        agents.find((a) => a.id === recoveredRecipient) ||
-        mentioned[0]?.agent ||
-        selectedAsideAgent ||
-        predictedAsideAgent ||
-        agents.find((a) => a.isDefault) ||
-        agents[0] ||
-        null
-      : mainTargetAgent;
-  const targetAgents = inAsideScope
-    ? retryTargetAgents.length
-      ? retryTargetAgents
-      : targetAgent
-        ? [targetAgent]
-        : []
-    : mainTargetAgents;
-  const multiTarget = !inAsideScope && targetAgents.length > 1;
+    : [];
+  const targetAgent = route
+    ? (route.target ?? null)
+    : isDraftAside
+      ? null
+      : (retryTargetAgents[0] ??
+        mentioned[0]?.agent ??
+        selectedAsideAgent ??
+        predictedAsideAgent ??
+        agents.find((a) => a.id === predictedAsideAgentId) ??
+        null);
+  // Fork room discussions route multi-target drafts via targetState; upstream's
+  // multiple-mention guard only covers conflicting explicit @mentions above.
+  const mainTargetAgents = targetState.targetAgents;
+  const multiTarget = !inAsideScope && mainTargetAgents.length > 1;
+  const roomSendLabel = multiTarget
+    ? tr("sendTo", {
+        name: mainTargetAgents.map((agent) => agent.name).join(tr("roomNameSeparator")),
+      })
+    : undefined;
   const targetBusy = retryTargetAgents.length
     ? retryTargetBusy
-    : inAsideScope
-      ? mentioned.length && !recoveredRecipient
-        ? mentioned.some(({ agent }) => agentQueues(agent))
-        : !!targetAgent && agentQueues(targetAgent)
-      : targetAgents.length > 0 && targetAgents.every(agentQueues);
-  const roomSendLabel = multiTarget
-    ? tr("sendTo", { name: targetAgents.map((agent) => agent.name).join(tr("roomNameSeparator")) })
-    : undefined;
-  const stoppableAgents =
-    connected && !isDraftAside
-      ? agents.filter(
-          (a) =>
-            a.networkWaiting ||
-            a.retryPending ||
-            agentQueues(a) ||
-            (a.busy && a.lastStreamAt != null),
-        )
-      : [];
+    : mentioned.length
+      ? mentioned.some(({ agent }) => agentQueues(agent))
+      : !!targetAgent && agentQueues(targetAgent);
+  const stoppableAgents = connected && !isDraftAside ? agents.filter(canInterruptTurn) : [];
 
   const commands = useAgentCommands(workspace.id, targetAgent?.id);
   const mentionCandidates: MentionCandidate[] = (() => {
@@ -449,7 +486,7 @@ export const ChatComposer = memo(function ChatComposer({
     const timer = setTimeout(() => setFastNotice(false), remaining);
     return () => clearTimeout(timer);
   }, [noticeUntil, globalUntil]);
-  const leading = mentioned[0];
+  const leading = route?.leading;
   const commandText =
     leading && !text.slice(0, leading.start).trim() && leading.end <= text.length
       ? text.slice(leading.end).trimStart()
@@ -537,7 +574,31 @@ export const ChatComposer = memo(function ChatComposer({
       );
   };
 
+  const ghost = !activeCmd && !mentionAgents.length ? route?.suggestion : undefined;
+  const chip = ghost ?? (route?.locked ? targetAgent : null);
+  const chipAction = ghost
+    ? `Switch to ${ghost.name} (Tab)`
+    : chip
+      ? `Remove recipient ${chip.name}`
+      : undefined;
+  const dismissRecipient = () =>
+    setDismissed({ draft: draftTarget, quote: quotedMsg, annotations });
+  const toggleRecipient = () => {
+    if (!draftTarget) return;
+    if (!ghost) dismissRecipient();
+    draftStore.setRecipient(draftTarget, ghost?.id ?? null);
+    draftStore.focusDraft(draftTarget);
+  };
+  const sendDraft = () => {
+    if (!draftTarget || multiple || pendingBox) return;
+    // Ordinary default/resting sends omit target so the backend default applies;
+    // explicit chip locks and room-quote routing pass their resolved recipient.
+    const explicitRecipient =
+      !inAsideScope && (route?.locked || roomQuote) ? (targetAgent?.id ?? null) : null;
+    void handleSend(draftTarget, explicitRecipient);
+  };
   const sendFromComposer = () => {
+    if (multiple || pendingBox) return;
     if (fastUntil && Date.now() < fastUntil && globalOnly && commandText.trim() === "/fast") {
       requestFast(text);
       return;
@@ -550,7 +611,7 @@ export const ChatComposer = memo(function ChatComposer({
       openSchedule("command")
     )
       return;
-    if (draftTarget) void handleSend(draftTarget);
+    sendDraft();
   };
 
   const applyMention = useCallback(
@@ -561,12 +622,22 @@ export const ChatComposer = memo(function ChatComposer({
       const trigger = mentionTrigger(val, cursor);
       setMentionQuery(null);
       if (!draftTarget || !trigger) return;
-      const before = val.slice(0, trigger.start) + `@${token} `;
-      replaceComposerText(draftTarget, before + val.slice(cursor));
+      const tail = val.slice(cursor);
+      // A different inline mention would silently override a chip. Keep both
+      // visible so the multiple-recipient guard can resolve the conflict.
+      const leading = !inAsideScope && agents.length > 1 && !val.slice(0, trigger.start).trim();
+      const lock =
+        leading &&
+        !agentMentions(`${tail}\n\n${note}`, agents).some(
+          ({ agent }) => agent.id !== candidate.key,
+        );
+      if (lock) draftStore.setRecipient(draftTarget, candidate.key);
+      const before = lock ? "" : val.slice(0, trigger.start) + `@${token} `;
+      replaceComposerText(draftTarget, before + (leading ? tail.replace(/^[ \t]+/, "") : tail));
       draftStore.focusDraft(draftTarget);
       textareaRef.current?.setSelectionRange(before.length, before.length);
     },
-    [draftStore, draftTarget, replaceComposerText, textareaRef],
+    [agents, note, inAsideScope, draftStore, draftTarget, replaceComposerText, textareaRef],
   );
 
   const handleFileSelect = (e: ChangeEvent<HTMLInputElement>) => {
@@ -579,9 +650,21 @@ export const ChatComposer = memo(function ChatComposer({
   const hasDraftPicks =
     !isDraftAside || (asideScope?.kind === "draft" && asideScope.picks.length > 0);
   const canSend =
-    (!!text.trim() || !!note || annotations.length > 0 || attachments.length > 0) && hasDraftPicks;
-  const showPrimary = !targetBusy || canSend || sending || uploading;
-  const primaryLabel = uploading ? tr("uploading") : targetBusy ? tr("queue") : tr("send");
+    !pendingBox &&
+    (!!text.trim() || !!note || annotations.length > 0 || attachments.length > 0) &&
+    hasDraftPicks;
+  const recipient = !inAsideScope && agents.length > 1 ? targetAgent : null;
+  const showPrimary = !!recipient || !targetBusy || canSend || sending || uploading || pendingBox;
+  useLayoutEffect(() => {
+    if (textareaRef.current) fitComposer(textareaRef.current);
+  }, [chipAction, showPrimary, textareaRef]);
+  const primaryLabel = pendingBox
+    ? "Preparing selection…"
+    : uploading
+      ? tr("uploading")
+      : targetBusy
+        ? tr("queue")
+        : tr("send");
 
   const handleKeyDown = (e: KeyboardEvent) => {
     if (isImeKeyEvent(e, composingRef.current, compositionEndTsRef.current)) return;
@@ -613,6 +696,19 @@ export const ChatComposer = memo(function ChatComposer({
       )
     )
       return;
+    if (ghost && e.key === "Escape") {
+      e.preventDefault();
+      dismissRecipient();
+      return;
+    }
+    if (
+      (ghost && e.key === "Tab" && !e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey) ||
+      (route?.locked && e.key === "Backspace" && textareaRef.current?.selectionEnd === 0)
+    ) {
+      e.preventDefault();
+      toggleRecipient();
+      return;
+    }
     if (e.key === "Escape" && inAsideScope) {
       e.preventDefault();
       // Mid-batch the picker must stay open so staged failure/retry state
@@ -660,11 +756,12 @@ export const ChatComposer = memo(function ChatComposer({
   };
 
   const isBundledQuote = !!quotedMsg?.aside && (!inAsideScope || quotedMsg.sources.length > 1);
-  const isFusedDock = inAsideScope || isBundledQuote;
+  const isFusedDock = inAsideScope || isBundledQuote || multiple;
 
   return (
     <div
       className="input-area"
+      data-picking={picking ?? undefined}
       onDragOver={(event) => {
         if (event.dataTransfer.types.includes("Files")) event.preventDefault();
       }}
@@ -863,9 +960,6 @@ export const ChatComposer = memo(function ChatComposer({
                         {description}
                       </div>
                     )}
-                    {selected && panel && cmd.name === "fast" && (
-                      <div className="command-fast-note">Local: on · Global: 8h / reset</div>
-                    )}
                   </div>
                 </div>
               );
@@ -874,27 +968,30 @@ export const ChatComposer = memo(function ChatComposer({
         </div>
       )}
       {inAsideScope && asideScope && asideScope.pickerOpen && !projectSealed && (
-        <AsideModelList
-          scope={asideScope}
-          parentWorkspace={workspace}
-          activeAside={isLiveAside ? resolvedAside : undefined}
-          anchorMessage={
-            anchorMessageId ? workspace.messages.find((m) => m.id === anchorMessageId) : undefined
-          }
-          onToggleDraftPick={(pick) => draftTarget && draftStore.toggleDraftPick(draftTarget, pick)}
-          onUpdateDraftPick={(model, patch) =>
-            draftTarget && draftStore.updateDraftPick(draftTarget, model, patch)
-          }
-          onSelectAsideAgent={selectAsideAgent}
-          onCreateSession={onCreateWorkspace}
-          onInvitingChange={setAsideInviting}
-          projectSealed={projectSealed}
-          onClose={(reason) => {
-            if (asideInviting) return;
-            if (draftTarget) draftStore.setAsidePickerOpen(draftTarget, false);
-            if (draftTarget && reason === "escape") draftStore.focusDraft(draftTarget);
-          }}
-        />
+        <Suspense fallback={<span data-ui-busy="" />}>
+          <AsideModelList
+            scope={asideScope}
+            parentWorkspace={workspace}
+            activeAside={isLiveAside ? resolvedAside : undefined}
+            anchorMessage={
+              anchorMessageId ? workspace.messages.find((m) => m.id === anchorMessageId) : undefined
+            }
+            onToggleDraftPick={(pick) =>
+              draftTarget && draftStore.toggleDraftPick(draftTarget, pick)
+            }
+            onUpdateDraftPick={(model, patch) =>
+              draftTarget && draftStore.updateDraftPick(draftTarget, model, patch)
+            }
+            onSelectAsideAgent={selectAsideAgent}
+            onInvitingChange={setAsideInviting}
+            projectSealed={projectSealed}
+            onClose={(reason) => {
+              if (asideInviting) return;
+              if (draftTarget) draftStore.setAsidePickerOpen(draftTarget, false);
+              if (draftTarget && reason === "escape") draftStore.focusDraft(draftTarget);
+            }}
+          />
+        </Suspense>
       )}
       {mentionQuery !== null && mentionAgents.length > 0 && (
         <div ref={exitPopup} className="mention-popup" role="listbox" aria-label="Mention agent">
@@ -950,6 +1047,7 @@ export const ChatComposer = memo(function ChatComposer({
         </div>
       )}
       <ExtensionUi workspace={stopTargetWs} ui={extensionUi} placement="aboveEditor" />
+      <div className="pick-slot" aria-hidden="true" />
       {roomSendLabel && (
         <div className="room-composer-meta">
           <span title={roomSendLabel}>{roomSendLabel}</span>
@@ -1110,7 +1208,7 @@ export const ChatComposer = memo(function ChatComposer({
             </div>
           </div>
         )}
-        {draftTarget && (activation || annotations.length > 0 || note) && (
+        {draftTarget && needsCapture && (
           <Suspense fallback={<span data-ui-busy="" />}>
             <CaptureTools
               {...{
@@ -1120,27 +1218,59 @@ export const ChatComposer = memo(function ChatComposer({
                 activation,
                 onNotice,
                 setCapturing,
+                setPendingBox,
                 setPicking,
                 annotations,
                 note,
                 draftTarget,
                 onJumpToMark,
-                targetAgent,
+                recipient,
+                asides,
+                suggestion: ghost,
                 hasDraftPicks,
-                canSend,
+                canSend: canSend && !multiple,
                 targetBusy,
               }}
               disabled={!hasAgents || projectSealed || uploading || sending}
-              inAside={inAsideScope}
+              onSend={
+                annotations.length || note || attachments.length ? sendDraft : sendFromComposer
+              }
             />
           </Suspense>
+        )}
+        {multiple && draftTarget && (
+          <div className="recipient-guard" role="alert">
+            Mention one agent at a time.
+            {canContinue && (
+              <button
+                type="button"
+                className="btn-inline"
+                disabled={sending || projectSealed}
+                onClick={() =>
+                  draftStore.moveDraft(
+                    draftTarget,
+                    { kind: "draft", anchorMessageId: anchor.id },
+                    route.mentions.map(({ name, model, avatar, color }) => ({
+                      name,
+                      model,
+                      avatar,
+                      color,
+                      carryForward: false,
+                    })),
+                  )
+                }
+              >
+                Continue in Aside
+              </button>
+            )}
+          </div>
         )}
         <ComposerInputRow capturing={capturing} textareaRef={textareaRef}>
           <input ref={fileInputRef} type="file" multiple hidden onChange={handleFileSelect} />
           <PenTools
             key={`pen:${draftKey}`}
-            active={picking}
-            count={annotations.length}
+            active={!!picking}
+            count={picking ? 0 : annotations.length}
             disabled={projectSealed || capturing}
             onPick={() => setActivation({ kind: "toggle", ws: draftKey })}
             onAttach={
@@ -1167,10 +1297,26 @@ export const ChatComposer = memo(function ChatComposer({
               onSelectTarget={(id) => draftTarget && handleSelectTarget(draftTarget, id)}
             />
           )}
+          {chip && (
+            <button
+              type="button"
+              className={`recipient-chip${ghost ? " ghost" : ""}`}
+              title={chipAction}
+              aria-label={chipAction}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={toggleRecipient}
+            >
+              {ghost && <Icon name="arrowLeft" />}
+              <AgentAvatar agent={chip} size={18} inline />
+              <span className="clip">{chip.name}</span>
+              {ghost ? <kbd>Tab</kbd> : <Icon name="close" />}
+            </button>
+          )}
           <textarea
             ref={textareaRef}
             className="chat-input"
             name="chat-message"
+            aria-label={projectSealed ? "Project sealed (read-only)" : undefined}
             aria-controls={activeCmd ? commandListId : undefined}
             aria-activedescendant={activeCmdId}
             autoComplete="off"
@@ -1197,21 +1343,21 @@ export const ChatComposer = memo(function ChatComposer({
             placeholder={
               projectSealed
                 ? tr("projectSealed")
-                : isDraftAside
-                  ? asideScope?.kind === "draft" && asideScope.picks.length === 0
-                    ? "Pick a model, then ask..."
-                    : "Ask aside about this message..."
-                  : isLiveAside
-                    ? selectedAsideAgent
-                      ? `Reply to ${selectedAsideAgent.name}...`
-                      : "Ask aside, or @mention an advisor..."
-                    : window.matchMedia?.(PHONE).matches
-                      ? agents.length > 1
-                        ? tr("messageOrMention")
-                        : tr("messageOrCommands")
-                      : agents.length > 1
-                        ? tr("typeCommandsMention")
-                        : tr("typeCommandsSend")
+                : picking && !inAsideScope && agents.length === 1
+                  ? "Add a note…"
+                  : isDraftAside
+                    ? asideScope?.kind === "draft" && asideScope.picks.length === 0
+                      ? "Pick a model, then ask..."
+                      : "Ask aside about this message..."
+                    : isLiveAside
+                      ? selectedAsideAgent
+                        ? `Reply to ${selectedAsideAgent.name}...`
+                        : "Ask aside, or @mention an advisor..."
+                      : agents.length > 1 && targetAgent
+                        ? `Message ${targetAgent.name}, @ to switch...`
+                        : window.matchMedia?.(PHONE).matches
+                          ? "Message, or / for commands"
+                          : "Type / for commands, or send a message..."
             }
             rows={1}
           />
@@ -1254,8 +1400,10 @@ export const ChatComposer = memo(function ChatComposer({
             <button
               className="btn-primary-slot"
               onClick={sendFromComposer}
-              disabled={!canSend || !hasAgents || sending || uploading || projectSealed}
-              aria-busy={sending || uploading || undefined}
+              disabled={
+                !canSend || !!multiple || !hasAgents || sending || uploading || projectSealed
+              }
+              aria-busy={sending || uploading || pendingBox || undefined}
               aria-label={primaryLabel}
               title={
                 isDraftAside
@@ -1274,7 +1422,8 @@ export const ChatComposer = memo(function ChatComposer({
                           : tr("send")))
               }
             >
-              <Icon name={uploading ? "pending" : targetBusy ? "queue" : "up"} />
+              <Icon name={uploading || pendingBox ? "pending" : targetBusy ? "queue" : "up"} />
+              <SendAvatar agent={recipient} />
             </button>
           )}
         </ComposerInputRow>

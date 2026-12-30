@@ -141,6 +141,16 @@ export function agentQueues(a: AgentInfo): boolean {
   return agentState(a) === "working";
 }
 
+// A waiting agent may only own background work. The square targets turns and their retries.
+export function canInterruptTurn(a: AgentInfo): boolean {
+  return !!(
+    a.networkWaiting ||
+    a.retryPending ||
+    agentQueues(a) ||
+    (a.busy && a.lastStreamAt != null)
+  );
+}
+
 // Label for the header pill: one word per state. Working keeps its short
 // activity ("compacting context").
 export function pillLabel(a: AgentInfo, connected: boolean): string {

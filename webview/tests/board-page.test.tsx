@@ -123,33 +123,6 @@ describe("focus", () => {
   });
 });
 
-describe("what is left of dropped and done work", () => {
-  it("shows a dropped objective kept as its title and the reason, and nothing it no longer has", () => {
-    const { container } = renderBoard(
-      boardProject([
-        o("build/cmake", {
-          title: "CMake build",
-          goal: "",
-          status: "dropped",
-          reason: "Bazel builds clice",
-        }),
-      ]),
-    );
-    fireEvent.click(within(container).getByRole("button", { name: /^Dropped/ }));
-    const c = card(container, "build/cmake");
-    expect(c.querySelector(".bp-card-goal")).toBeNull();
-    expect(within(c).getByText("Bazel builds clice")).toBeTruthy();
-    fireEvent.click(c);
-    const titles = [...container.querySelectorAll(".bp-detail .bp-section-title")].map(
-      (e) => e.textContent,
-    );
-    expect(titles).toEqual([]);
-    expect(container.querySelector(".bp-detail .bp-reason")!.textContent).toBe(
-      "Bazel builds clice",
-    );
-  });
-});
-
 describe("the archive", () => {
   const objs = [
     o("foundation/paths", { status: "done", archived: true }),

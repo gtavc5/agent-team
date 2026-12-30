@@ -93,6 +93,24 @@ describe("a branch's changes", () => {
     expect(await fileDiff(shared.work, { path: "g.bin" }, against)).toMatchObject({ binary: true });
   });
 
+  it("diffs a leading-dash file against full and abbreviated SHA-256 commits", async () => {
+    const { tmp, git } = shared;
+    const work = path.join(tmp, "sha256");
+    git(tmp, "init", "-q", "--object-format=sha256", work);
+    fs.writeFileSync(path.join(work, "--help"), "before\n");
+    git(work, "add", "--", "--help");
+    git(work, "commit", "-qm", "base");
+    fs.writeFileSync(path.join(work, "--help"), "after\n");
+    const commit = git(work, "rev-parse", "HEAD").trim();
+    expect(commit).toHaveLength(64);
+    for (const against of [commit, commit.slice(0, 7), commit.toUpperCase()]) {
+      const diff = await fileDiff(work, { path: "--help" }, against);
+      expect(diff.diff).toContain("-before\n+after");
+    }
+    fs.writeFileSync(path.join(work, "-"), "untracked\n");
+    expect((await fileDiff(work, { path: "-" }, "", "untracked")).diff).toContain("+untracked");
+  });
+
   it("takes the pull request's base when it has one", async () => {
     expect((await changes(shared.work, "release")).base).toBe("origin/release");
     expect((await changes(shared.work, "no-such-branch")).base).toBe("origin/main");
@@ -110,14 +128,17 @@ describe("a branch's changes", () => {
 
   it("stays in the repository and says when there is none", async () => {
     const { against } = await changes(shared.work);
-    for (const p of ["../origin/a.txt", "/etc/passwd", "-p"]) {
+    for (const p of ["", "../origin/a.txt", "/etc/passwd"]) {
       await expect(fileDiff(shared.work, { path: p }, against)).rejects.toThrow(
         "Not a path in the repository",
       );
     }
-    await expect(fileDiff(shared.work, { path: "a.txt" }, "HEAD; rm -rf /")).rejects.toThrow(
-      "Not a commit",
-    );
+    await expect(
+      fileDiff(shared.work, { path: "a.txt", oldPath: "../origin/a.txt" }, against),
+    ).rejects.toThrow("Not a path in the repository");
+    for (const ref of ["--help", "HEAD; rm -rf /", "0".repeat(6), "0".repeat(65)]) {
+      await expect(fileDiff(shared.work, { path: "a.txt" }, ref)).rejects.toThrow("Not a commit");
+    }
     await expect(fileDiff(shared.work, { path: "a.txt" }, against, "unknown")).rejects.toThrow(
       "Invalid diff scope",
     );

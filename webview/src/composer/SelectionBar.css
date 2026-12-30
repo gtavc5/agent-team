@@ -18,21 +18,15 @@
   box-shadow: var(--island-shadow);
 }
 
-@media (max-width: 420px) {
-  .pick-bar .pick-dock-mic.is-recording {
-    flex-direction: column;
-    padding: 0 2px;
-    gap: 2px;
-    min-width: 38px;
-  }
-}
 .messages.is-pick-mode {
   touch-action: pan-y;
 }
 
-.messages.is-pick-mode :is(.message, .aside-turn) {
+.messages.has-pick-ink :is(.message, .aside-turn) {
   position: relative;
   isolation: isolate;
+}
+.messages.is-pick-mode :is(.message, .aside-turn) {
   user-select: none;
   -webkit-user-select: none;
   -webkit-touch-callout: none;
@@ -123,34 +117,54 @@
   transition: none;
 }
 
-/* Independent Floating 52px Frosted Pen Dock & Review Drawer */
+/* The slot and the top-layer toolbar share the same two endpoints. */
+.input-area[data-picking] .pick-slot {
+  anchor-name: --pick-slot;
+  height: var(--pick-space);
+}
 .pick-shell {
+  container-type: inline-size;
   display: flex;
   flex-direction: column;
   align-items: center;
   gap: 8px;
-}
-.pick-shell.is-floating {
   position: fixed;
-  inset: auto 0 calc(96px + max(8px, calc(env(safe-area-inset-bottom, 0px) * 0.48))) 0;
-  margin: 0 auto;
+  inset: auto auto 68px 50%;
+  margin: 0;
   padding: 0;
   border: 0;
   background: transparent;
-  width: fit-content;
+  width: calc(100vw - 20px);
   height: fit-content;
-  max-width: calc(100vw - 16px);
   overflow: visible;
   z-index: 145;
   pointer-events: none;
+  translate: -50% 0;
+  transition: transform var(--motion-exit) ease-in-out;
+  @supports (width: anchor-size(width)) and (bottom: anchor(bottom)) {
+    position-anchor: --pick-slot;
+    left: anchor(center);
+    bottom: anchor(bottom);
+    width: anchor-size(width);
+  }
+  &.is-typing {
+    z-index: var(--z-float);
+    transition-duration: var(--motion-panel);
+  }
+  &:has(.pick-dock-grip:active) {
+    transition: none;
+  }
 }
-
 .pick-dock-grip {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 22px;
-  height: 44px;
+  position: absolute;
+  z-index: 1;
+  top: 0;
+  left: 50%;
+  translate: -50% 0;
+  display: grid;
+  place-items: center;
+  width: 90px;
+  height: 15px;
   padding: 0;
   border: none;
   border-radius: 10px;
@@ -158,18 +172,20 @@
   color: var(--text-muted);
   cursor: grab;
   touch-action: none;
-  flex-shrink: 0;
-}
-.pick-dock-grip:active {
-  cursor: grabbing;
-  color: var(--text-primary);
+  &:disabled {
+    cursor: default;
+  }
+  &:active {
+    cursor: grabbing;
+    color: var(--text-primary);
+  }
 }
 .pick-grip-dots {
-  width: 6px;
-  height: 14px;
-  background-image: radial-gradient(currentColor 1.25px, transparent 1.25px);
-  background-size: 4px 5px;
-  opacity: 0.7;
+  width: 32px;
+  height: 3px;
+  background: currentColor;
+  border-radius: 4px;
+  opacity: 0.32;
 }
 
 /* Committed translucent wash for full-page boxed regions (header, sidebar, composer, panels, board) */
@@ -185,6 +201,9 @@
   overflow: visible;
   pointer-events: none;
   z-index: 135;
+  &.is-typing {
+    z-index: var(--z-float);
+  }
 }
 .page-box-strip {
   position: fixed;
@@ -281,7 +300,7 @@
 }
 
 .pick-tray {
-  width: min(440px, calc(100vw - 16px));
+  width: 100%;
   max-width: 440px;
   pointer-events: auto;
   border-radius: 16px;
@@ -466,6 +485,18 @@
   padding: 8px 12px;
   border-top: 1px solid var(--glass-divider);
 }
+.pick-tray-foot .recipient-chip {
+  flex-shrink: 0;
+  margin: 0;
+}
+@media (max-width: 420px) {
+  .pick-tray-foot:has(.recipient-chip) {
+    gap: 4px;
+    & :is(.pick-tray-recipient, .pick-btn-attach) {
+      padding-inline: 6px;
+    }
+  }
+}
 .pick-tray-recipient {
   display: inline-flex;
   align-items: center;
@@ -522,20 +553,32 @@
   }
 }
 
-/* Single-row 52px floating frosted Dock */
 .pick-bar {
+  position: relative;
   display: flex;
   align-items: center;
-  flex-wrap: nowrap;
   gap: 2px;
-  width: fit-content;
-  max-width: min(456px, calc(100vw - 16px));
-  height: 52px;
-  padding: 3px 6px 3px 2px;
+  width: 100%;
+  max-width: 410px;
+  height: 58px;
+  padding: 11px 4px 3px;
   pointer-events: auto;
-  border-radius: 18px;
+  border-radius: 17px;
+  transition:
+    max-width var(--motion-exit) ease-in-out,
+    border-radius var(--motion-exit) ease-in-out,
+    border-color var(--motion-fast),
+    box-shadow var(--motion-fast);
 }
-
+.pick-shell.is-typing .pick-bar {
+  max-width: max(410px, 100%);
+  border-radius: var(--composer-radius, 15px) var(--composer-radius, 15px) 0 0;
+  background: var(--island-strong);
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--island-border));
+  border-bottom-color: transparent;
+  box-shadow: 0 -2px 6px color-mix(in srgb, var(--accent) 7%, transparent);
+  transition-duration: var(--motion-panel);
+}
 .pick-dock-icon {
   display: inline-flex;
   align-items: center;
@@ -555,8 +598,8 @@
     transform var(--motion-fast);
 }
 .pick-dock-icon .icon {
-  width: 18px;
-  height: 18px;
+  width: 16px;
+  height: 16px;
 }
 .pick-dock-icon:active {
   background: var(--bg-hover-strong);
@@ -566,18 +609,83 @@
 .pick-dock-danger {
   color: var(--error);
 }
-.pick-dock-box {
-  width: 36px;
+.pick-dock-box.is-active,
+.pick-dock-keyboard[aria-pressed="true"] {
+  background: var(--accent-soft);
+  color: var(--accent-text);
 }
-.pick-dock-box.is-active {
-  background: var(--accent-solid);
+.pick-dock-keyboard .icon {
+  width: 19px;
+  height: 19px;
+  stroke-width: 1.2;
+}
+
+/* One row of fixed targets. The selected tool's tint sits inside its target. */
+.pick-bar:not(.is-painting, .is-editing) {
+  --tool: clamp(26px, 10.65cqi, 40px);
+  display: grid;
+  grid-template-columns:
+    var(--tool) repeat(3, minmax(0, 44px)) repeat(3, var(--tool)) calc(var(--tool) + 4px)
+    var(--tool);
+  justify-content: center;
+  justify-items: center;
+  gap: 0;
+  & .pick-pens {
+    display: contents;
+  }
+  & :is(.pick-dock-icon, .pick-pen-btn, .pick-count-btn, .pick-dock-mic, .pick-btn-send) {
+    width: 100%;
+    min-width: 0;
+    height: 42px;
+    margin: 0;
+    padding-inline: 0;
+  }
+  & .pick-intent-icon {
+    width: min(84%, clamp(19px, 6.8cqi, 26px));
+  }
+  & :is(.pick-dock-box, .pick-dock-keyboard, .pick-pen-btn, .pick-dock-mic, .pick-btn-send) {
+    background-clip: content-box;
+    padding-block: 5px;
+    padding-inline: max(2px, (100% - 34px) / 2);
+    border-radius: 15px;
+    box-shadow: none;
+  }
+  & .pick-pen-btn[aria-pressed="true"] {
+    background-color: var(--warning-soft);
+  }
+  & .pick-pen-btn:nth-child(2)[aria-pressed="true"] {
+    background-color: var(--success-soft);
+  }
+  & .pick-pen-btn:nth-child(3)[aria-pressed="true"] {
+    background-color: var(--error-soft);
+  }
+  & .pick-count-btn {
+    gap: 1px;
+    font-size: 12px;
+  }
+  & .pick-count-caret {
+    width: 11px;
+  }
+}
+.pick-bar[data-bare] .pick-btn-send:enabled {
+  color: var(--text-secondary);
+  background-color: transparent;
+}
+.pick-shell:not(.is-typing) .pick-bar[data-bare] .pick-dock-mic:enabled {
   color: var(--on-solid);
+  background-color: var(--accent-solid);
 }
-.pick-bar.is-box-armed {
-  border-color: var(--accent-solid);
-  box-shadow:
-    0 0 0 1px var(--accent-solid),
-    var(--island-shadow);
+@media (width > 768px) and (height > 500px) {
+  .pick-shell:not(.is-typing) .pick-bar[data-bare] {
+    & .pick-dock-mic:enabled {
+      color: var(--text-secondary);
+      background-color: transparent;
+    }
+    & .pick-dock-keyboard:enabled {
+      color: var(--on-solid);
+      background-color: var(--accent-solid);
+    }
+  }
 }
 .pick-dock-text {
   height: 36px;
@@ -688,8 +796,8 @@
   align-items: center;
   justify-content: center;
   gap: 5px;
-  min-width: 40px;
-  height: 44px;
+  min-width: 38px;
+  height: 38px;
   padding: 0 8px;
   border: none;
   border-radius: 12px;
@@ -702,16 +810,17 @@
     color var(--motion-fast);
 }
 .pick-dock-mic .icon {
-  width: 18px;
-  height: 18px;
+  width: 20px;
+  height: 20px;
 }
 .pick-dock-mic.has-note {
   color: var(--accent-text);
 }
 .pick-dock-mic.is-recording {
-  height: 34px;
-  padding: 0 10px;
-  border-radius: 999px;
+  flex-direction: column;
+  gap: 2px;
+  padding: 0 2px;
+  border-radius: 12px;
   background: var(--error-soft);
   color: var(--error);
 }
@@ -916,7 +1025,7 @@
 }
 
 @media (hover: hover) {
-  .pick-dock-icon:where(:not(.is-active)):hover,
+  .pick-dock-icon:where(:not(.is-active, [aria-pressed="true"])):hover,
   .pick-pen-btn[aria-pressed="false"]:hover,
   .pick-intent-pill:hover,
   .pick-count-btn.has-picks:hover:not([aria-expanded="true"]),
@@ -941,6 +1050,7 @@
     .pick-dock-done,
     .pick-dock-text,
     .pick-btn-send,
+    .pick-dock-mic,
     .pick-tray-actions button
   ) {
     position: relative;
@@ -949,23 +1059,6 @@
       position: absolute;
       inset: -3px 0;
     }
-  }
-}
-
-@media (max-width: 380px) {
-  .pick-bar {
-    padding: 3px 4px;
-    gap: 1px;
-  }
-  .pick-dock-icon,
-  .pick-dock-mic {
-    width: 34px;
-    min-width: 34px;
-    padding: 0 3px;
-  }
-  .pick-count-btn {
-    min-width: 32px;
-    padding: 0 3px;
   }
 }
 
@@ -983,15 +1076,6 @@
 
 .pick-btn-send {
   position: relative;
-}
-
-.pick-send-avatar {
-  position: absolute;
-  right: -4px;
-  bottom: -4px;
-  border-radius: 50%;
-  box-shadow: 0 0 0 2px var(--overlay-fill);
-  pointer-events: none;
 }
 
 .pick-choices {

@@ -15,6 +15,8 @@ import {
 import { createHash } from "crypto";
 import { DatabaseSync } from "node:sqlite";
 import type { Message, MessageQuote, WorkspaceState } from "../../src/workspace/types";
+import { historyKey } from "../../src/session/acp/capabilities";
+import { historyReferences, readHistoryPart } from "../../src/project/history-references";
 import { ProjectStore } from "../../src/project/store";
 
 import type { StreamEvent } from "../../src/session/types";
@@ -424,9 +426,27 @@ describe("a real server saving histories", () => {
         userMsg("u1", "Check memory usage", 1000),
         msg("a1", "Memory looks clean.", 1001),
       ]),
+      ws("waiting", [
+        msg("old", "Earlier answer", 1100),
+        userMsg("latest", "One more question", 1101),
+      ]),
     ]);
     await using server = await start(fixture);
-    expect(initialWorkspace(server.frames, "ws-a").lastPreview).toBe("Memory looks clean.");
+    expect(initialWorkspace(server.frames, "ws-a")).toMatchObject({
+      messages: [],
+      lastPreview: "Memory looks clean.",
+      lastExchange: {
+        kind: "agent",
+        id: "a1",
+        agentId: "a-1",
+        prompt: { id: "u1", text: "Check memory usage" },
+      },
+    });
+    expect(initialWorkspace(server.frames, "waiting")).toMatchObject({
+      messages: [],
+      lastPreview: "One more question",
+      lastExchange: { kind: "user", id: "latest" },
+    });
 
     const session = server.session("ws-a");
     Object.assign(session, {
@@ -494,7 +514,7 @@ describe("a real server saving histories", () => {
     expect(mitFiles).toHaveLength(20);
     expect(mitFiles[0]).toMatchObject({ projectId: "active", path: "MIT-LICENSE.md" });
 
-    // OR evaluates all clauses; code -exclude runs on full lines before 4-hit cap; from: suppresses repo hits.
+    // OR evaluates all clauses; code -exclude runs on full lines; from: suppresses repo hits.
     expect((await run("nonexistent OR MIT-LICENSE")).some((h) => h.path === "MIT-LICENSE.md")).toBe(
       true,
     );
@@ -520,7 +540,35 @@ describe("a real server saving histories", () => {
     expect(fwd.hits.map(key)).toEqual(rev.hits.map(key));
   });
 
-  it("supersedes pending note and repository searches without a clearing request", async () => {
+  it("returns file and code matches past the 200th result of one repository", async () => {
+    const { root } = seed([]);
+    execFileSync("git", ["init", "-q"], { cwd: root });
+    const filenames = Array.from({ length: 221 }, (_, i) => `needle-${100 + i}.txt`);
+    for (const name of filenames) fs.writeFileSync(path.join(root, name), "");
+    fs.writeFileSync(
+      path.join(root, "code.txt"),
+      "needle" +
+        "x".repeat(1_100_000) +
+        "\n" +
+        "needle\n".repeat(220) +
+        "x".repeat(450) +
+        " needle\n",
+    );
+    const projects = [{ id: "repo", name: "Repo", root, leadWorkspaceId: "ws", createdAt: 1 }];
+    for (const offset of [180, 200, 220, 240]) {
+      const page = await repoHitsPage({ projects, query: "needle" }, new AbortController().signal, {
+        offset,
+      });
+      const expected = filenames.slice(offset, offset + 20);
+      expect(page.more, `offset ${offset}`).toBe(offset + 20 < filenames.length);
+      expect(page.hits.filter((h) => h.kind === "file").map((h) => h.path)).toEqual(expected);
+      expect(page.hits.filter((h) => h.kind === "code").map((h) => [h.path, h.line])).toEqual(
+        expected.map((_, i) => ["code.txt", offset + i + 2]),
+      );
+    }
+  });
+
+  it("supersedes pending searches and continues note-only results past the first page", async () => {
     const lead = ws("ws-lead", []);
     const fixture = seed([lead]);
     const store = new ProjectStore(fixture.base);
@@ -555,9 +603,28 @@ describe("a real server saving histories", () => {
     search("modules.txt", true);
     const query = "@“Core Library” “design module”。";
     search(query);
-    await vi.waitFor(() =>
-      expect(responses).toMatchObject([{ query, hits: Array(20).fill({ kind: "note" }) }]),
+    await vi.waitFor(() => expect(responses).toHaveLength(1));
+    expect(responses).toMatchObject([
+      { query, hits: Array(20).fill({ kind: "note" }), more: true },
+    ]);
+    running.send({ type: "search", query, palette: true, offset: 50 });
+    const second = await running.next("search_results");
+    expect(second).toMatchObject({
+      query,
+      offset: 50,
+      hits: Array(4).fill({ kind: "note" }),
+      more: false,
+    });
+    const slugs = (hits: unknown) => (hits as { targetId: string }[]).map((h) => h.targetId);
+    expect([...slugs((responses[0] as Frame).hits), ...slugs(second.hits)].sort()).toEqual(
+      Array.from({ length: 24 }, (_, i) => `note-${i}`).sort(),
     );
+    running.send({ type: "search", query, palette: true, offset: 50_050 });
+    expect(await running.next("search_results")).toMatchObject({
+      offset: 50_050,
+      hits: [],
+      more: false,
+    });
   });
 
   it("supports Google AND, -exclude, from:author, and multi-term snippets in palette search", async () => {
@@ -605,15 +672,25 @@ describe("a real server saving histories", () => {
     ]);
   });
 
-  it("paginates palette search with more flag and offset without duplicates", async () => {
+  it("offers palette continuation only once history and notes have both contributed", async () => {
     const msgs = Array.from({ length: 65 }, (_, i) =>
       msg(`m-${i}`, `包含高频字的消息 的 编号 ${i}`, 1000 + i),
     );
-    await using server = await start(seed([ws("ws-page", msgs, 5)]));
+    const room = ws("ws-page", msgs, 5);
+    const fixture = seed([room]);
+    const store = new ProjectStore(fixture.base);
+    const project = store.create("Core Library", fixture.root);
+    store.save({ ...project, lead: { hostId: "local", workspaceId: room.state.id } });
+    fs.writeFileSync(path.join(store.notesDir(project.id), "design.md"), "项目的设计");
+    await using server = await start(fixture);
 
     server.send({ type: "search", query: "的", palette: true });
+    const preview = await server.next("search_results");
+    expect(preview.hits).toHaveLength(50);
+    expect(preview.more).toBeUndefined();
     const page1 = await server.next("search_results");
-    expect((page1.hits as unknown[]).length).toBe(50);
+    expect(page1.hits).toHaveLength(51);
+    expect((page1.hits as unknown[]).at(-1)).toMatchObject({ kind: "note", targetId: "design" });
     expect(page1.more).toBe(true);
     expect(page1.offset).toBeUndefined();
 
@@ -626,5 +703,224 @@ describe("a real server saving histories", () => {
     const ids1 = new Set((page1.hits as Array<{ messageId: string }>).map((h) => h.messageId));
     const ids2 = (page2.hits as Array<{ messageId: string }>).map((h) => h.messageId);
     expect(ids2.every((id) => !ids1.has(id))).toBe(true);
+  });
+
+  it("keeps committed histories summarized in RAM, serves point-read details without waking archives, and preserves full rows across restarts", async () => {
+    const activeToolOut = "A".repeat(4000);
+    const archivedToolOut = "B".repeat(3000);
+    const childEvents: StreamEvent[] = [{ kind: "text", content: "archived child detail" }];
+    const activeReply = msg("a-rich", "final answer", 1001, {
+      events: [
+        {
+          kind: "tool_use",
+          toolName: "Bash",
+          toolUseId: "t-active",
+          content: "**Bash**\n```bash\ncat big.log\n```",
+          toolResult: activeToolOut,
+        },
+        { kind: "thinking", content: "deep thoughts".repeat(100) },
+      ],
+    });
+    const archivedReply = msg("arch-rich", "archived answer", 900, {
+      events: [
+        {
+          kind: "tool_use",
+          toolName: "Read",
+          toolUseId: "t-arch",
+          content: "**Read**\nfile.ts",
+          toolResult: archivedToolOut,
+        },
+        {
+          kind: "subagent_start",
+          content: "",
+          subagent: {
+            taskId: "sub-arch",
+            description: "scout",
+            status: "completed",
+            events: childEvents,
+          },
+        },
+        {
+          kind: "subagent_done",
+          content: "",
+          subagent: {
+            taskId: "sub-arch",
+            description: "scout",
+            status: "completed",
+            eventCount: 1,
+          },
+        },
+      ],
+    });
+    const fixture = seed([
+      ws("ws-a", [userMsg("u-1", "hi", 1000), activeReply]),
+      ws("ws-arch", [archivedReply], 5),
+    ]);
+
+    {
+      await using server = await start(fixture);
+      const activeWs = server.live("ws-a");
+      const archivedWs = server.live("ws-arch");
+
+      // Active workspace loads committed messages as read-only summaries; archived stays unloaded.
+      const resident = activeWs.findMessage("a-rich")!;
+      expect(resident.detail).toBe("summary");
+      expect(resident.events?.[0]).toMatchObject({ resultLength: activeToolOut.length });
+      expect(resident.events?.[0]).not.toHaveProperty("toolResult");
+      expect(archivedWs.messagesLoaded).toBe(false);
+
+      // load_message_details point-reads full events from history.db without mutating summary residency.
+      server.send({ type: "load_message_details", workspaceId: "ws-a", messageId: "a-rich" });
+      const activeDetails = await server.next("message_details");
+      expect((activeDetails.events as StreamEvent[])[0].toolResult).toBe(activeToolOut);
+      expect(activeWs.findMessage("a-rich")?.detail).toBe("summary");
+
+      // Archived detail & subagent trace point-read directly without waking the archived workspace.
+      server.send({ type: "load_message_details", workspaceId: "ws-arch", messageId: "arch-rich" });
+      const archDetails = await server.next("message_details");
+      expect((archDetails.events as StreamEvent[])[0].toolResult).toBe(archivedToolOut);
+      server.send({
+        type: "load_subagent_trace",
+        requestId: 41,
+        workspaceId: "ws-arch",
+        messageId: "arch-rich",
+        taskId: "sub-arch",
+        limit: 5,
+      });
+      const archTrace = await server.next("subagent_trace_page");
+      expect(archTrace).toMatchObject({ requestId: 41, events: childEvents, totalEvents: 1 });
+      expect(archivedWs.messagesLoaded).toBe(false);
+
+      // ACP history references and readHistoryPart resolve both resident content and summarized tool outputs.
+      const host = server.server["workspaceHub"].projectHost();
+      const contentKey = historyKey("final answer");
+      const toolKey = historyKey(activeToolOut, "t-active");
+      expect(historyReferences(host, activeWs, "a-1", [contentKey, toolKey])).toEqual({
+        [contentKey]: `ws-a/a-rich/${contentKey}`,
+        [toolKey]: `ws-a/a-rich/${toolKey}`,
+      });
+      expect(
+        readHistoryPart(activeWs, "a-rich", toolKey, (w, id) => host.readFullMessage?.(w, id)),
+      ).toBe(activeToolOut);
+      expect(activeWs.findMessage("a-rich")?.detail).toBe("summary");
+
+      // Direct reference read on an unloaded archive point-reads without waking the archive.
+      const archToolKey = historyKey(archivedToolOut, "t-arch");
+      expect(
+        readHistoryPart(archivedWs, "arch-rich", archToolKey, (w, id) =>
+          host.readFullMessage?.(w, id),
+        ),
+      ).toBe(archivedToolOut);
+      expect(archivedWs.messagesLoaded).toBe(false);
+
+      // Shutdown flushAll() must never overwrite full rows on disk with resident summaries.
+      server.server["residency"].flushAll();
+    }
+
+    expect(rows(fixture.base, "ws-a").find((m) => m.id === "a-rich")?.events?.[0].toolResult).toBe(
+      activeToolOut,
+    );
+    expect(
+      rows(fixture.base, "ws-arch").find((m) => m.id === "arch-rich")?.events?.[0].toolResult,
+    ).toBe(archivedToolOut);
+  });
+
+  it("pins full events across async contextPending and hydrates before late tool_result mutations", async () => {
+    const initialOut = "original-tool-output-".repeat(20);
+    const lateOut = "updated-late-tool-output-".repeat(20);
+    const fixture = seed([
+      ws("ws-a", [
+        msg("a-old", "old reply", 900, {
+          events: [
+            {
+              kind: "tool_use",
+              toolName: "Bash",
+              toolUseId: "t-old",
+              content: "**Bash**\necho old",
+              toolResult: initialOut,
+            },
+            { kind: "thinking", content: "preserve-this-thinking" },
+          ],
+        }),
+      ]),
+    ]);
+
+    await using server = await start(fixture);
+    const workspace = server.live("ws-a");
+    const session = server.session("ws-a");
+
+    // 1. Late tool_result targeting a summarized message hydrates full events before mutating & saving.
+    expect(workspace.findMessage("a-old")?.detail).toBe("summary");
+    session.emit("event", { kind: "tool_result", toolUseId: "t-old", content: lateOut });
+    server.server["residency"].flush("ws-a");
+    expect(workspace.findMessage("a-old")?.detail).toBe("summary");
+    const savedOld = rows(fixture.base, "ws-a").find((m) => m.id === "a-old")!;
+    expect(savedOld.events?.[0].toolResult).toBe(lateOut);
+    expect(savedOld.events?.[1].content).toBe("preserve-this-thinking");
+
+    // 2. Async contextPending keeps the finished message full across flush so message_done emits full events.
+    let resolveContext!: (usage: { tokens: number; window: number } | null) => void;
+    const contextPending = new Promise<{ tokens: number; window: number } | null>((resolve) => {
+      resolveContext = resolve;
+    });
+    const beforeFrames = server.frames.length;
+    session.emit("event", { kind: "thinking", content: "full-turn-thinking" });
+    session.emit("event", {
+      kind: "tool_use",
+      toolName: "Read",
+      toolUseId: "t-live",
+      content: "**Read**\nsrc/app.ts",
+    });
+    session.emit("event", { kind: "tool_result", toolUseId: "t-live", content: "live-file-body" });
+    session.emit("event", { kind: "text_delta", content: "Done." });
+    session.emit("event", { kind: "result", content: "", context: null }, { contextPending });
+    const liveReply = workspace.messages.at(-1)!;
+    server.server["residency"].flush("ws-a");
+    // Pinned full while contextPending is still unresolved.
+    expect(workspace.findMessage(liveReply.id)?.detail).toBeUndefined();
+
+    resolveContext({ tokens: 42_000, window: 200_000 });
+    const doneFrame = await server.wait(
+      (f) =>
+        f.type === "message_done" &&
+        f.messageId === liveReply.id &&
+        (f.context as { tokens?: number } | undefined)?.tokens === 42_000,
+      beforeFrames,
+    );
+    // The follow-up message_done frame carries full events, never summarized ones.
+    expect(doneFrame).toMatchObject({
+      lastPreview: "Done.",
+      lastExchange: { kind: "agent", id: liveReply.id, agentId: liveReply.agentId },
+    });
+    const doneEvents = doneFrame.events as StreamEvent[];
+    expect(doneEvents[0].content).toBe("full-turn-thinking");
+    expect(doneEvents[1].toolResult).toBe("live-file-body");
+
+    // After flush commits the updated context, the message demotes cleanly to summary.
+    server.server["residency"].flush("ws-a");
+    expect(workspace.findMessage(liveReply.id)?.detail).toBe("summary");
+    const savedLive = rows(fixture.base, "ws-a").find((m) => m.id === liveReply.id)!;
+    expect(savedLive.context).toEqual({ tokens: 42_000, window: 200_000 });
+    expect(savedLive.events?.[1].toolResult).toBe("live-file-body");
+
+    // 3. If hydrating a known summarized owner fails during a newer turn, do not attribute the
+    // late tool_result to the active reply.
+    const residencySpy = vi
+      .spyOn(server.server["residency"], "readFullMessage")
+      .mockReturnValue(undefined);
+    try {
+      session.emit("event", { kind: "text_delta", content: "New turn reply" });
+      const newerReply = workspace.messages.at(-1)!;
+      expect(newerReply.id).not.toBe("a-old");
+      session.emit("event", {
+        kind: "tool_result",
+        toolUseId: "t-old",
+        content: "must-not-leak-into-new-turn",
+      });
+      expect(newerReply.events).toEqual([]);
+      expect(workspace.findMessage("a-old")?.detail).toBe("summary");
+    } finally {
+      residencySpy.mockRestore();
+    }
   });
 });

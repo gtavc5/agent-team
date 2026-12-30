@@ -5,6 +5,7 @@ import { genId } from "../storage/id";
 import { createScratch } from "../storage/layout";
 import { diskSpelling } from "../storage/path-identity";
 import { gitHead, repositoryRoot } from "../repo/git";
+import type { HostSessionHandle } from "../session/handle";
 import type { PanelToolset } from "../session/panel-tools";
 import { isLeadInput } from "../workspace/delivery-queue";
 import type { Workspace } from "../workspace/workspace";
@@ -30,6 +31,7 @@ import {
   asideToolset,
   leadToolset,
   chatToolset,
+  forAgent,
   questionOnlyToolset,
   withCollaborationContract,
   withProjectLocalInstructions,
@@ -76,11 +78,22 @@ export class ProjectManager {
       host: this.host,
       requireActive: (id) => this.requireActive(id),
       journal: (id) => this.reporting.journal(id),
-      awaitsUser: (w) => this.awaitsUser(w),
       onQueuedMessage: (w) => this.reporting.showAwaiting(w),
       onStopWorker: (w) => {
         this.reporting.dropQueuedFromLead(w);
         this.reporting.markAnswered(w);
+      },
+      onLeadIntervention: (projectId, sessionId) => {
+        if (this.reporting.cancelReviewLoopsLocked(projectId, sessionId, "lead_intervention")) {
+          queueMicrotask(() => {
+            if (this.store.get(projectId)?.status === "active")
+              void this.reporting
+                .drainInbox(projectId)
+                .catch((error) =>
+                  console.error(`[projects] ${projectId}: lead intervention drain failed`, error),
+                );
+          });
+        }
       },
     });
     this.reporting = new ProjectReporting({
@@ -108,6 +121,12 @@ export class ProjectManager {
       cancelTimer: (t) => this.dispatch.cancelTimer(t),
       assertDispatchAllowed: () => this.dispatch.assertDispatchAllowed(),
       deliver: (...args) => this.dispatch.deliver(...args),
+      dispatchProxyInspect: (projectId, authorReport) =>
+        this.dispatch.dispatchProxyInspect(projectId, authorReport),
+      dispatchProxyRework: (projectId, authorReport, evidenceReport) =>
+        this.dispatch.dispatchProxyRework(projectId, authorReport, evidenceReport),
+      applyProxyAccept: (projectId, authorReport, evidenceReport) =>
+        this.dispatch.applyProxyAccept(projectId, authorReport, evidenceReport),
     });
     this.recovery = new LeadRecovery({
       journal: (w) => this.reporting.journal(w.projectLink!.projectId),
@@ -436,7 +455,7 @@ export class ProjectManager {
   }
 
   private checkedMembers(id: string) {
-    this.requireActive(id);
+    this.store.require(id);
     const members = this.members(id);
     const lead = this.leadOf(id);
     if (
@@ -503,6 +522,8 @@ export class ProjectManager {
     for (const w of workers) {
       if (!reports) {
         w.pendingLeadReview = false;
+        w.reviewStatus = undefined;
+        void this.reporting.cancelReviewLoops(w, "session_unavailable");
         this.clearLeadWork(w, reports === undefined);
       }
       this.refreshPanelTools(w);
@@ -526,9 +547,22 @@ export class ProjectManager {
       this.clearLeadWork(w, true);
   }
 
-  delete(id: string): void {
+  delete(id: string): void | Promise<void> {
+    // A sealed project may still be releasing handles. Never reopen a worker
+    // while that teardown can still detach its listeners.
+    if (this.store.require(id).status === "sealed") {
+      return this.commitLock.run(id, async () => {
+        const { lead, workers } = this.checkedMembers(id);
+        await this.reopenMembers(workers, () => this.changeLinks(workers));
+        this.deleteLead(id, lead, workers);
+      });
+    }
     const { lead, workers } = this.checkedMembers(id);
     this.changeLinks(workers);
+    this.deleteLead(id, lead, workers);
+  }
+
+  private deleteLead(id: string, lead: Workspace, workers: Workspace[]): void {
     this.recovery.cancel(lead);
     this.host.removeWorkspace(lead.id);
     try {
@@ -556,8 +590,10 @@ export class ProjectManager {
     await this.commitLock
       .run(id, () => {
         const project = this.store.get(id);
-        if (project?.status === "active" && this.leadOnline(project))
+        if (project?.status === "active" && this.leadOnline(project)) {
+          this.reporting.cancelReviewLoopsLocked(id, workspace.id, "session_unavailable");
           this.board.forgetSession(id, workspace.id);
+        }
       })
       .catch((error) => console.error("[projects] forget", error));
   }
@@ -592,6 +628,43 @@ export class ProjectManager {
     });
   }
 
+  unsealProject(id: string): Promise<void> {
+    return this.commitLock.run(id, async () => {
+      const project = this.store.require(id);
+      if (project.status === "active") return;
+      const { lead, workers } = this.checkedMembers(id);
+      const members = [lead, ...workers];
+      await this.reopenMembers(members, () =>
+        this.store.save({ ...project, status: "active", sealedAt: null, sealedReason: null }),
+      );
+      for (const w of members) {
+        this.refreshPanelTools(w);
+        this.host.workspaceChanged(w);
+      }
+      this.changed(id);
+    });
+  }
+
+  private async reopenMembers(members: Workspace[], commit: () => void): Promise<void> {
+    const children = members.flatMap((w) => [...(this.host.asidesOf?.(w.id) ?? [])]);
+    const rooms = [...members, ...children].filter((w) => w.sealed);
+    for (const w of rooms) this.requireHistory(w);
+    // Persist rooms first: on a crash the still-sealed project drives startup repair.
+    try {
+      for (const w of rooms) {
+        w.unseal();
+        this.host.saveWorkspaceNow(w);
+      }
+      commit();
+    } catch (error) {
+      // Keep the lock until every handle is released, even if the same disk
+      // failure also prevents saving the rollback. Report the original error.
+      await Promise.allSettled(rooms.map((w) => w.seal()));
+      throw error;
+    }
+    for (const child of children) this.host.workspaceChanged(child);
+  }
+
   // The user switches whether a worker session reports to the lead. One
   // that stops loses what the lead had queued for it.
   setReporting(workspaceId: string, reports: boolean): void {
@@ -599,6 +672,7 @@ export class ProjectManager {
     const link = w?.projectLink;
     if (!w || link?.role !== "worker")
       throw new Error("Only a project's sessions report to its lead");
+    this.requireActive(link.projectId);
     const { workers } = this.checkedMembers(link.projectId);
     if (!workers.includes(w)) throw new Error("Session no longer belongs to this project");
     if (!reports === (link.unreported === true)) return;
@@ -613,28 +687,29 @@ export class ProjectManager {
     const projectId = (workspace.aside ? this.host.workspace(parentId) : workspace)?.projectLink
       ?.projectId;
     const grants = (name: string) => set.tools.some((t) => t.name === name && t.access === "read");
-    if (!grants("current_task") && !grants("read_entry")) return set;
-    set.continuity = async (agentId, keys, task, excludeInput) => {
-      const parent = this.host.workspace(parentId);
-      const link = parent?.projectLink;
-      if (
-        !parent ||
-        link?.projectId !== projectId ||
-        (projectId && this.store.get(projectId)?.status !== "active") ||
-        !workspace.agents.has(agentId)
-      )
-        return { activeWork: "", references: {} };
-      const references =
-        grants("read_entry") && !link?.isolated
-          ? historyReferences(this.host, workspace, agentId, keys)
-          : {};
-      const activeWork =
-        task && !workspace.aside && grants("current_task")
-          ? await this.board.currentTask(workspace.id, undefined, true, excludeInput)
-          : "";
-      return { activeWork, references };
-    };
-    return set;
+    if (grants("current_task") || grants("read_entry")) {
+      set.continuity = async (agentId, keys, task, excludeInput) => {
+        const parent = this.host.workspace(parentId);
+        const link = parent?.projectLink;
+        if (
+          !parent ||
+          link?.projectId !== projectId ||
+          (projectId && this.store.get(projectId)?.status !== "active") ||
+          !workspace.agents.has(agentId)
+        )
+          return { activeWork: "", references: {} };
+        const references =
+          grants("read_entry") && !link?.isolated
+            ? historyReferences(this.host, workspace, agentId, keys)
+            : {};
+        const activeWork =
+          task && !workspace.aside && grants("current_task")
+            ? await this.board.currentTask(workspace.id, undefined, true, excludeInput)
+            : "";
+        return { activeWork, references };
+      };
+    }
+    return forAgent(set, workspace, agentId ?? workspace.resolveAgent()?.info.id);
   }
 
   private workspaceToolset(workspace: Workspace, agentId?: string): PanelToolset {
@@ -696,7 +771,10 @@ export class ProjectManager {
     const link = workspace.projectLink;
     const project = link && this.store.get(link.projectId);
     const language = this.host.userLanguage?.();
-    if (!link) return chatToolset(this.api, workspace.id, language);
+    if (!link) {
+      const name = workspace.agents.size === 1 ? workspace.resolveAgent()?.info.name : undefined;
+      return chatToolset(this.api, workspace.id, name, language);
+    }
     if (!project) return questionOnlyToolset(language);
     const notes = this.store.notesDir(project.id);
     if (link.role !== "lead") {
@@ -727,15 +805,26 @@ export class ProjectManager {
     );
   }
 
+  applyPanelTools(w: Workspace, replacedSession?: HostSessionHandle): void {
+    for (const { info, session } of w.agents.values()) {
+      if (!replacedSession || session === replacedSession)
+        session.setPanelTools?.(this.toolsFor(w, info.id));
+    }
+  }
+
   private refreshPanelTools(w: Workspace): void {
-    for (const a of w.agents.values()) a.session.setPanelTools?.(this.toolsFor(w, a.info.id));
+    this.applyPanelTools(w);
     if (!w.aside && this.host.asidesOf) {
-      for (const aside of this.host.asidesOf(w.id)) this.refreshPanelTools(aside);
+      for (const aside of this.host.asidesOf(w.id)) this.applyPanelTools(aside);
     }
   }
 
   workerIdle(w: Workspace): void {
     this.reporting.workerIdle(w);
+  }
+
+  userStopped(w: Workspace): void {
+    void this.reporting.cancelReviewLoops(w, "user_stop");
   }
 
   showAwaiting(w: Workspace, live = false): void {
@@ -809,6 +898,23 @@ export class ProjectManager {
         if (project?.status === "active" && this.leadOnline(project)) {
           this.reporting.reconcileWork(id, worker.id);
           this.reporting.refreshReviews(id);
+          const hasHeldForWorker = this.reporting
+            .journal(id)
+            .list()
+            .some(
+              (r) =>
+                r.leadDelivery.state === "held_for_review" &&
+                r.reviewRoute?.role === "author" &&
+                r.reviewRoute.binding.sessionId === worker.id,
+            );
+          if (hasHeldForWorker) {
+            queueMicrotask(() => {
+              if (this.store.get(id)?.status === "active")
+                void this.reporting
+                  .drainInbox(id)
+                  .catch((error) => console.error("[projects] review reconcile", error));
+            });
+          }
         }
       })
       .catch((error) => console.error("[projects] assignment settlement", error));

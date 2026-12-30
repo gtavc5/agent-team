@@ -1,16 +1,10 @@
-import * as fs from "node:fs";
-import * as path from "node:path";
+import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { it, expect } from "vitest";
 import { leadToolset, type PanelApi } from "../../src/project/tools";
 import type { Project } from "../../src/project/store";
 import { extractPiToolResultText, formatPiToolUse } from "../../src/session/pi-tool-format";
 import { formatPanelTool } from "../../src/session/types";
-function restoredMessage(name: string) {
-  const file = path.join(__dirname, "../snap/pi/messages", `${name}.jsonl`);
-  const [, response] = fs.readFileSync(file, "utf8").trim().split("\n");
-  const entry = JSON.parse(response) as { frame: { data: { messages: unknown[] } } };
-  return entry.frame.data.messages[0];
-}
+import { piFrames } from "../snap/pi-wire";
 
 it("treats null as omitted only for known optional builtin arguments", () => {
   const formatted = formatPiToolUse("grep", { pattern: "a", path: null, extra: null });
@@ -25,11 +19,10 @@ it.each([
   ["openai-read", ""], // Explicit nulls, not omitted keys.
   ["gemini-read", " · offset 1 · limit 120"],
 ])("formats the actual %s call in one line", (name, suffix) => {
-  const {
-    content: [call],
-  } = restoredMessage(name) as {
-    content: { name: string; arguments: Record<string, unknown> }[];
-  };
+  const [response] = piFrames(`messages/${name}`);
+  const { messages } = response.data as { messages: AssistantMessage[] };
+  const [call] = messages[0].content;
+  if (call.type !== "toolCall") throw Error("Missing recorded Read call");
   expect(formatPiToolUse(call.name, call.arguments)).toEqual({
     toolName: "read",
     toolSource: "builtin",
@@ -57,10 +50,10 @@ it("normalizes legacy Edit keys while preserving unknown options", () => {
   expect(result.content).toContain('"replaceAll": true');
 });
 
-it.each([30, null])("formats Bash arguments %j without a summary or JSON block", (timeout) => {
-  const result = formatPiToolUse("bash", { command: "npm test", timeout });
+it("omits an explicit null Bash timeout from the command and metadata", () => {
+  const result = formatPiToolUse("bash", { command: "npm test", timeout: null });
   expect(result.content).toBe("**Bash**\n```bash\nnpm test\n```");
-  expect(result.timeoutSeconds).toBe(timeout ?? undefined);
+  expect(result.timeoutSeconds).toBeUndefined();
 });
 
 it("normalizes bridge-owned tools and appends arguments absent from the panel first line", () => {

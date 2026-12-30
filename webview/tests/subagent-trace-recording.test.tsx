@@ -96,6 +96,11 @@ it("keeps running Pi subagents on their launch reply after a status request", as
           expect(within(item).getByRole("img", { name: "running" })).toBeTruthy();
           expect(within(item).getByTitle("Cancel this subagent")).toBeTruthy();
         }
+        // A loaded child trace renders its own events, without a second skip rail.
+        const child = toggle("Alpha").closest<HTMLElement>(".subagent-item")!;
+        fireEvent.click(toggle("Alpha"));
+        await within(child).findByText("example in fixture.ts");
+        expect(child.querySelector(".step-rail-col")).toBeNull();
       } finally {
         tape.player.close();
         app.unmount();

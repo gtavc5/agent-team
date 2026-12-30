@@ -102,8 +102,8 @@ import {
   type ChatWidthPreference,
 } from "../workspace/chatWidth";
 import { LazyOverlay } from "../workspace/LazyOverlay";
-import { ReportSwitch } from "../workspace/ReportSwitch";
-import { agentState, isAgentActive, pillLabel, sessionState } from "../workspace/agents";
+import { ReportingMenu } from "../workspace/ReportSwitch";
+import { agentState, pillLabel, sessionState } from "../workspace/agents";
 import { AgentAvatar } from "../workspace/avatar";
 
 // File links and images share the source workspace of a forwarded report.
@@ -144,7 +144,7 @@ export interface WorkspaceShellActions extends UiWork {
   revealAside: (wsId: string, anchorId: string, asideId: string, advisorId: string) => void;
   searchJump: (wsId: string, msgId: string, query: string) => boolean | void;
   openFile: (wsId: string, path: string, line?: number) => void;
-  showPanel: (id: "files" | "stats" | "terminal" | "agents") => void;
+  showPanel: (id: "files" | "changes" | "stats" | "terminal" | "agents") => void;
   hidePanel: () => void;
   hidePanelOnPhone?: () => void;
 }
@@ -205,6 +205,7 @@ function sameAgentPanelMetadata(a: AgentInfo, b: AgentInfo): boolean {
     a === b ||
     (a.id === b.id &&
       a.name === b.name &&
+      a.isDefault === b.isDefault &&
       a.color === b.color &&
       a.avatar === b.avatar &&
       a.model === b.model &&
@@ -218,6 +219,7 @@ function sameAgentPanelMetadata(a: AgentInfo, b: AgentInfo): boolean {
       a.canSwitchBackend === b.canSwitchBackend &&
       a.networkWaiting === b.networkWaiting &&
       a.retryPending === b.retryPending &&
+      (a.lastStreamAt != null) === (b.lastStreamAt != null) &&
       a.context === b.context &&
       a.outputSpeed === b.outputSpeed &&
       a.backgroundTasks === b.backgroundTasks)
@@ -243,6 +245,10 @@ function sameAgentsPanelSessions(a: Workspace[], b: Workspace[]): boolean {
           w.pendingDecision === other.pendingDecision &&
           w.needsReview === other.needsReview &&
           w.pendingLeadReview === other.pendingLeadReview &&
+          w.reviewStatus?.state === other.reviewStatus?.state &&
+          w.reviewStatus?.round === other.reviewStatus?.round &&
+          w.reviewStatus?.maxRounds === other.reviewStatus?.maxRounds &&
+          w.reviewStatus?.reviewerName === other.reviewStatus?.reviewerName &&
           w.lastMessageAt === other.lastMessageAt &&
           w.createdAt === other.createdAt &&
           (w.agents === other.agents ||
@@ -508,16 +514,23 @@ function ToolSidePanel({
   onOpenFile: (path: string) => void;
   chrome: ReturnType<typeof useWorkspacePanels>["filesChrome"];
 }) {
-  const tr = useT();
-  const baseContextState = (wsId: string) => ({ wsId, loading: true, refreshToken: 0 });
+  const baseContextState = (wsId: string) => ({
+    wsId,
+    loading: true,
+    refreshing: false,
+    refreshToken: 0,
+  });
   const [contextState, setContextState] = useState(() => baseContextState(workspace.id));
+  const tr = useT();
   const currentContext =
     contextState.wsId === workspace.id ? contextState : baseContextState(workspace.id);
+  if (contextState.refreshing && (openPanel !== "stats" || contextState.wsId !== workspace.id))
+    setContextState(baseContextState(workspace.id));
   const setContextLoading = useCallback(
     (loading: boolean) =>
       setContextState((previous) => {
         const base = previous.wsId === workspace.id ? previous : baseContextState(workspace.id);
-        return base.loading === loading ? previous : { ...base, loading };
+        return base.loading === loading ? previous : { ...base, loading, refreshing: false };
       }),
     [workspace.id],
   );
@@ -536,14 +549,23 @@ function ToolSidePanel({
         aria-label={tr("refresh")}
         title={tr("refresh")}
         disabled={currentContext.loading}
+        aria-busy={currentContext.refreshing}
         onClick={() =>
           setContextState((previous) => {
             const base = previous.wsId === workspace.id ? previous : baseContextState(workspace.id);
-            return { ...base, loading: true, refreshToken: base.refreshToken + 1 };
+            return {
+              ...base,
+              loading: true,
+              refreshing: true,
+              refreshToken: base.refreshToken + 1,
+            };
           })
         }
       >
-        <Icon name="refresh" />
+        <Icon
+          name="refresh"
+          className={currentContext.refreshing ? "action-spinning" : undefined}
+        />
       </button>
     ) : undefined;
   // Share one SidePanel shell across Files, Changes, and Session context so tab switches
@@ -747,7 +769,6 @@ export interface WorkspaceViewProps {
   selectWorkspace: (id: string, action?: SwitchAction) => boolean;
   openAddAgent: (workspaceId: string) => void;
   openCodexSetup: () => void;
-  onCreateWorkspace?: () => void;
   setNotice: (notice: Notice) => void;
   toasts: ReactNode;
   shellActionsRef: RefObject<WorkspaceShellActions>;
@@ -767,7 +788,6 @@ export const WorkspaceView = memo(function WorkspaceView({
   selectWorkspace,
   openAddAgent,
   openCodexSetup,
-  onCreateWorkspace,
   setNotice,
   toasts,
   shellActionsRef,
@@ -1309,11 +1329,12 @@ export const WorkspaceView = memo(function WorkspaceView({
         client.clearContext(id, agentId);
       },
       onRemoveAgent: client.removeAgent,
+      onSetDefaultAgent: client.setDefaultAgent,
       // Through the chat, so the switch shows where it happened.
       onSetModel: (id, agentId, model) => void client.sendMessage(id, `/model ${model}`, agentId),
       onSetEffort: client.setEffort,
       onStopTask: client.cancelSubagent,
-      onStopAll: client.abort,
+      onEndAgent: client.abort,
     }),
     [openWorkspace, closeAgents, openAddAgent, client],
   );
@@ -1377,7 +1398,6 @@ export const WorkspaceView = memo(function WorkspaceView({
     [],
   );
 
-  const isAnyRunning = activeWs?.agents.some(isAgentActive) ?? false;
   const scheduleAvailable =
     !!activeWs && activeWs.archivedAt == null && activeWs.agents.length > 0 && !projectSealed;
 
@@ -1423,46 +1443,60 @@ export const WorkspaceView = memo(function WorkspaceView({
                     </span>
                   );
                 })()}
-                <PreviewChip />
-                <button
-                  className="agents-chip"
-                  aria-label="Agents and sessions"
-                  aria-describedby="agent-status"
-                  ref={agentsTrigger}
-                  aria-haspopup="dialog"
-                  aria-expanded={agentsVisible}
-                  aria-controls={agentsVisible ? "agent-popover" : undefined}
-                  aria-pressed={agentsVisible}
-                  title={tr("agentsAndSessions")}
-                  {...telemetryTarget(agentsVisible ? "panel.close" : "panel.agents")}
-                  onClick={() => setAgentsVisible(!agentsVisible)}
-                >
-                  <span className="agents-chip-avatars">
-                    {activeWs.agents.slice(0, 3).map((a) => (
-                      <AgentAvatar key={a.id} agent={a} size={24} />
-                    ))}
-                  </span>
-                  <span
-                    className={`agents-chip-dot agent-status-dot agent-status-${chipDot(activeWs, connected)}`}
+                <div className="chat-actions">
+                  {!projectSealed && (
+                    <ReportingMenu
+                      key={activeWs.id}
+                      link={activeWs.projectLink}
+                      onSet={(reports) => client.setReporting(activeWs.id, reports)}
+                    />
+                  )}
+                  <Rail
+                    className="header-rail"
+                    items={railItems}
+                    git={activeWs.git}
+                    pr={activeWs.pr}
                   />
-                  <span id="agent-status" className="agents-chip-label">
-                    {activeWs.agents.length > 1 ? (
-                      <>
-                        <span className="clip agents-chip-count">
-                          {tr("agentCount", { count: activeWs.agents.length })}
-                        </span>{" "}
-                        <span className="agents-chip-sep" aria-hidden="true">
-                          ·
-                        </span>{" "}
-                        <span className="agents-chip-status">
-                          {chipStatus(activeWs, connected)}
-                        </span>
-                      </>
-                    ) : (
-                      <span className="clip">{chipLabel(activeWs, connected)}</span>
-                    )}
-                  </span>
-                </button>
+                  <PreviewChip />
+                  <button
+                    className="agents-chip"
+                    aria-label="Agents and sessions"
+                    aria-describedby="agent-status"
+                    ref={agentsTrigger}
+                    aria-haspopup="dialog"
+                    aria-expanded={agentsVisible}
+                    aria-controls={agentsVisible ? "agent-popover" : undefined}
+                    title={tr("agentsAndSessions")}
+                    {...telemetryTarget(agentsVisible ? "panel.close" : "panel.agents")}
+                    onClick={() => setAgentsVisible(!agentsVisible)}
+                  >
+                    <span className="agents-chip-avatars">
+                      {activeWs.agents.slice(0, 3).map((a) => (
+                        <AgentAvatar key={a.id} agent={a} size={20} />
+                      ))}
+                    </span>
+                    <span
+                      className={`agents-chip-dot agent-status-dot agent-status-${chipDot(activeWs, connected)}`}
+                    />
+                    <span id="agent-status" className="agents-chip-label">
+                      {activeWs.agents.length > 1 ? (
+                        <>
+                          <span className="clip agents-chip-count">
+                            {tr("agentCount", { count: activeWs.agents.length })}
+                          </span>{" "}
+                          <span className="agents-chip-sep" aria-hidden="true">
+                            ·
+                          </span>{" "}
+                          <span className="agents-chip-status">
+                            {chipStatus(activeWs, connected)}
+                          </span>
+                        </>
+                      ) : (
+                        <span className="clip">{chipLabel(activeWs, connected)}</span>
+                      )}
+                    </span>
+                  </button>
+                </div>
               </div>
               <div className="chat-meta-zone">
                 <span className="ws-info-item ws-info-cwd" title={activeWs.cwd}>
@@ -1478,19 +1512,6 @@ export const WorkspaceView = memo(function WorkspaceView({
                   </span>
                 )}
                 <span className="ws-info-spacer" />
-                {/* Phones: the panels' rail shares the branch's line. */}
-                <Rail
-                  className="header-rail"
-                  items={railItems}
-                  compact={!activeWs.git?.branch && !activeWs.pr}
-                />
-                {!projectSealed && (
-                  <ReportSwitch
-                    link={activeWs.projectLink}
-                    onSet={(reports) => client.setReporting(activeWs.id, reports)}
-                  />
-                )}
-                {/* A lead goes with its project. */}
                 {!projectSealed &&
                 activeWs.archivedAt == null &&
                 activeWs.projectLink?.role !== "lead" ? (
@@ -1498,7 +1519,6 @@ export const WorkspaceView = memo(function WorkspaceView({
                     className="ws-archive-btn"
                     aria-label={tr("archiveWorkspaceLabel")}
                     title={tr("archiveTitle")}
-                    disabled={isAnyRunning}
                     onClick={() => client.archiveWorkspace(activeWs.id)}
                   >
                     <Icon name="archive" />
@@ -1860,7 +1880,6 @@ export const WorkspaceView = memo(function WorkspaceView({
                     onJumpToMark={jumpToMark}
                     onJumpToMessage={jumpToMessageInActiveWs}
                     onJumpToAside={jumpToAside}
-                    onCreateWorkspace={onCreateWorkspace}
                     onOpenSchedule={openScheduleDialog}
                     dismissSuggestionsRef={dismissSuggestionsRef}
                     toasts={toasts}

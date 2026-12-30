@@ -16,7 +16,7 @@
 #
 # Reload behavior:
 #   - Changes to `[browser]`, `[preview]`, `[runtime]`, `[server.proxy]`, `[hosts.*]`, and `[pi.acp]`
-#     (including `permissions` and `[pi.acp.proxy]`)
+#     (including `permissions`, `exclude_builtin_skills`, and `[pi.acp.proxy]`)
 #     require a service restart.
 #   - Other settings (including `[server].remote_uploads_url`, `[server].restart_command`,
 #     and `[auth]`) hot-reload automatically, except removing `[auth]` while bound to a
@@ -54,7 +54,8 @@
 # [preview] — Local/LAN verification in the side panel (restart required)
 # Listens on the UI's bind address on first use. For an HTTPS UI, put this
 # port behind a separate HTTPS origin that preserves Host (e.g. Tailscale Serve).
-# One active target per browser; targets share preview-origin storage.
+# Without preview_origin, the first app uses this port and additional apps
+# use ephemeral ports. A fixed preview_origin shares one app per browser.
 # [preview]
 # port = 9224
 # preview_origin = "https://host.example:9443"
@@ -93,7 +94,8 @@ max_live_backends = 4
 
 # ---------------------------------------------------------------------------
 # [telemetry] — Local self-hosted UI interaction telemetry (opt-in)
-# Stored only on your YAAT instance; nothing is uploaded to third parties.
+# Stored on your YAAT instance. Includes palette search text, result titles,
+# selections, timings and dismissal details.
 # ---------------------------------------------------------------------------
 [telemetry]
 enabled = false
@@ -128,7 +130,7 @@ type = "local"
 [pi.web_research]
 # With pi-subagents, enable researcher and evidence-auditor when Pi has a
 # DeepSeek key ("auto"), always (true), or never (false). Independent of enabledModels.
-# Standalone DeepSeek Search & Fetch cost ¥5 per 1,000 successful non-empty requests.
+# DeepSeek Search & Fetch is billed separately from model tokens.
 # Set enabled = false to opt out even with a key. Reloads on the next Pi launch.
 enabled = "auto"
 
@@ -143,12 +145,14 @@ delegation = "proactive"
 # Antigravity ACP uses agy 1.6.4+ on the service PATH. Run `agy login` as the service
 # user or set GEMINI_API_KEY in the service environment. YAAT prepares the private
 # ACP home, stdio bridge, and hook. A stale [pi.acp].binary is ignored and warned about.
-# See docs/DEPLOY.md#optional-antigravity-acp-runtime (policy changes require a restart).
+# See docs/DEPLOY.md#optional-antigravity-acp-runtime.
 # [pi.acp]
-# Binding timeout: positive integer seconds, default 300 (5 minutes).
-# PI_ANTIGRAVITY_BINDING_IDLE_MS wins. Changes to [pi.acp] require a restart.
+# Binding timeout: positive integer seconds, default 300 (5 minutes); PI_ANTIGRAVITY_BINDING_IDLE_MS wins.
 # binding_idle_seconds = 300
-# permissions = "auto_edit"  # default | auto_edit | yolo
+# permissions = "yolo"  # default | auto_edit | yolo (default: yolo)
+# Built-in agy skill directories excluded in YAAT's private ACP home (default omits 5 redundant
+# skills while keeping agy-customizations; set [] to keep all built-in skills).
+# exclude_builtin_skills = ["antigravity_guide", "conversations", "run-workflow", "swarm_monitor", "swarm_pane"]
 
 # Built-in loopback CCPA proxy for Antigravity ACP traffic (restart required).
 # An existing AGY_ACP_CCPA_BASE_URL environment variable takes precedence.
@@ -164,13 +168,13 @@ delegation = "proactive"
 # vocabulary = ["Alma", "毛玻璃"]
 # replacements = { "AOMA" = "Alma", "双科儿" = "Shorekeeper" }
 
-# [browser] — Optional remote Chrome (restart required)
+# [browser] — Optional remote Chrome or Edge (restart required)
 # Only enable on trusted single-user machines. Local processes can control
 # the attached profile via the unauthenticated loopback port.
 # Default port 9223 avoids colliding with local Chrome DevTools (9222).
 # Keep the client bridge foreground on-demand (press Ctrl-C to stop).
 # Download and copy the install command from # -> Browser bridge. Start
-# yaat-browser-bridge on the Chrome machine for subsequent connections.
+# yaat-browser-bridge on the machine running Chrome or Edge for subsequent connections.
 # Agents receive YAAT_BROWSER_CLI, YAAT_BROWSER_BRIDGE_URL, and
 # YAAT_BROWSER_BRIDGE_STATUS_URL automatically when the bridge is bound.
 # ---------------------------------------------------------------------------
@@ -181,7 +185,7 @@ delegation = "proactive"
 # socket = "~/.cache/yaat/cdp.sock"
 # For TCP, replace socket with BOTH settings below. Start the bridge with
 # --remote-port 19222 instead of --remote-socket and set YAAT_BROWSER_TOKEN
-# privately on the Chrome machine. Non-loopback endpoints require https://.
+# privately on the browser machine. Non-loopback endpoints require https://.
 # http_endpoint = "http://127.0.0.1:19222"
 # token = "<same secret as YAAT_BROWSER_TOKEN>"
 
@@ -223,7 +227,7 @@ language = "简体中文"
 # `name`, `avatar`, and `color` are required per entry; `model`, `effort`, and
 # `when_to_use` are optional. `when_to_use` is shown only to project leads in `project_status`.
 # YAAT applies Pi subagent defaults only when a preset names the exact provider/model ID.
-# See docs/DEPLOY.md#optional-pi-web-research for the IDs and host override rules.
+# See docs/ARCHITECTURE.md#pi-subagent-defaults for the IDs and host override rules.
 # ---------------------------------------------------------------------------
 [[agent_presets]]
 name = "sisi"

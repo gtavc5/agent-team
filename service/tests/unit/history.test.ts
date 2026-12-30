@@ -8,6 +8,7 @@ import { entriesOf, type SearchQuery } from "../../src/workspace/history-index";
 import { HistoryService } from "../../src/workspace/history-service";
 import { sidebarHits } from "../../src/server/palette-search";
 import { historyIndexFile, historyOf } from "../../src/workspace/state";
+import { summarizeResidentMessage } from "../../src/workspace/summary";
 import type { StreamEvent } from "../../src/session/types";
 
 it("restores background placement for older thinking rows before summarizing history", () => {
@@ -23,6 +24,46 @@ it("restores background placement for older thinking rows before summarizing his
   expect(historyOf(base).load("w1")[0].events).toEqual([
     { ...activity, backgroundToolActivity: true },
   ]);
+});
+
+it("protects full rows in history.db from summary writes and point-reads single messages", () => {
+  const { base } = setup();
+  const db = historyOf(base);
+  const full = msg("m1", "done", 1, {
+    events: [
+      {
+        kind: "tool_use",
+        content: "**Bash**\nrun",
+        toolName: "Bash",
+        toolUseId: "t1",
+        toolResult: "full-output",
+      },
+      { kind: "thinking", content: "full-thinking" },
+    ],
+  });
+  const second = msg("m2", "second", 2);
+  expect(db.save("w1", [full, second], "all")).toBe(true);
+
+  const summary = summarizeResidentMessage(full);
+  expect(summary.detail).toBe("summary");
+
+  // Full-table save ("all") skips read-only summaries without overwriting or deleting them.
+  expect(db.save("w1", [summary, second], "all")).toBe(false);
+  expect(db.loadMessage("w1", "m1")).toEqual(full);
+  expect(db.loadMessage("w1", "missing")).toBeUndefined();
+
+  // Marking a summary dirty or saving a brand-new summary fails fast.
+  expect(() => db.save("w1", [summary, second], new Set(["m1"]))).toThrow(
+    /Refusing to overwrite full message with summary/,
+  );
+  const brandNew = summarizeResidentMessage(
+    msg("m3", "new", 3, { events: [{ kind: "thinking", content: "secret" }] }),
+  );
+  expect(() => db.save("w1", [summary, second, brandNew], "all")).toThrow(
+    /Refusing to persist summary-only message/,
+  );
+  // Original full rows survive the rolled-back failed saves intact.
+  expect(db.load("w1")).toEqual([full, second]);
 });
 
 describe("the sidebar's search", () => {
@@ -453,18 +494,4 @@ it("preserves SQLite text comparison and UTF-8 boundaries in both tiers", async 
   expect(await sql(`${matches} 'abc OR 123'`)).toEqual([{ n: 4 }]);
   const cold = historySql(history, "cold");
   expect(await cold(`${matches} 'abc'`)).toEqual([{ n: 1 }]);
-});
-
-it("round-trips structured reportKind on saved worker report messages", () => {
-  const { base, save } = setup();
-  const store = historyOf(base);
-  const report = msg("r1", "done on branch", 1, {
-    kind: "user",
-    agentId: null,
-    reportKind: "final",
-    from: { workspaceId: "w", name: "modules", role: "worker" },
-  });
-  save("lead", [report]);
-  store.forget("lead");
-  expect(store.load("lead")).toEqual([report]);
 });

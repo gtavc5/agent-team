@@ -14,10 +14,12 @@ export function formatElapsed(seconds: number): string {
 export function VoiceBar({
   voice,
   targetBusy,
+  sendDisabled,
   onEnterPickMode,
 }: {
   voice: VoiceRecorderController;
   targetBusy?: boolean;
+  sendDisabled?: boolean;
   onEnterPickMode?: () => void;
 }) {
   if (voice.phase === "idle" && !voice.requesting) return null;
@@ -98,15 +100,15 @@ export function VoiceBar({
           type="button"
           className="voice-btn voice-btn-done"
           onClick={() => voice.finish("draft")}
-          title="Transcribe into draft without opening keyboard"
-          aria-label="Done"
+          title="Transcribe into draft"
         >
           <Icon name="check" />
-          <span className="voice-btn-label">Done</span>
+          <span className="voice-btn-label">Draft</span>
         </button>
         <button
           type="button"
           className="voice-btn voice-btn-send"
+          disabled={sendDisabled}
           onClick={() => voice.finish("send")}
           title={targetBusy ? "Transcribe and queue message" : "Transcribe and send immediately"}
           aria-label={targetBusy ? "Queue" : "Send"}

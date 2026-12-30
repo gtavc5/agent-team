@@ -1,81 +1,43 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import {
-  isContextClearedMessage,
-  isForkableAnchorReply,
-  isInterruptedMessage,
-} from "../src/domain/client";
 import { ClientStore } from "../src/state/clientStore";
 import { WsTransport } from "../src/state/wsTransport";
 import { FakeSocket, initFrame, messagePage } from "./fakeSocket";
 import { agent, message, workspace } from "./helpers/fixtures";
 
-describe("typed WS protocol and structured state live-vs-reconnect parity", () => {
+describe("typed WS protocol", () => {
   afterEach(() => {
     FakeSocket.instances = [];
     vi.unstubAllGlobals();
   });
 
-  it("produces identical interrupted and context-cleared state across live delivery and fresh reconnect snapshot", () => {
-    const ws = workspace("ws-1", { agents: [agent("a-1")] });
-    const interruptedWireMsg = message("m-reply", {
-      agentId: "a-1",
-      content: "partial reply\n\n*\\[interrupted\\]*",
-      status: "done",
-      interrupted: true,
-      timestamp: 20,
+  it("applies recipient changes even after queuedFor clears", () => {
+    const store = new ClientStore({ retainInactive: false });
+    const ws = workspace("w", { agents: [agent("a"), agent("b")] });
+    const row = message("u", {
+      kind: "user",
+      agentId: null,
+      content: "report",
+      to: "a",
+      queuedFor: "a",
+      status: "queued",
     });
-    const clearedWireMsg = message("m-clear", {
-      kind: "system",
-      agentId: "a-1",
-      content: "A **Laffey** context cleared",
-      status: "done",
-      systemKind: "context_cleared",
-      timestamp: 30,
-    });
-
-    const live = new ClientStore({ retainInactive: false });
-    const fresh = new ClientStore({ retainInactive: false });
     try {
-      live.applyFrame(initFrame([ws]), 1);
-      live.applyFrame(messagePage("ws-1", [], { hasMore: false }));
-      live.applyFrame({
-        type: "new_message",
-        workspaceId: "ws-1",
-        message: message("m-reply", {
-          agentId: "a-1",
-          content: "partial reply",
-          status: "streaming",
-          timestamp: 20,
-        }),
-      });
-      live.applyFrame({
+      store.applyFrame(initFrame([ws]), 1);
+      store.applyFrame(messagePage(ws.id, [row]));
+      store.applyFrame({
         type: "message_done",
-        workspaceId: "ws-1",
-        messageId: "m-reply",
+        workspaceId: ws.id,
+        messageId: row.id,
+        content: row.content,
         status: "done",
-        content: interruptedWireMsg.content,
-        interrupted: true,
+        queuedFor: null,
+        to: "b",
       });
-      live.applyFrame({
-        type: "new_message",
-        workspaceId: "ws-1",
-        message: clearedWireMsg,
-      });
-
-      fresh.applyFrame(initFrame([ws]), 2);
-      fresh.applyFrame(
-        messagePage("ws-1", [interruptedWireMsg, clearedWireMsg], { hasMore: false }),
-      );
-
-      const liveMsgs = live.getState().workspaces[0].messages;
-      const freshMsgs = fresh.getState().workspaces[0].messages;
-      expect(liveMsgs).toEqual(freshMsgs);
-      expect(isInterruptedMessage(liveMsgs[0])).toBe(true);
-      expect(isForkableAnchorReply(liveMsgs[0])).toBe(false);
-      expect(isContextClearedMessage(liveMsgs[1])).toBe(true);
+      const live = store.getState().workspaces[0].messages[0];
+      expect(live.to).toBe("b");
+      expect(live.queuedFor).toBeUndefined();
     } finally {
-      live.dispose();
-      fresh.dispose();
+      store.dispose();
     }
   });
 

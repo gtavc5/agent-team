@@ -1,3 +1,4 @@
+import type { ChangedFile, Changes, FileDiff, LocalChanges } from "../../../shared/repo-files";
 import { SegmentedControl } from "../ui/SegmentedControl";
 import type { FileRoot } from "./fileRoots";
 import { useEffect, useState, useRef, type ReactNode } from "react";
@@ -23,12 +24,8 @@ import {
   ChangesList,
   changeTotals,
   DiffView,
-  type ChangedFile,
-  type Changes,
-  type LocalChanges,
   type LocalScope,
   scopes,
-  type FileDiff,
 } from "./ChangesView";
 
 type Fetched<T> = FileResponse<T> | { loading: true };

@@ -1,9 +1,9 @@
+import type { ActionStatus } from "./FeedbackButton";
 import { productionRoot } from "../ui/builds";
 import { useEffect, useRef, useState } from "react";
-import { tWorkspace } from "../ui/i18n/workspace";
 
 export function pushGuidance() {
-  if (!window.isSecureContext) return tWorkspace("pushHttps");
+  if (!window.isSecureContext) return "Use HTTPS to enable notifications";
   const ios =
     /iPad|iPhone|iPod/.test(navigator.userAgent) ||
     (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
@@ -12,10 +12,10 @@ export function pushGuidance() {
     !(navigator as Navigator & { standalone?: boolean }).standalone &&
     !window.matchMedia?.("(display-mode: standalone)").matches
   )
-    return tWorkspace("pushHomeScreen");
+    return "Add YAAT to your Home Screen to enable notifications";
   if (!("Notification" in window) || !("PushManager" in window) || !navigator.serviceWorker)
-    return tWorkspace("pushUnsupported");
-  if (Notification.permission === "denied") return tWorkspace("pushBlocked");
+    return "Notifications are not supported in this browser";
+  if (Notification.permission === "denied") return "Notifications are blocked in browser settings";
   return "";
 }
 
@@ -26,19 +26,6 @@ function applicationKey(key: string) {
 }
 
 class PushApiError extends Error {}
-
-// Only display fixed diagnostics from the push API, never proxy or transport details.
-const pushDiagnostics = new Set([
-  "Invalid push subscription",
-  "Subscription limit reached",
-  "Push service unavailable",
-  "No such push action",
-  "Send JSON",
-  "Too large",
-  "Invalid JSON",
-]);
-
-type PushStatus = { text: string; tone?: "saved" | "error" };
 
 function failure(error: unknown, fallback: string) {
   return error instanceof PushApiError ? error.message : fallback;
@@ -56,13 +43,12 @@ async function api<T = unknown>(action: string, body?: unknown) {
         },
   );
   if (!r.ok) {
-    if (r.status === 401) throw new PushApiError(tWorkspace("pushSignIn"));
     const data: unknown = await r.json().catch(() => null);
     if (data && typeof data === "object" && "error" in data) {
       const { error } = data;
-      if (typeof error === "string" && pushDiagnostics.has(error)) throw new PushApiError(error);
+      if (typeof error === "string" && error.trim()) throw new PushApiError(error);
     }
-    throw new Error(tWorkspace("pushServiceUnavailable"));
+    throw new PushApiError("Push service unavailable");
   }
   return r.json() as Promise<T>;
 }
@@ -72,27 +58,14 @@ export function usePush(connected: boolean) {
   const stale = useRef<PushSubscription | null>(null);
   const [key, setKey] = useState("");
   const [sub, setSub] = useState<PushSubscription | null>(null);
-  const [status, setStatus] = useState<PushStatus>();
+  const [status, setStatus] = useState<ActionStatus>();
+  const [testStatus, setTestStatus] = useState<ActionStatus>();
   const [busy, setBusy] = useState(false),
     [testing, setTesting] = useState(false);
   const [attempt, setAttempt] = useState(0);
   const guidance = pushGuidance();
 
   const latestAction = useRef(0);
-
-  useEffect(() => {
-    if (!status || busy || testing) return;
-    const timer = setTimeout(() => setStatus(undefined), status.tone === "error" ? 8000 : 4000);
-    return () => clearTimeout(timer);
-  }, [status, busy, testing]);
-
-  // Fence async status updates so a slow background init or earlier click cannot clobber a newer gesture.
-  function startAction() {
-    const id = ++latestAction.current;
-    return (text: string, tone?: PushStatus["tone"]) => {
-      if (latestAction.current === id) setStatus(text ? { text, tone } : undefined);
-    };
-  }
 
   useEffect(() => {
     if (!connected || guidance) return;
@@ -125,7 +98,11 @@ export function usePush(connected: boolean) {
         setKey(publicKey);
         setSub(mismatch ? null : existing);
         if (latestAction.current === id) {
-          setStatus(mismatch ? { text: tWorkspace("pushKeyChanged") } : undefined);
+          setStatus(
+            mismatch
+              ? { text: "Notification key changed. Enable notifications again.", tone: "renew" }
+              : undefined,
+          );
         }
       }
     };
@@ -134,7 +111,7 @@ export function usePush(connected: boolean) {
         setRegistration(undefined);
         if (latestAction.current === id) {
           setStatus({
-            text: failure(error, tWorkspace("pushUnavailableRetry")),
+            text: failure(error, "Notifications unavailable. Click to retry."),
             tone: "error",
           });
         }
@@ -147,31 +124,29 @@ export function usePush(connected: boolean) {
 
   async function toggle() {
     if (busy) return;
-    const report = startAction();
-    if (guidance || !connected) {
-      report(guidance || tWorkspace("pushOffline"), "error");
-      return true;
-    }
+    if (guidance || !connected) return;
     if (!registration || !key) {
-      report(tWorkspace("pushPreparing"));
-      setAttempt((n) => n + 1);
-      return true;
+      // Let the in-flight setup finish. Only restart a failed attempt.
+      if (status?.tone === "error") setAttempt((n) => n + 1);
+      setStatus({ text: "Preparing notifications…", tone: "preparing" });
+      return;
     }
+    ++latestAction.current;
     setBusy(true);
-    report(sub ? tWorkspace("pushTurningOff") : tWorkspace("pushTurningOn"));
+    setStatus({ text: sub ? "Turning notifications off…" : "Turning notifications on…" });
     try {
       if (sub) {
         await api("unsubscribe", { endpoint: sub.endpoint });
         await sub.unsubscribe();
         setSub(null);
-        report(tWorkspace("pushOff"), "saved");
+        setStatus({ text: "Notifications off", tone: "saved" });
       } else {
         if (
           Notification.permission !== "granted" &&
           (await Notification.requestPermission()) !== "granted"
         ) {
-          report(pushGuidance() || tWorkspace("pushPermissionNotGranted"), "error");
-          return true;
+          setStatus({ text: pushGuidance() || "Permission not granted", tone: "error" });
+          return;
         }
         if (stale.current) {
           await api("unsubscribe", { endpoint: stale.current.endpoint });
@@ -190,17 +165,16 @@ export function usePush(connected: boolean) {
           throw error;
         }
         setSub(next);
-        report(tWorkspace("pushOn"), "saved");
+        setStatus({ text: "Notifications on", tone: "saved" });
       }
     } catch (error) {
-      report(failure(error, tWorkspace("pushUpdateFailed")), "error");
-      return true;
+      setStatus({ text: failure(error, "Notification update failed. Try again."), tone: "error" });
     } finally {
       setBusy(false);
     }
   }
 
-  const receipt = useRef<((status: PushStatus) => void) | null>(null);
+  const receipt = useRef<((status: ActionStatus) => void) | null>(null);
   useEffect(() => {
     const worker = navigator.serviceWorker;
     if (!worker) return;
@@ -211,7 +185,7 @@ export function usePush(connected: boolean) {
       receipt.current?.(
         data.ok
           ? {
-              text: "Test notification received here. If hidden, check system notification settings.",
+              text: "Test notification received here.",
               tone: "saved",
             }
           : {
@@ -230,40 +204,41 @@ export function usePush(connected: boolean) {
   }, []);
 
   async function testPush() {
-    if (testing || !connected) return;
-    const report = startAction();
+    if (receipt.current || !connected) return;
     // The browser can receive the push before the broadcast HTTP response.
-    const delivery = new Promise<PushStatus>((resolve) => {
+    const delivery = new Promise<ActionStatus>((resolve) => {
       receipt.current = resolve;
     });
     setTesting(true);
-    report(tWorkspace("pushSendingTest"));
+    setTestStatus({ text: "Sending test push…" });
     try {
       const { accepted, expired, failed } = await api<{
         accepted: number;
         expired: number;
         failed: number;
       }>("test", {});
-      // Put problems first so they stay visible when a narrow strip truncates the status.
-      const problems = [
-        failed && tWorkspace("pushCountFailed", { count: failed }),
-        expired && tWorkspace("pushCountExpired", { count: expired }),
-      ]
+      const problems = [failed && `${failed} failed`, expired && `${expired} expired`]
         .filter(Boolean)
-        .join(tWorkspace("gitListSep"));
-      const relay = accepted ? tWorkspace("pushSentRelay", { count: accepted }) : "";
+        .join(", ");
+      const relay = accepted ? `Sent to push relay (${accepted})` : "";
       if (!relay && !problems) {
-        report(sub || guidance ? tWorkspace("pushNoDevices") : tWorkspace("pushEnableFirst"));
+        setTestStatus({
+          text: sub || guidance ? "No subscribed devices" : "Enable notifications first",
+          tone: "error",
+        });
         return;
       }
-      const result = (text: string, tone?: PushStatus["tone"]) =>
-        report([text, problems].filter(Boolean).join(" · "), problems ? "error" : tone);
-      result(relay);
+      const result = (text: string, tone?: ActionStatus["tone"]) =>
+        setTestStatus({
+          text: [text, problems].filter(Boolean).join(" · "),
+          tone: problems ? "error" : tone,
+        });
+      result(relay, "relay");
       if (accepted && sub && !guidance) {
         const timer = setTimeout(
           () =>
             receipt.current?.({
-              text: tWorkspace("pushNoReceipt", { relay }),
+              text: `${relay}. No receipt here yet. Check the network or other devices.`,
               tone: "error",
             }),
           4500,
@@ -273,7 +248,7 @@ export function usePush(connected: boolean) {
         result(received.text, received.tone);
       }
     } catch (error) {
-      report(failure(error, tWorkspace("pushTestFailed")), "error");
+      setTestStatus({ text: failure(error, "Test push failed"), tone: "error" });
     } finally {
       receipt.current = null;
       setTesting(false);
@@ -283,21 +258,22 @@ export function usePush(connected: boolean) {
   const hint =
     guidance ||
     (!connected
-      ? tWorkspace("pushOffline")
+      ? "Push service offline"
       : !registration
-        ? status?.text || tWorkspace("pushPreparing")
+        ? status?.text || "Preparing notifications…"
         : sub
-          ? tWorkspace("pushTurnOff")
-          : tWorkspace("pushTurnOn"));
+          ? "Turn notifications off"
+          : "Turn notifications on");
+
   return {
     subscribed: !!sub && !guidance,
     hint,
     status,
-    busy,
+    busy: busy || (status?.tone === "preparing" && connected && !guidance),
     testing,
     toggle,
     testPush,
-    clearStatus: () => startAction()(""),
+    testStatus,
     unavailable: !!guidance || !connected,
   };
 }

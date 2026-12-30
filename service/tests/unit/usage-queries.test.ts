@@ -97,7 +97,7 @@ it("aggregates inference only, disjoint counts, and UTC trend buckets", () => {
     ],
   });
   expect(() => overview(dir, { ...q, until: q.since })).toThrow(RangeError);
-  expect(() => overview(dir, { ...q, until: q.since + 90 * DAY + 1 })).toThrow(RangeError);
+  expect(() => overview(dir, { ...q, until: 8_640_000_000_000_001 })).toThrow(RangeError);
 });
 
 it("availableChannels includes undated inference facts while dated totals exclude them", () => {

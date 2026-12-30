@@ -15,14 +15,13 @@ export function BrowserBridgeStatus({
   sidebarOpen: boolean;
 }) {
   const [refreshKey, setRefreshKey] = useState(0);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState<"initial" | "refresh" | null>(null);
 
   return (
     <SidebarPopover
       label="Browser bridge"
       icon="globe"
       sidebarOpen={sidebarOpen}
-      triggerClass="sidebar-debug-action"
       className="browser-bridge-popover"
       headerAction={
         <button
@@ -30,10 +29,11 @@ export function BrowserBridgeStatus({
           className="browser-bridge-refresh"
           aria-label="Refresh browser bridge status"
           title="Refresh browser bridge status"
-          disabled={!connected || loading}
+          disabled={!connected || !!loading}
+          aria-busy={loading === "refresh"}
           onClick={() => setRefreshKey((n) => n + 1)}
         >
-          <Icon name="refresh" />
+          <Icon name="refresh" className={loading === "refresh" ? "action-spinning" : undefined} />
         </button>
       }
     >

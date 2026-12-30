@@ -230,7 +230,19 @@ describe("ReportJournalStore", () => {
     const large = "large report body\n".repeat(1000);
     const rows = [
       reportInput("settled", "old", {
-        payload: { text: large },
+        payload: { text: large, context: "board", userContext: "user", objectiveId: "work" },
+        reviewRoute: {
+          role: "author",
+          round: 1,
+          binding: { sessionId: "reviewer", mode: "code_blind", maxRounds: 2 },
+          git: {
+            cwd: "repo",
+            baseSha: "base",
+            headSha: "head",
+            diffExcerpt: "patch",
+            diffStat: "stat",
+          },
+        },
         boardState: "applied",
         leadDelivery: { state: "settled" },
       }),
@@ -258,11 +270,15 @@ describe("ReportJournalStore", () => {
     store.compact();
     expect(store.list().slice(1)).toEqual(rows.slice(1));
     const snapshot = fs.readFileSync(file, "utf8");
-    expect(snapshot).not.toContain("large report body");
-    store.load(projectDir);
+    const [settled] = store.load(projectDir);
+    expect(settled.payload).toEqual({ text: large });
+    expect(settled.reviewRoute).toEqual({
+      ...rows[0].reviewRoute,
+      git: { cwd: "repo", baseSha: "base", headSha: "head" },
+    });
     expect(store.append(retry)).toMatchObject({
       duplicate: true,
-      entry: { seq: 10, reportId: "settled", payload: {}, frozenPlan: null },
+      entry: { seq: 10, reportId: "settled", payload: { text: large }, frozenPlan: null },
     });
     store.compact();
     expect(fs.readFileSync(file, "utf8")).toBe(snapshot);

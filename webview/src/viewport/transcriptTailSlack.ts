@@ -9,6 +9,11 @@ export function trackFoldMotion(host: HTMLElement, settle: () => void): () => vo
   return () => motions?.delete(settle);
 }
 
+// Record a local motion's settled scroll offset without re-engaging tail follow.
+export function pinTranscriptMotion(host: HTMLElement): void {
+  readers.get(host)?.pin();
+}
+
 export function hasTranscriptTailSlack(host: HTMLElement): boolean {
   return readers.get(host)?.active ?? false;
 }
@@ -17,12 +22,6 @@ export function hasTranscriptTailSlack(host: HTMLElement): boolean {
 // target. A collapse can also need extra scroll range before its first frame.
 export function beginTopFold(host: HTMLElement, collapseBy: number): () => void {
   return readers.get(host)?.begin(collapseBy) ?? noop;
-}
-
-// Local downward skip near the bottom must keep the reader off the tail instead
-// of clamping onto the last pixel and silently re-engaging follow.
-export function reserveTranscriptTailSlack(host: HTMLElement, targetTop: number): boolean {
-  return readers.get(host)?.reserve(targetTop) ?? false;
 }
 
 export function attachTranscriptTailSlack(
@@ -72,7 +71,7 @@ export function attachTranscriptTailSlack(
       return hold !== null;
     },
     get pending() {
-      return hold?.pending ?? false;
+      return (hold?.pending ?? false) || motions.size > 0;
     },
     begin(collapseBy: number) {
       const top = host.scrollTop;
@@ -90,14 +89,8 @@ export function attachTranscriptTailSlack(
         onPin();
       };
     },
-    reserve(top: number) {
-      if (top <= 0 || hold?.pending) return false;
-      hold = { top, pending: false };
-      setFloor(top);
-      onPin();
-      return true;
-    },
     clear,
+    pin: onPin,
     trim,
     reconcile,
     dispose() {

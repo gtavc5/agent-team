@@ -9,6 +9,14 @@ import {
   type ReactNode,
   type RefObject,
 } from "react";
+import {
+  OPEN_ISSUE_STATES,
+  indexIssues,
+  issuesByObjective,
+  linkedObjectives,
+  type IssueEntry,
+} from "../../../shared/board";
+import { EVIDENCE, ISSUE_STATES } from "../../../shared/workspace-types";
 import { IssueActivity, WorkContext } from "./WorkHistory";
 import { InlineMd, NoLinks, type IssueRefs } from "../chat/markdown";
 import type { Evidence, IssueModule, IssueModules, IssueState, Objective } from "../domain/client";
@@ -16,18 +24,12 @@ import { rankBoardItems, scoreIssue } from "./board";
 import { formatRelative } from "../ui/format";
 import {
   DEFAULT_ISSUE_FILTER,
-  duplicateIds,
   isBrokenModule,
-  isOpen,
-  issueEntries,
   issueIdPattern,
   issueMatches,
-  issuesByObjective,
   issueSummary,
-  linkedObjectives,
   moduleCounts,
   tagCounts,
-  type IssueEntry,
   type IssueFilter,
 } from "./issues";
 import {
@@ -44,7 +46,6 @@ import {
 // the issues by module and group in the middle, the selected one in full on
 // the right. Read-only, like the objectives.
 
-export const ISSUE_STATES: IssueState[] = ["open", "decision", "accepted"];
 const ISSUE_STATE_KEY: Record<IssueState, ProjectMessageKey> = {
   open: "issueStateOpen",
   decision: "issueStateDecision",
@@ -62,7 +63,6 @@ export const ISSUE_STATE_LABEL: Record<IssueState, string> = {
   decision: "To decide",
   accepted: "Accepted",
 };
-const EVIDENCE: Evidence[] = ["R", "V", "H", "S", "C"];
 
 // A module's title up to its parenthesised scope: "Hosting (hosting.cpp)".
 function shortTitle(m: IssueModule): string {
@@ -363,12 +363,22 @@ export function IssueDetail({
 export function useIssueBoard(issues: IssueModules, activate: (mode: "issues") => void) {
   const [issueFilter, setIssueFilter] = useState<IssueFilter>(DEFAULT_ISSUE_FILTER);
   const [selectedIssue, setSelectedIssue] = useState<string | null>(null);
-  const modules = useMemo(
-    () => issues.filter((m): m is IssueModule => !isBrokenModule(m)),
-    [issues],
-  );
-  const entries = useMemo(() => issueEntries(issues), [issues]);
-  const byObjective = useMemo(() => issuesByObjective(entries), [entries]);
+  const { modules, brokenModules, byId, entries, byObjective, duplicates, openIssues } =
+    useMemo(() => {
+      const byId = indexIssues(issues);
+      const entries = [...byId.values()];
+      return {
+        modules: issues.filter((m): m is IssueModule => !isBrokenModule(m)),
+        brokenModules: issues.filter(isBrokenModule),
+        byId,
+        entries,
+        byObjective: issuesByObjective(entries),
+        duplicates: entries.flatMap(({ issue, duplicateModules }) =>
+          duplicateModules ? [{ id: issue.id, modules: [...duplicateModules] }] : [],
+        ),
+        openIssues: entries.filter(({ issue }) => OPEN_ISSUE_STATES.includes(issue.state)).length,
+      };
+    }, [issues]);
   const ranked = useMemo(
     () => rankBoardItems(entries, issueFilter.search, scoreIssue),
     [entries, issueFilter.search],
@@ -377,11 +387,10 @@ export function useIssueBoard(issues: IssueModules, activate: (mode: "issues") =
     () => ranked.filter((e) => issueMatches(e, issueFilter)),
     [ranked, issueFilter],
   );
-  const currentIssue = entries.find((e) => e.issue.id === selectedIssue) ?? null;
-  const openIssues = entries.filter(isOpen).length;
+  const currentIssue = selectedIssue === null ? null : (byId.get(selectedIssue) ?? null);
   const openIssue = useCallback(
     (id: string) => {
-      const entry = entries.find((x) => x.issue.id === id);
+      const entry = byId.get(id);
       activate("issues");
       setSelectedIssue(id);
       if (entry)
@@ -394,18 +403,20 @@ export function useIssueBoard(issues: IssueModules, activate: (mode: "issues") =
               },
         );
     },
-    [activate, entries, ranked],
+    [activate, byId, ranked],
   );
   const issueRefs = useMemo<IssueRefs | null>(() => {
-    const pattern = issueIdPattern(entries.map((e) => e.issue.id));
+    const pattern = issueIdPattern([...byId.keys()]);
     return pattern ? { pattern, open: openIssue } : null;
-  }, [entries, openIssue]);
+  }, [byId, openIssue]);
   useEffect(() => {
     if (selectedIssue && !currentIssue) setSelectedIssue(null);
   }, [selectedIssue, currentIssue]);
   return {
     modules,
-    entries,
+    brokenModules,
+    duplicates,
+    byId,
     ranked,
     byObjective,
     shownIssues,
@@ -422,7 +433,6 @@ export function useIssueBoard(issues: IssueModules, activate: (mode: "issues") =
 
 export function IssueBoard({
   children,
-  issues,
   state,
   objectives,
   mainRef,
@@ -430,7 +440,6 @@ export function IssueBoard({
   openObjective,
 }: {
   children: ReactNode;
-  issues: IssueModules;
   state: ReturnType<typeof useIssueBoard>;
   objectives: Objective[];
   mainRef: RefObject<HTMLElement | null>;
@@ -438,8 +447,7 @@ export function IssueBoard({
   openObjective: (id: string) => void;
 }) {
   const tr = useProjectT();
-  const { entries, issueFilter, shownIssues, currentIssue, selectedIssue, setSelectedIssue } =
-    state;
+  const { byId, issueFilter, shownIssues, currentIssue, selectedIssue, setSelectedIssue } = state;
   // A module or group can still carry notes after its last issue was closed.
   const fullModule =
     issueFilter.module &&
@@ -449,8 +457,7 @@ export function IssueBoard({
     issueFilter.states.length === ISSUE_STATES.length
       ? state.modules.find((m) => m.id === issueFilter.module)
       : undefined;
-  const brokenModules = issues.filter(isBrokenModule);
-  const duplicates = useMemo(() => duplicateIds(issues), [issues]);
+  const { brokenModules, duplicates } = state;
   return (
     <div className="bp-body">
       {children}
@@ -464,7 +471,7 @@ export function IssueBoard({
             })}
           </div>
         ))}
-        {!fullModule && entries.length === 0 ? (
+        {!fullModule && byId.size === 0 ? (
           brokenModules.length === 0 && <div className="bp-empty">{tr("emptyIssues")}</div>
         ) : !fullModule && shownIssues.length === 0 ? (
           <div className="bp-empty">{tr("nothingMatches")}</div>

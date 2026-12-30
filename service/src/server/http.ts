@@ -49,6 +49,7 @@ import {
 import { NotRegularFile, readFileView, resolveFilePath } from "../repo/files";
 import { changes, localChanges, fileDiff, NotARepository } from "../repo/diff";
 import { boardRef, findBySuffix, resolveProjectPath, type ProjectPaths } from "../project/paths";
+import { TELEMETRY_BODY_MAX } from "../../../shared/telemetry";
 import { telemetryBatchSchema, type TelemetryStore } from "../storage/telemetry";
 import type { ProviderProbeRequest, SettingsUpdatePayload } from "../../../shared/settings";
 import { handleMmspBridgeRequest } from "./mmsp-bridge";
@@ -1076,8 +1077,6 @@ async function storeRequestBody(
     res.off("close", abort);
   }
 }
-
-const TELEMETRY_BODY_MAX = 8 * 1024;
 
 async function receiveTelemetry(
   req: http.IncomingMessage,

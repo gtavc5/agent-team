@@ -5,11 +5,13 @@ import { useManagedPopover } from "./selectionOverlay";
 export function ActionMenu({
   label,
   triggerClass,
+  triggerContent,
   listClass,
   children,
 }: {
   label: string;
   triggerClass: string;
+  triggerContent?: ReactNode;
   listClass: string;
   children: ReactNode;
 }) {
@@ -27,7 +29,7 @@ export function ActionMenu({
         aria-label={label}
         popoverTarget={id}
       >
-        <Icon name="pending" />
+        {triggerContent ?? <Icon name="pending" />}
       </button>
       <div
         ref={list}

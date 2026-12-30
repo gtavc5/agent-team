@@ -1,4 +1,4 @@
-import { asideMentions, routeMessage } from "../../../shared/mentions";
+import { asideMentions } from "../../../shared/mentions";
 import { defaultAsideTargetId } from "../domain/client";
 import { useServerClient } from "../state/serverContext";
 import { useLayoutEffect, useRef, useSyncExternalStore } from "react";
@@ -38,13 +38,11 @@ export function useComposerDraftController(ctx: ComposerDraftContext): ComposerD
           : [scope.targetAgentId ?? defaultAsideTargetId(aside.messages, agents)]);
       return agents.some((a) => a.backend === "pi" && ids.includes(a.id));
     }
-    const agents = state.workspaces.find((ws) => ws.id === wsId)?.agents ?? [];
-    const agent =
-      agents.find((a) => a.id === target) ??
-      routeMessage(text, agents).agent ??
-      agents.find((a) => a.isDefault) ??
-      agents[0];
-    return agent?.backend === "pi";
+    // Uploads may outlive a roster update. Follow the displayed id, not a new default.
+    const agent = state.workspaces
+      .find((ws) => ws.id === wsId)
+      ?.agents.find((a) => a.id === target);
+    return (agent?.backend ?? state.models.find((m) => m.id === agent?.model)?.backend) === "pi";
   };
   const storeRef = useRef<ComposerDraftStore | null>(null);
   if (!storeRef.current) storeRef.current = new ComposerDraftStore(ctx);

@@ -1,10 +1,12 @@
 import { DatabaseSync } from "node:sqlite";
 import * as path from "node:path";
 import { expect, it } from "vitest";
+import type { ArchivedTarget } from "../../../shared/ws-protocol";
 import { ProjectStore } from "../../src/project/store";
 import {
   closeHistory,
   historyFile,
+  loadWorkspaceMessages,
   readIndexedStates,
   saveIndex,
   saveWorkspace,
@@ -67,7 +69,7 @@ it("refuses ambiguous membership and unreadable archives before detaching any wo
     expect(() => projects.delete(id)).toThrow(/history/);
     expect(states().map((w) => w.projectLink?.projectId)).toEqual([id, id, id]);
     db.exec("update messages set body=(select body from original) where session='two'");
-    projects.delete(id);
+    await projects.delete(id);
     expect(states().map((w) => [w.id, w.projectLink])).toEqual([
       ["one", undefined],
       ["two", undefined],
@@ -93,11 +95,82 @@ it("excludes linked archives from unowned purge even if the project record is un
   const { base, id, states } = seed();
   writeFileSync(path.join(new ProjectStore(base).projectDir(id), "project.json"), "{");
   await using run = await startSeededServer(base);
+  run.send({
+    type: "delete_archived_matches",
+    targets: [{ workspaceId: "one", projectId: id, archivedAt: 1 }],
+  });
+  expect((await run.next("error")).message).toMatch(/Nothing was deleted/);
   run.send({ type: "purge_archived", projectId: null });
   run.send({ type: "load_messages", workspaceId: "lead" });
   await run.next("workspace_messages");
   expect(states()).toHaveLength(3);
 });
+
+it("validates all confirmed archive matches before deleting only those roots and their Asides", async () => {
+  const { base, id, states } = seed();
+  const chat = { ...states()[1], id: "chat", projectLink: undefined };
+  saveWorkspace(base, chat);
+  saveWorkspace(base, {
+    ...chat,
+    id: "aside",
+    aside: {
+      parentWorkspaceId: chat.id,
+      anchorMessageId: "anchor",
+      anchor: { messageId: "anchor", author: "User", content: "note" },
+      advisors: {},
+    },
+  });
+  saveIndex(base, ["lead", "one", "two", "chat", "aside"]);
+  await using run = await startSeededServer(base);
+  expect(run.init.deleteArchivedMatches).toBe(true);
+  const one = { workspaceId: "one", projectId: id, archivedAt: 1 };
+  const two = { ...one, workspaceId: "two" };
+  const standalone = { ...one, workspaceId: "chat", projectId: null };
+  const remove = (...targets: ArchivedTarget[]) =>
+    run.send({ type: "delete_archived_matches", targets });
+  const reject = async (...targets: ArchivedTarget[]) => {
+    remove(...targets);
+    expect((await run.next("error")).message).toMatch(/Nothing was deleted/);
+    expect(run.all("workspace_deleted")).toEqual([]);
+    expect(states()).toHaveLength(5);
+  };
+
+  await reject(one, { ...two, workspaceId: "missing" });
+  await reject(one, { ...two, projectId: null });
+  await reject(one, { ...standalone, workspaceId: "aside" });
+  run.send({ type: "unarchive_workspace", workspaceId: "two" });
+  await run.next("workspace_unarchived");
+  await reject(one, two);
+  run.send({ type: "archive_workspace", workspaceId: "two" });
+  await run.next("workspace_archived");
+  await reject(one, two);
+  run.send({ type: "archive_project", projectId: id });
+  const lead = await run.next("workspace_archived");
+  expect(lead.workspaceId).toBe("lead");
+  await reject(one, { ...one, workspaceId: "lead", archivedAt: Number(lead.archivedAt) });
+  await run.server["projects"].sealProject(id);
+  await reject(standalone, one);
+  await run.server["projects"].unsealProject(id);
+
+  remove(one, standalone);
+  await run.next("workspace_deleted");
+  await run.next("workspace_deleted");
+  await run.next("workspace_deleted");
+  expect(
+    run
+      .all("workspace_deleted")
+      .map((f) => f.workspaceId)
+      .sort(),
+  ).toEqual(["aside", "chat", "one"]);
+  expect(
+    states()
+      .map((w) => w.id)
+      .sort(),
+  ).toEqual(["lead", "two"]);
+  expect(loadWorkspaceMessages(base, "one")).toEqual([]);
+  expect(loadWorkspaceMessages(base, "two").map((m) => m.content)).toContain("saved");
+});
+
 it("rejects queued board writes when reporting changes before the commit lock", async () => {
   const { base } = seed();
   await using run = await startSeededServer(base);

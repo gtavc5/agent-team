@@ -2,52 +2,14 @@ import { execFile } from "child_process";
 import { hiddenConsoleOptions } from "../storage/hidden-console";
 import * as fs from "fs";
 import * as path from "path";
-
-// A branch's changes against where it left its base branch, the working
-// tree included: what a review of it would show, before it is even
-// committed. The base is the pull request's, else the remote's default
-// branch; without one, the changes not yet committed.
-
-export type ChangeStatus = "added" | "modified" | "deleted" | "renamed" | "untracked";
-
-export interface ChangedFile {
-  // From the repository's top folder.
-  path: string;
-  oldPath?: string;
-  status: ChangeStatus;
-  // Lines; null for a binary file.
-  added: number | null;
-  removed: number | null;
-}
-
-export interface Changes {
-  // The repository (or worktree) folder.
-  top: string;
-  branch: string | null;
-  base: string | null;
-  // What the files are compared with: a commit, or HEAD without a base.
-  against: string;
-  files: ChangedFile[];
-  truncated: boolean;
-}
-
-export interface LocalChanges {
-  top: string;
-  branch: string | null;
-  mode: "local";
-  staged: ChangedFile[];
-  unstaged: ChangedFile[];
-  untracked: ChangedFile[];
-  truncated: boolean;
-}
-
-export interface FileDiff {
-  path: string;
-  // Unified, from its first hunk.
-  diff: string;
-  binary: boolean;
-  truncated: boolean;
-}
+import type {
+  ChangedFile,
+  Changes,
+  ChangeStatus,
+  FileDiff,
+  LineCounts,
+  LocalChanges,
+} from "../../../shared/repo-files";
 
 export class NotARepository extends Error {
   constructor(dir: string) {
@@ -82,6 +44,19 @@ function git(cwd: string, args: string[], ok: number[] = []): Promise<string | n
   });
 }
 
+async function worktreeRoot(dir: string): Promise<string> {
+  const top = (await git(dir, ["rev-parse", "--show-toplevel"]))?.trim();
+  if (!top) throw new NotARepository(dir);
+  return top;
+}
+
+async function worktreeInfo(dir: string) {
+  const top = await worktreeRoot(dir);
+  // A symbolic HEAD names the branch even before the first commit.
+  const branch = (await git(top, ["symbolic-ref", "--quiet", "--short", "HEAD"]))?.trim() || null;
+  return { top, branch };
+}
+
 const verify = async (top: string, ref: string) =>
   (await git(top, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`])) !== null;
 
@@ -103,7 +78,7 @@ async function baseOf(top: string, prBase?: string | null): Promise<string | nul
 }
 
 // `git diff --name-status -z`: a status, then one path, two for a rename.
-function parseNameStatus(out: string, stats: ReturnType<typeof parseNumstat>): ChangedFile[] {
+function parseNameStatus(out: string, stats: Map<string, LineCounts>): ChangedFile[] {
   const parts = out.split("\0");
   const files: ChangedFile[] = [];
   for (let i = 0; i < parts.length - 1;) {
@@ -127,9 +102,9 @@ function parseNameStatus(out: string, stats: ReturnType<typeof parseNumstat>): C
 
 // `git diff --numstat -z`: "added\tremoved\tpath", or for a rename
 // "added\tremoved\t" then the two paths; "-" for a binary file.
-function parseNumstat(out: string): Map<string, { added: number | null; removed: number | null }> {
+function parseNumstat(out: string): Map<string, LineCounts> {
   const parts = out.split("\0");
-  const stats = new Map<string, { added: number | null; removed: number | null }>();
+  const stats = new Map<string, LineCounts>();
   for (let i = 0; i < parts.length - 1;) {
     const [a, r, ...name] = parts[i++].split("\t");
     const p = name.join("\t");
@@ -159,28 +134,26 @@ async function lineCount(file: string): Promise<number | null> {
   }
 }
 
-async function mapBounded<T, R>(
-  items: T[],
-  concurrency: number,
-  fn: (item: T) => Promise<R>,
-): Promise<R[]> {
-  const out = new Array<R>(items.length);
-  let next = 0;
-  const worker = async () => {
-    while (next < items.length) {
-      const idx = next++;
-      out[idx] = await fn(items[idx]);
-    }
-  };
-  await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, () => worker()));
-  return out;
+function untrackedFile(path: string): ChangedFile {
+  return { path, status: "untracked", added: null, removed: 0 };
 }
 
+// Count only the rows that survived the file limit, keeping their display order.
+async function countUntrackedLines(top: string, files: ChangedFile[]): Promise<void> {
+  let next = 0;
+  const worker = async () => {
+    while (next < files.length) {
+      const file = files[next++];
+      if (file.status === "untracked") file.added = await lineCount(path.join(top, file.path));
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(16, files.length) }, worker));
+}
+
+// Include working tree changes in the comparison with the branch's fork
+// point. Without a common base, show just the uncommitted changes.
 export async function changes(dir: string, prBase?: string | null): Promise<Changes> {
-  const top = (await git(dir, ["rev-parse", "--show-toplevel"]))?.trim();
-  if (!top) throw new NotARepository(dir);
-  // Detached: none. Named even before the first commit.
-  const branch = (await git(top, ["symbolic-ref", "--quiet", "--short", "HEAD"]))?.trim() || null;
+  const { top, branch } = await worktreeInfo(dir);
   const base = await baseOf(top, prBase);
   const fork = base ? (await git(top, ["merge-base", base, "HEAD"]))?.trim() : null;
   const against = fork || ((await verify(top, "HEAD")) ? "HEAD" : EMPTY_TREE);
@@ -190,30 +163,18 @@ export async function changes(dir: string, prBase?: string | null): Promise<Chan
     git(top, ["ls-files", "--others", "--exclude-standard", "-z"]),
   ]);
   if (names === null || nums === null || others === null) throw new Error("git diff failed");
-  const tracked = parseNameStatus(names, parseNumstat(nums));
-  const untrackedPaths = others.split("\0").filter(Boolean);
-  const combined: ChangedFile[] = [
-    ...tracked,
-    ...untrackedPaths.map((p): ChangedFile => ({
-      path: p,
-      status: "untracked",
-      added: null,
-      removed: 0,
-    })),
-  ];
+  const combined = parseNameStatus(names, parseNumstat(nums));
+  for (const p of others.split("\0")) if (p) combined.push(untrackedFile(p));
   combined.sort((a, b) => a.path.localeCompare(b.path));
-  const truncated = combined.length > MAX_FILES;
-  const bounded = combined.slice(0, MAX_FILES);
-  const files = await mapBounded(bounded, 16, async (f) =>
-    f.status === "untracked" ? { ...f, added: await lineCount(path.join(top, f.path)) } : f,
-  );
+  const files = combined.slice(0, MAX_FILES);
+  await countUntrackedLines(top, files);
   return {
     top,
     branch,
     base: fork ? base : null,
     against,
     files,
-    truncated,
+    truncated: combined.length > MAX_FILES,
   };
 }
 
@@ -234,10 +195,7 @@ function statusFromChar(ch: string): ChangeStatus {
 }
 
 export async function localChanges(dir: string): Promise<LocalChanges> {
-  const top = (await git(dir, ["rev-parse", "--show-toplevel"]))?.trim();
-  if (!top) throw new NotARepository(dir);
-  // Detached: none. Named even before the first commit.
-  const branch = (await git(top, ["symbolic-ref", "--quiet", "--short", "HEAD"]))?.trim() || null;
+  const { top, branch } = await worktreeInfo(dir);
 
   const [status, stagedNum, unstagedNum] = await Promise.all([
     git(top, [
@@ -263,7 +221,7 @@ export async function localChanges(dir: string): Promise<LocalChanges> {
     const record = parts[i++];
     const tag = record[0];
     if (tag === "?") {
-      untrackedAll.push({ path: record.slice(2), status: "untracked", added: null, removed: 0 });
+      untrackedAll.push(untrackedFile(record.slice(2)));
       continue;
     }
     if (tag !== "1" && tag !== "2" && tag !== "u") continue;
@@ -296,12 +254,8 @@ export async function localChanges(dir: string): Promise<LocalChanges> {
 
   const staged = take(stagedAll);
   const unstaged = take(unstagedAll);
-  const untrackedBounded = take(untrackedAll);
-  const untracked = await mapBounded(untrackedBounded, 16, async (f) => ({
-    ...f,
-    added: await lineCount(path.join(top, f.path)),
-    removed: 0,
-  }));
+  const untracked = take(untrackedAll);
+  await countUntrackedLines(top, untracked);
 
   return {
     top,
@@ -317,7 +271,7 @@ export async function localChanges(dir: string): Promise<LocalChanges> {
 // A path in the repository as the list gave it: relative, never out of it.
 function checkPath(p: string): string {
   const n = path.posix.normalize(p.split(path.sep).join("/"));
-  if (!p || path.isAbsolute(p) || n.startsWith("../") || n === ".." || p.startsWith("-")) {
+  if (!p || path.isAbsolute(p) || n.startsWith("../") || n === "..") {
     throw new Error(`Not a path in the repository: ${p}`);
   }
   return n;
@@ -331,14 +285,14 @@ export async function fileDiff(
 ): Promise<FileDiff> {
   if (scope !== "branch" && scope !== "staged" && scope !== "unstaged" && scope !== "untracked")
     throw new Error("Invalid diff scope");
-  if (scope === "branch" && !/^([0-9a-f]{7,40}|HEAD)$/.test(against))
+  if (scope === "branch" && !/^([0-9a-fA-F]{7,64}|HEAD)$/.test(against))
     throw new Error(`Not a commit: ${against}`);
-  const top = (await git(dir, ["rev-parse", "--show-toplevel"]))?.trim();
-  if (!top) throw new NotARepository(dir);
+  const top = await worktreeRoot(dir);
   const p = checkPath(file.path);
+  // No-index treats a bare `-` as stdin even after `--`.
   const out =
     scope === "untracked" || (scope === "branch" && file.untracked)
-      ? await git(top, ["diff", "--no-index", "--no-color", "--", "/dev/null", p], [1])
+      ? await git(top, ["diff", "--no-index", "--no-color", "--", "/dev/null", `./${p}`], [1])
       : await git(top, [
           "--literal-pathspecs",
           "diff",

@@ -235,6 +235,38 @@ describe("project role toolsets", () => {
       expect(fs.readFileSync(path.join(checkout, "AGENTS.md"), "utf8")).toBe(repoInstructions);
   });
 
+  it.each([
+    ["reporting", {}, "deferred"],
+    ["unreported", { unreported: true }, "core"],
+    ["isolated reporting", { isolated: true }, undefined],
+  ] as const)(
+    "uses granted history access for sibling guidance in a %s worker",
+    (_, flags, tier) => {
+      const h = setup();
+      const { project } = h.create("project");
+      const worker = h.host.createWorkspace("worker", h.root, {
+        projectId: project.id,
+        role: "worker",
+        ...flags,
+      });
+      const first = worker.addAgent("First", "gpt-6-astra", "F", "blue", { backend: "codex" });
+      expect(h.manager.toolsFor(worker, first.id).instructions).not.toContain("Also here:");
+      const second = worker.addAgent("Second", "gpt-6-astra", "S", "blue", { backend: "codex" });
+      const { instructions, tools } = h.manager.toolsFor(worker, second.id);
+      expect(instructions).toContain("You are Second.");
+      expect(instructions).toContain(`Also here: First (${first.model}, primary)`);
+      const lookup = tools.find((tool) => tool.name === "read_session");
+      if (tier) {
+        expect(lookup?.tier).toBe(tier);
+        expect(instructions).toContain(`read_session panel tool with session_id="${worker.id}"`);
+      } else {
+        expect(lookup).toBeUndefined();
+        expect(instructions).not.toContain("read_session");
+        expect(instructions).toContain("ask the user to quote it");
+      }
+    },
+  );
+
   it("keeps tool-free Aside instructions on Codex thread resume", () => {
     const h = setup();
     h.host.userLanguage = () => "Icelandic";
@@ -249,8 +281,17 @@ describe("project role toolsets", () => {
   it("enforces the raw UTF-8 byte limit and reports unreadable instructions safely", () => {
     const h = setup();
     const { lead, project } = h.create("project");
-    const set = h.manager.toolsFor(lead);
+    const primary = lead.resolveAgent()!;
+    const standby = lead.addAgent("Standby", "gpt-6-astra", "S", "blue", { backend: "codex" });
+    const set = h.manager.toolsFor(lead, standby.id);
+    expect(set.instructions).toContain("You are Standby.");
+    expect(set.instructions).toContain(
+      `Also here: ${primary.info.name} (${primary.info.model}, primary — receives worker reports and project messages)`,
+    );
+    expect(set.instructions).toContain(`read_session panel tool with session_id="${lead.id}"`);
+    expect(set.continuity).toBeTypeOf("function");
     const file = path.join(yaatLayout(h.base).projectDir(project.id), "AGENTS.md");
+    // Keep the same per-agent toolset while the private file changes on disk.
     const baseline = set.instructions;
     const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
     try {
@@ -705,20 +746,27 @@ describe("ProjectManager", () => {
     expect(manager.finalReportState(lead, ["progress"])).toBe("none");
   });
 
-  it("writes the objective's context with the finished report, and sends nothing when it is refused", async () => {
-    const { worker, lead, call, objectives, session } = await setupTaskWorkerProject(moduleTask);
-    const { finish } = workerCommands(call, lead, worker);
-    session(lead).isRunning = true;
-    await expect(finish("done", "x".repeat(1001))).rejects.toThrow(
-      "The context is 1001 characters",
-    );
-    expect(lead.messages.some((m) => m.from?.role === "worker")).toBe(false);
-    expect(objectives()[0].tasks[0].state).toBe("doing");
-    await finish("done", "Modules scan; docs left.");
-    expect(objectives()[0]).toMatchObject({ context: "Modules scan; docs left." });
-    expect(objectives()[0].tasks[0].state).toBe("review");
-    expect(objectives()[0].contextWritten).toBeGreaterThan(0);
-  });
+  it.each(["Modules scan; docs left.", "x".repeat(1001)])(
+    "delivers the finished report and writes only fitting board context (case %#)",
+    async (progress) => {
+      const { worker, lead, call, objectives, session } = await setupTaskWorkerProject(moduleTask);
+      const { finish } = workerCommands(call, lead, worker);
+      session(lead).isRunning = true;
+      const before = objectives()[0].context;
+      const ack = await finish("done", progress);
+      expect(lead.messages.filter((m) => m.from?.role === "worker").map((m) => m.content)).toEqual([
+        "done",
+      ]);
+      expect(objectives()[0].tasks[0].state).toBe("review");
+      if (progress.length > 1000) {
+        expect(ack).toContain("The context is 1001 characters");
+        expect(objectives()[0].context).toBe(before);
+      } else {
+        expect(objectives()[0].context).toBe(progress);
+        expect(objectives()[0].contextWritten).toBeGreaterThan(0);
+      }
+    },
+  );
 
   it("lets a worker keep the board: its new objective and the task it takes up name it", async () => {
     const { lead, call, workers, objectives } = setupLeadProject("clice");
@@ -1196,10 +1244,11 @@ describe("a worker that goes idle without reporting", () => {
     session(w).emit("event", {
       kind: "tool_result",
       toolUseId: "f1",
-      content: "The context is 1200 characters, over the 1000 the board takes.",
+      content:
+        "Select one outstanding assignment with assignment_id and a valid subset: none delivered",
       isError: true,
     });
-    session(w).emit("event", { kind: "text_delta", content: "Shall I shorten it?" });
+    session(w).emit("event", { kind: "text_delta", content: "Which task should I report?" });
     endSessionTurn(session(w));
     expect(awaitsUser(w)).toBe(true);
   });

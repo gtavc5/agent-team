@@ -1,12 +1,13 @@
 import { Fragment, memo, useId, useLayoutEffect, useRef, useState } from "react";
-import type {
-  AgentInfo,
-  CodexAuthState,
-  ExpiredDialogNotice,
-  ModelOption,
-  Project,
-  UiDialogRequest,
-  Workspace,
+import {
+  reviewTagLabel,
+  type AgentInfo,
+  type CodexAuthState,
+  type ExpiredDialogNotice,
+  type ModelOption,
+  type Project,
+  type UiDialogRequest,
+  type Workspace,
 } from "../domain/client";
 import { dialogSessionId, uiDialogKey } from "../state/uiDialogs";
 import { DialogPreview, DraftNotice } from "../workspace/WorkspaceDialogAlert";
@@ -26,6 +27,7 @@ import { EffortSelect, effortOf, selectableLevels } from "../workspace/EffortSel
 import {
   agentNameColor,
   agentState,
+  canInterruptTurn,
   sessionName,
   sessionState,
   sessionWork,
@@ -42,6 +44,7 @@ import {
 } from "./SessionTasks";
 import { CopyButton } from "../ui/CopyButton";
 import { Icon } from "../ui/Icon";
+import { ActionMenu } from "../ui/ActionMenu";
 import { isSelectionOverlayTarget, useManagedPopover } from "../ui/selectionOverlay";
 import { ContextRing, contextPercent } from "../ui/ContextRing";
 import { InlineMd } from "../chat/markdown";
@@ -50,13 +53,14 @@ import { ReportSwitch } from "../workspace/ReportSwitch";
 
 export interface AgentsPanelActions extends TaskActions {
   onOpen: (workspaceId: string) => void;
-  onStop: (workspaceId: string) => void;
+  onStop: (workspaceId: string, agentIds: string[]) => void;
   onArchive: (workspaceId: string) => void;
   onRestore: (workspaceId: string) => void;
   onSetReporting: (workspaceId: string, reports: boolean) => void;
   onAddAgent: (workspaceId: string) => void;
   onClearContext: (workspaceId: string, agentId: string) => void;
   onRemoveAgent: (workspaceId: string, agentId: string) => void;
+  onSetDefaultAgent: (workspaceId: string, agentId: string) => void;
   onSetModel: (workspaceId: string, agentId: string, model: string) => void;
   onSetEffort: (workspaceId: string, agentId: string, effort: string) => void;
 }
@@ -234,17 +238,16 @@ function SessionCard({
   const { open, moving, detail, toggle } = useSessionDisclosure(defaultOpen);
   const state = sessionState(w);
   const readOnly = project?.status === "sealed";
+  const lead = w.projectLink?.role === "lead";
   const repeated = (text: string) => w.name === text || w.name.endsWith(` · ${text}`);
   const work = project
     ? sessionWork(w.id, project.objectives).filter(
         ({ objective, task }) => !repeated(objective.title) || (task && !repeated(task.text)),
       )
     : [];
-  // Stop ends a running turn; background work has its own stops.
   const busy = state === "working" || state === "waiting";
-  const canStop =
-    state === "working" ||
-    (connected && state !== "archived" && w.agents.some((a) => a.networkWaiting || a.retryPending));
+  const turns =
+    connected && state !== "archived" && !readOnly ? w.agents.filter(canInterruptTurn) : [];
   const name = sessionName(w, project);
   const tasks = workCount([w]);
   const branch = w.git?.branch;
@@ -255,10 +258,11 @@ function SessionCard({
   );
   const awaitsPrompt =
     !questions.length && awaits ? w.awaitsUserPrompt?.trim() || undefined : undefined;
+  const reviewTag = reviewTagLabel(w);
   const tagTitle = awaitsPrompt
     ? t("yourTurnWithPrompt", { prompt: awaitsPrompt })
     : t("waitingForReplyTitle");
-  const tag = ((decision && !questions.length) || w.needsReview || w.pendingLeadReview) && (
+  const tag = ((decision && !questions.length) || w.needsReview || !!reviewTag) && (
     <>
       {decision && !questions.length && (
         <span className="decision-tag" title={tagTitle}>
@@ -270,23 +274,65 @@ function SessionCard({
           {t("reviewTag")}
         </span>
       )}
-      {w.pendingLeadReview && (
+      {reviewTag && (
         <span className="review-tag" title={tagTitle}>
-          {t("leadReviewTag")}
+          {reviewTag}
         </span>
       )}
     </>
   );
-  const stop = readOnly ? null : (
-    <button
-      className="panel-btn danger ap-icon-action"
-      aria-label={t("stop")}
-      title={t("stopSessionTitle", { name })}
-      onClick={() => actions.onStop(w.id)}
-    >
-      <Icon name="stop" />
-    </button>
-  );
+  function endSessionWork() {
+    const interrupt: string[] = [];
+    for (const agent of w.agents) {
+      const tasks = outstandingBackgroundTasks(agent);
+      const cancellable = tasks.filter((task) => task.cancellable !== false);
+      if (tasks.length && !cancellable.length) {
+        actions.onEndAgent(w.id, agent.id);
+        continue;
+      }
+      // Detached Pi runners use the parent bridge to cancel. Tearing down
+      // that process here would interrupt their cancellation requests.
+      for (const task of cancellable) actions.onStopTask(w.id, agent.id, task.id);
+      if (turns.includes(agent)) interrupt.push(agent.id);
+    }
+    if (interrupt.length) actions.onStop(w.id, interrupt);
+  }
+  const stop =
+    turns.length === 0 ? null : turns.length === 1 ? (
+      <button
+        type="button"
+        className="panel-btn danger ap-icon-action"
+        aria-label={`Stop ${turns[0].name}`}
+        title={`Stop ${turns[0].name}'s current turn`}
+        onClick={() => actions.onStop(w.id, [turns[0].id])}
+      >
+        <Icon name="stop" />
+      </button>
+    ) : (
+      <ActionMenu
+        label="Choose current turns to stop"
+        triggerClass="panel-btn danger ap-icon-action"
+        triggerContent={<Icon name="stop" />}
+        listClass="ap-action-list"
+      >
+        {turns.map((agent) => (
+          <button type="button" key={agent.id} onClick={() => actions.onStop(w.id, [agent.id])}>
+            Stop {agent.name}
+          </button>
+        ))}
+        <button
+          type="button"
+          onClick={() =>
+            actions.onStop(
+              w.id,
+              turns.map((a) => a.id),
+            )
+          }
+        >
+          Stop all current turns ({turns.length})
+        </button>
+      </ActionMenu>
+    );
   return (
     <section
       className={`ap-session ss-${state}${flat ? " ap-session-flat" : ""}${active ? " active" : ""}${open ? " open" : ""}`}
@@ -347,7 +393,7 @@ function SessionCard({
       {!flat && (
         <div className="ap-fold" inert={open} aria-hidden={open}>
           <div inert={moving}>
-            {(!open || moving) && (w.agents.length > 0 || canStop || w.pr != null) && (
+            {(!open || moving) && (w.agents.length > 0 || w.pr != null) && (
               <div className="ap-brief">
                 {w.agents.map((a) => (
                   <span key={a.id} className="ap-brief-agent">
@@ -355,6 +401,7 @@ function SessionCard({
                     <span className="clip" style={{ color: agentNameColor(a.color) }}>
                       {a.name}
                     </span>
+                    {lead && a.isDefault && <PrimaryLeadMark />}
                     <span className={`ap-brief-meta as-${agentState(a)}`}>
                       {brief(a, connected, t)}
                     </span>
@@ -364,7 +411,7 @@ function SessionCard({
                   <span className="ap-brief-tasks">{t("inBackgroundCount", { count: tasks })}</span>
                 )}
                 {w.pr && <PrBadge pr={w.pr} compact />}
-                {canStop && <span className="ap-actions">{stop}</span>}
+                {stop && <span className="ap-actions">{stop}</span>}
               </div>
             )}
           </div>
@@ -398,6 +445,12 @@ function SessionCard({
                       onOpenCodexSetup={onOpenCodexSetup}
                       onClear={() => actions.onClearContext(w.id, a.id)}
                       onRemove={() => actions.onRemoveAgent(w.id, a.id)}
+                      lead={lead}
+                      onSetDefault={
+                        w.agents.length > 1 && !a.isDefault
+                          ? () => actions.onSetDefaultAgent(w.id, a.id)
+                          : undefined
+                      }
                       onModel={(model) => actions.onSetModel(w.id, a.id, model)}
                       onEffort={(effort) => actions.onSetEffort(w.id, a.id, effort)}
                     />
@@ -438,21 +491,41 @@ function SessionCard({
                       <button
                         className="panel-btn danger"
                         title={t("stopEverythingTitle")}
-                        onClick={() => actions.onStopAll(w.id)}
+                        onClick={() =>
+                          actions.onStop(
+                            w.id,
+                            w.agents.map((a) => a.id),
+                          )
+                        }
                       >
                         {t("stopEverything")}
                       </button>
                     )}
                     <ReportSwitch
                       link={w.projectLink}
-                      className=""
                       onSet={(reports) => actions.onSetReporting(w.id, reports)}
                     />
                     {state === "archived" ? (
                       <button className="panel-btn" onClick={() => actions.onRestore(w.id)}>
                         {t("restore")}
                       </button>
-                    ) : canStop ? (
+                    ) : tasks > 0 ? (
+                      <span className="ap-stop-controls">
+                        {stop}
+                        <ActionMenu
+                          label="Background task actions"
+                          triggerClass="panel-btn ap-icon-action"
+                          triggerContent={<Icon name={stop ? "chevronDown" : "pending"} />}
+                          listClass="ap-action-list"
+                        >
+                          <button type="button" disabled={!connected} onClick={endSessionWork}>
+                            {turns.length
+                              ? "End turns and background tasks"
+                              : "End all background tasks"}
+                          </button>
+                        </ActionMenu>
+                      </span>
+                    ) : stop ? (
                       stop
                     ) : (
                       !busy &&
@@ -561,22 +634,37 @@ function brief(a: AgentInfo, connected: boolean, t: ReturnType<typeof usePanelT>
   return a.context ? formatTokens(a.context.tokens) : a.context === null ? t("contextUnknown") : "";
 }
 
+function PrimaryLeadMark() {
+  const label = "Primary Lead — receives worker reports and project messages";
+  return (
+    <span className="ap-primary-lead" role="img" aria-label={label} title={label}>
+      <Icon name="lead" />
+    </span>
+  );
+}
+
 function AgentActions({
   name,
   choose,
+  lead,
+  onSetDefault,
 }: {
   name: string;
   choose: (action: "clear" | "remove") => void;
+  lead: boolean;
+  onSetDefault?: () => void;
 }) {
   const t = usePanelT();
   const id = useId();
   const trigger = useRef<HTMLButtonElement>(null);
   const list = useRef<HTMLDivElement>(null);
   const syncManagedPopover = useManagedPopover(list, trigger, { restoreFocusOnEscape: true });
-  function confirm(action: "clear" | "remove") {
+  function close() {
     list.current?.hidePopover();
-    // The trigger stays visible throughout confirmation and receives focus on dismissal.
     trigger.current?.focus({ preventScroll: true });
+  }
+  function confirm(action: "clear" | "remove") {
+    close();
     choose(action);
   }
   return (
@@ -615,6 +703,17 @@ function AgentActions({
           if (visible) list.current?.querySelector("button")?.focus({ preventScroll: true });
         }}
       >
+        {onSetDefault && (
+          <button
+            type="button"
+            onClick={() => {
+              close();
+              onSetDefault();
+            }}
+          >
+            <Icon name="lead" /> {lead ? "Set as primary Lead" : "Set as default"}
+          </button>
+        )}
         <button
           type="button"
           aria-label={t("clearAgentContextLabel", { name })}
@@ -644,6 +743,8 @@ function AgentRow({
   onOpenCodexSetup,
   onClear,
   onRemove,
+  lead,
+  onSetDefault,
   onModel,
   onEffort,
 }: {
@@ -656,6 +757,8 @@ function AgentRow({
   onOpenCodexSetup?: () => void;
   onClear: () => void;
   onRemove: () => void;
+  lead: boolean;
+  onSetDefault?: () => void;
   onModel: (model: string) => void;
   onEffort: (effort: string) => void;
 }) {
@@ -719,6 +822,7 @@ function AgentRow({
               >
                 {a.name}
               </span>
+              {lead && a.isDefault && <PrimaryLeadMark />}
               {working && (
                 <span className="ap-working" title={t("stateWorking")}>
                   {t("stateWorking")}
@@ -745,7 +849,14 @@ function AgentRow({
                   {t("outputSpeed", { tps: speedTps })}
                 </span>
               )}
-              {!archived && !readOnly && <AgentActions name={a.name} choose={setConfirmation} />}
+              {!archived && !readOnly && (
+                <AgentActions
+                  name={a.name}
+                  choose={setConfirmation}
+                  lead={lead}
+                  onSetDefault={onSetDefault}
+                />
+              )}
             </div>
             <span className="ap-meta">
               {hasModelSelect ? (
@@ -820,13 +931,13 @@ function AgentRow({
       </div>
       {!archived && !readOnly && confirmation && (
         <ConfirmDialog
-          telemetryAction={
-            confirmation === "clear" ? "confirm.clear_context" : "confirm.remove_agent"
-          }
           title={
             confirmation === "clear"
               ? t("clearAgentContextTitle", { name: a.name })
               : t("removeAgentTitle", { name: a.name })
+          }
+          telemetryAction={
+            confirmation === "clear" ? "confirm.clear_context" : "confirm.remove_agent"
           }
           body={confirmation === "clear" ? t("clearAgentContextBody") : t("removeAgentBody")}
           confirmLabel={confirmation === "clear" ? t("clearContext") : t("removeAgent")}

@@ -143,7 +143,16 @@ export function makeUserMessage(
   fields: Partial<Message> = {},
 ): Message {
   const { id = genId("msg"), timestamp = Date.now(), ...rest } = fields;
-  return { id, kind: "user", agentId: null, content, timestamp, status, ...rest };
+  return {
+    id,
+    kind: "user",
+    agentId: null,
+    content,
+    timestamp,
+    status,
+    to: fields.queuedFor,
+    ...rest,
+  };
 }
 
 function inputTrigger(input?: Message): InputTrigger {
@@ -468,6 +477,12 @@ export class WorkspaceDispatcher {
         this.requeueOrDropUnreported(stale);
       }
     });
+    session.on("isolation_cleared", () => {
+      const entry = this.workspace.agents.get(agentId);
+      if (entry?.session !== session) return;
+      this.cb?.onAgentUpdated?.(this.workspace.id, this.workspace.agentInfo(entry));
+      this.scheduleDequeueLater(entry);
+    });
   }
 
   removingAgent(entry: AgentEntry): void {
@@ -489,6 +504,30 @@ export class WorkspaceDispatcher {
     }
   }
 
+  private transferQueuedInput(msg: Message, agentId: string | undefined): () => void {
+    const rollback = this.queue.assignAgent(msg, agentId);
+    this.queue.requeue(msg);
+    return rollback;
+  }
+
+  transferDefaultQueue(previousId: string | undefined, next: AgentEntry, save: () => void): void {
+    const queued = previousId
+      ? this.queue
+          .listQueuedForAgent(previousId, false)
+          .filter((msg) => !msg.dispatchAttempt && (msg.from || isInboxReport(msg)))
+      : [];
+    const rollbacks = queued.map((msg) => this.transferQueuedInput(msg, next.info.id));
+    this.workspace.touch(queued.map((msg) => msg.id));
+    try {
+      save();
+    } catch (error) {
+      for (const rollback of rollbacks) rollback();
+      throw error;
+    }
+    for (const msg of queued) this.port.updateInput(msg);
+    if (queued.length) this.scheduleDequeueLater(next);
+  }
+
   moveRemovedAgentQueue(agentId: string): string[] {
     // What another session sent waits for the agent that takes over; the
     // sender was told it was queued and expects an answer.
@@ -506,13 +545,8 @@ export class WorkspaceDispatcher {
     const queued = this.queue.listQueuedForAgent(agentId);
     const dropped: string[] = [];
     for (const msg of queued) {
-      if (heir && msg.from) {
-        this.queue.assignAgent(msg, heir.info.id);
-        this.queue.requeue(msg);
-        this.port.updateInput(msg);
-      } else if (msg.queuedEnvelope?.reportId) {
-        this.queue.assignAgent(msg, undefined);
-        this.queue.requeue(msg);
+      if ((heir && msg.from) || msg.queuedEnvelope?.reportId) {
+        this.transferQueuedInput(msg, msg.from ? heir?.info.id : undefined);
         this.port.updateInput(msg);
       } else {
         this.queue.cancel(msg, true);
@@ -575,6 +609,7 @@ export class WorkspaceDispatcher {
     );
     this.cancelDiscussion();
     this.beginRelay(msg, agent, prompt);
+    agent.session.releaseUnverifiedIsolation?.();
     const sending = busy ? undefined : this.dispatchPrompt(agent, msg.queuedEnvelope!, msg);
     onAccepted?.();
     return sending;
@@ -1492,6 +1527,7 @@ export class WorkspaceDispatcher {
         ? undefined
         : makeUserMessage(envelope.panelContext, "done", {
             id: pairedPanelMessageId(msg.id),
+            to: msg.queuedFor,
             timestamp: msg.timestamp,
             from: { workspaceId: this.workspace.id, name: "Outage report", role: "panel" },
           });
@@ -1709,6 +1745,7 @@ export class WorkspaceDispatcher {
     const envelope = { inputId: reportId, reportId, text, recovery };
     const msg = makeUserMessage(text, "starting", {
       id: reportId,
+      to: agentId,
       from: { workspaceId: this.workspace.id, name: "Network recovery", role: "panel" },
     });
     this.enqueue(msg, undefined, envelope, "starting");
@@ -1859,7 +1896,11 @@ export class WorkspaceDispatcher {
   // for that agent and dispatch its stored prompt.
   dequeueNext(agentId: string, preferredPhysical?: string): void {
     const entry = this.workspace.agents.get(agentId);
-    if (!this.canDequeue() || !entry || this.dispatchHeld(entry) || this.held(entry)) return;
+    if (!this.canDequeue() || !entry || this.held(entry)) return;
+    if (this.dispatchHeld(entry)) {
+      if (entry.session.dispatchBlocked) void entry.session.recheckIsolation?.();
+      return;
+    }
     const route = this.route(entry, preferredPhysical);
     if (
       route?.retryAt !== undefined &&

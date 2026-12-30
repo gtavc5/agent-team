@@ -2,7 +2,12 @@ import type { DiscussionRounds } from "../../../shared/room-targets";
 import { transportText } from "../ui/i18n/transport";
 import type { TracePage, TraceTarget, TraceWindow } from "../../../shared/subagent-trace";
 import type { UiDialogAnswer } from "../../../shared/ui-dialog";
-import type { ClientWsMessage, ServerWsMessage, TurnDescriptor } from "../../../shared/ws-protocol";
+import type {
+  ArchivedTarget,
+  ClientWsMessage,
+  ServerWsMessage,
+  TurnDescriptor,
+} from "../../../shared/ws-protocol";
 import {
   type AsideAdvisorSpec,
   type AsideResult,
@@ -384,7 +389,8 @@ export class ServerClient {
     if (!this.send({ type: "rename_chat", workspaceId, title }))
       this.store.setLastError("Not connected. Reconnect to rename a chat.");
   };
-  promoteChat = (workspaceId: string) => this.send({ type: "promote_chat", workspaceId });
+  promoteChat = (workspaceId: string, primaryAgentId?: string) =>
+    this.send({ type: "promote_chat", workspaceId, primaryAgentId });
   attachRepo = (projectId: string, root: string) =>
     this.send({ type: "attach_repo", projectId, root });
   orderProjects = (ids: string[]) => this.send({ type: "order_projects", ids });
@@ -405,6 +411,8 @@ export class ServerClient {
   sealProject = (projectId: string, reason?: string): boolean =>
     this.send({ type: "seal_project", projectId, reason });
 
+  unsealProject = (projectId: string): boolean => this.send({ type: "unseal_project", projectId });
+
   deleteProject = (projectId: string): boolean => this.send({ type: "delete_project", projectId });
 
   archiveProject = (projectId: string, archived: boolean): boolean =>
@@ -414,8 +422,19 @@ export class ServerClient {
   purgeArchived = (projectId: string | null): boolean =>
     this.send({ type: "purge_archived", projectId });
 
+  deleteArchivedMatches = (targets: ArchivedTarget[]): void => {
+    // Old servers ignore extra fields on purge_archived and would delete the whole scope.
+    const state = this.getState();
+    if (
+      !state.snapshotReady ||
+      !state.deleteArchivedMatches ||
+      !this.send({ type: "delete_archived_matches", targets })
+    )
+      this.showError("Could not send the archive deletion request.");
+  };
+
   deleteWorkspace = (workspaceId: string): boolean =>
-    this.send({ type: "delete_workspace", workspaceId });
+    this.send({ type: "delete_workspace", workspaceId, sessionOnly: true });
 
   markSeen = (workspaceId: string): boolean => this.send({ type: "mark_seen", workspaceId });
 
@@ -525,6 +544,9 @@ export class ServerClient {
   removeAgent = (workspaceId: string, agentId: string): boolean =>
     this.send({ type: "remove_agent", workspaceId, agentId });
 
+  setDefaultAgent = (workspaceId: string, agentId: string): boolean =>
+    this.send({ type: "set_default_agent", workspaceId, agentId });
+
   clearContext = (workspaceId: string, agentId: string): boolean =>
     this.send({ type: "clear_context", workspaceId, agentId });
 
@@ -551,7 +573,11 @@ export class ServerClient {
     this.store.updateDialog(dialog, { draft });
   };
 
-  respondUiDialog = (dialog: UiDialogRequest, answer: UiDialogAnswer): boolean => {
+  respondUiDialog = (
+    dialog: UiDialogRequest,
+    answer: UiDialogAnswer,
+    optionIndex?: number,
+  ): boolean => {
     if (dialog.answeredEpoch !== undefined) return false;
     const sent = this.send({
       type: "ui_dialog_response",
@@ -564,6 +590,7 @@ export class ServerClient {
     if (sent) {
       this.store.updateDialog(dialog, {
         answeredEpoch: this.transport.getEpoch(),
+        answeredOption: optionIndex,
         cancelling: answer.cancelled,
         rejection: undefined,
       });

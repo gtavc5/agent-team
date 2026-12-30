@@ -34,6 +34,7 @@ import type {
   WireAgentInfo,
   WireMessage,
   WireProjectInfo,
+  SessionPreview,
   WireWorkspaceInfo,
 } from "./workspace-types";
 
@@ -48,6 +49,12 @@ export interface AgentChoice {
   color: string;
   effort?: string;
 }
+
+export type ArchivedTarget = {
+  workspaceId: string;
+  projectId: string | null;
+  archivedAt: number;
+};
 
 export type ClientWsMessage =
   | { type: "ping" }
@@ -93,6 +100,7 @@ export type ClientWsMessage =
       cwd?: string;
     }
   | { type: "seal_project"; projectId: string; reason?: string }
+  | { type: "unseal_project"; projectId: string }
   | {
       type: "ui_dialog_response";
       workspaceId: string;
@@ -118,12 +126,13 @@ export type ClientWsMessage =
     }
   | { type: "create_chat" }
   | { type: "rename_chat"; workspaceId: string; title: string }
-  | { type: "promote_chat"; workspaceId: string }
+  | { type: "promote_chat"; workspaceId: string; primaryAgentId?: string }
   | { type: "attach_repo"; projectId: string; root: string }
   | { type: "order_projects"; ids: string[] }
   | { type: "order_sessions"; projectId: string; ids: string[] }
   | { type: "visit_workspace"; workspaceId: string }
-  | { type: "delete_workspace"; workspaceId: string }
+  // A Chat can become a project Lead under the same ID while confirmation is open.
+  | { type: "delete_workspace"; workspaceId: string; sessionOnly?: true }
   // Old servers ignore extra create_chat fields and would pick a different agent.
   | ({ type: "create_chat_with_agent"; title?: string } & AgentChoice)
   | ({ type: "add_agent"; workspaceId: string; permissionMode?: string } & AgentChoice)
@@ -134,6 +143,7 @@ export type ClientWsMessage =
       effort: string;
     }
   | { type: "remove_agent"; workspaceId: string; agentId: string }
+  | { type: "set_default_agent"; workspaceId: string; agentId: string }
   | {
       type: "send_message";
       workspaceId: string;
@@ -157,6 +167,8 @@ export type ClientWsMessage =
   | { type: "archive_workspace"; workspaceId: string }
   | { type: "unarchive_workspace"; workspaceId: string }
   | { type: "purge_archived"; projectId: string | null }
+  // Older servers ignore unknown fields on purge_archived and would erase the full scope.
+  | { type: "delete_archived_matches"; targets: ArchivedTarget[] }
   | { type: "archive_project"; projectId: string; archived?: boolean }
   | { type: "set_reporting"; workspaceId: string; reports: boolean }
   | {
@@ -207,6 +219,7 @@ const CLIENT_WS_TYPE_LIST: readonly ClientWsType[] = [
   "create_workspace",
   "create_project",
   "seal_project",
+  "unseal_project",
   "ui_dialog_response",
   "rename_project",
   "delete_project",
@@ -224,6 +237,7 @@ const CLIENT_WS_TYPE_LIST: readonly ClientWsType[] = [
   "add_agent",
   "set_effort",
   "remove_agent",
+  "set_default_agent",
   "send_message",
   "abort",
   "interrupt",
@@ -231,6 +245,7 @@ const CLIENT_WS_TYPE_LIST: readonly ClientWsType[] = [
   "archive_workspace",
   "unarchive_workspace",
   "purge_archived",
+  "delete_archived_matches",
   "archive_project",
   "set_reporting",
   "steer_queued",
@@ -283,7 +298,7 @@ export interface WorkspaceMessagesFrame {
   asides?: WorkspaceMessagesFrame[];
 }
 
-export interface MessageDoneFrame {
+export interface MessageDoneFrame extends SessionPreview {
   type: "message_done";
   workspaceId: string;
   messageId: string;
@@ -291,6 +306,7 @@ export interface MessageDoneFrame {
   content: string;
   events?: StreamEvent[];
   queued?: boolean;
+  to?: string | null;
   queuedFor?: string | null;
   canPromote?: boolean;
   steering?: boolean;
@@ -319,6 +335,7 @@ export interface InitFrame {
   type: "init";
   uiPrefs?: UiPrefs;
   sessionSearch?: boolean;
+  deleteArchivedMatches?: boolean;
   historyWindow?: boolean;
   quota?: QuotaState;
   buildId?: string;
@@ -353,7 +370,7 @@ export type ServerWsMessage =
   | { type: "workspace_created"; workspace: WireWorkspaceInfo }
   | { type: "workspace_deleted"; workspaceId: string }
   | { type: "workspace_archived"; workspaceId: string; archivedAt: number }
-  | { type: "workspace_unarchived"; workspaceId: string }
+  | ({ type: "workspace_unarchived"; workspaceId: string } & SessionPreview)
   | { type: "workspace_git_update"; workspaceId: string; git: GitInfo | null; pr: PrInfo | null }
   | { type: "turns_list"; wsId: string; reqId: string; turns: TurnDescriptor[] }
   | WorkspaceMessagesFrame
@@ -387,7 +404,12 @@ export type ServerWsMessage =
   | { type: "agent_idle"; workspaceId: string; agentId: string }
   | { type: "agent_activity"; workspaceId: string; agentId: string; activity: string | null }
   | { type: "agent_state"; workspaceId: string; agentId: string; state: RunState }
-  | { type: "new_message"; workspaceId: string; message: WireMessage; queued?: boolean }
+  | ({
+      type: "new_message";
+      workspaceId: string;
+      message: WireMessage;
+      queued?: boolean;
+    } & SessionPreview)
   | {
       type: "stream_event";
       workspaceId: string;
@@ -399,7 +421,12 @@ export type ServerWsMessage =
     }
   | MessageDoneFrame
   | { type: "message_details"; workspaceId: string; messageId: string; events: StreamEvent[] }
-  | { type: "message_removed"; workspaceId: string; messageId: string; queued?: boolean }
+  | ({
+      type: "message_removed";
+      workspaceId: string;
+      messageId: string;
+      queued?: boolean;
+    } & SessionPreview)
   | {
       type: "cancel_queued_result";
       requestId: string;
@@ -768,7 +795,8 @@ function parseAsideAdvisorSpec(raw: unknown): AsideAdvisorSpec | null {
 
 export const SEARCH_PAGE_SIZE = 50;
 export const SEARCH_FILES_PAGE_SIZE = 20;
-export const MAX_SEARCH_OFFSET = 50_000;
+export const SEARCH_NOTES_PAGE_SIZE = 20;
+const MAX_SIDEBAR_SEARCH_OFFSET = 50_000;
 
 export function parseClientWsMessage(raw: Record<string, unknown>): ParseClientWsResult {
   const type = raw.type;
@@ -1024,9 +1052,10 @@ export function parseClientWsMessage(raw: Record<string, unknown>): ParseClientW
       return { ok: true, message: { type, projectId: raw.projectId, name: raw.name } };
     }
 
+    case "unseal_project":
     case "delete_project": {
       if (typeof raw.projectId !== "string") {
-        return { ok: false, error: "Invalid delete_project payload" };
+        return { ok: false, error: `Invalid ${type} payload` };
       }
       return { ok: true, message: { type, projectId: raw.projectId } };
     }
@@ -1047,9 +1076,9 @@ export function parseClientWsMessage(raw: Record<string, unknown>): ParseClientW
       if (
         rawOffset !== undefined &&
         (typeof rawOffset !== "number" ||
-          !Number.isInteger(rawOffset) ||
+          !Number.isSafeInteger(rawOffset) ||
           rawOffset < 0 ||
-          rawOffset > MAX_SEARCH_OFFSET)
+          (raw.palette !== true && rawOffset > MAX_SIDEBAR_SEARCH_OFFSET))
       )
         return { ok: false, error: "Invalid search offset" };
       return {
@@ -1074,9 +1103,35 @@ export function parseClientWsMessage(raw: Record<string, unknown>): ParseClientW
       return { ok: true, message: { type, workspaceId: raw.workspaceId, title: raw.title.trim() } };
     }
 
+    case "promote_chat": {
+      if (
+        typeof raw.workspaceId !== "string" ||
+        (raw.primaryAgentId !== undefined && typeof raw.primaryAgentId !== "string")
+      )
+        return { ok: false, error: "Invalid promote_chat payload" };
+      return {
+        ok: true,
+        message: {
+          type,
+          workspaceId: raw.workspaceId,
+          ...(raw.primaryAgentId !== undefined && { primaryAgentId: raw.primaryAgentId }),
+        },
+      };
+    }
+
+    case "delete_workspace": {
+      if (
+        typeof raw.workspaceId !== "string" ||
+        (raw.sessionOnly !== undefined && raw.sessionOnly !== true)
+      )
+        return { ok: false, error: "Invalid delete_workspace payload" };
+      return {
+        ok: true,
+        message: { type, workspaceId: raw.workspaceId, sessionOnly: raw.sessionOnly },
+      };
+    }
+
     case "visit_workspace":
-    case "promote_chat":
-    case "delete_workspace":
     case "mark_seen":
     case "archive_workspace":
     case "unarchive_workspace": {
@@ -1142,6 +1197,7 @@ export function parseClientWsMessage(raw: Record<string, unknown>): ParseClientW
     }
 
     case "remove_agent":
+    case "set_default_agent":
     case "clear_context": {
       if (typeof raw.workspaceId !== "string" || typeof raw.agentId !== "string") {
         return { ok: false, error: `Invalid ${type} payload` };
@@ -1212,6 +1268,30 @@ export function parseClientWsMessage(raw: Record<string, unknown>): ParseClientW
             : {}),
         },
       };
+    }
+
+    case "delete_archived_matches": {
+      const error = "Invalid archived session selection";
+      if (!Array.isArray(raw.targets) || !raw.targets.length) return { ok: false, error };
+      const targets: ArchivedTarget[] = [];
+      const seen = new Set<string>();
+      for (const target of raw.targets) {
+        if (!isRecord(target)) return { ok: false, error };
+        const { workspaceId, projectId, archivedAt } = target;
+        if (
+          typeof workspaceId !== "string" ||
+          !workspaceId.trim() ||
+          seen.has(workspaceId) ||
+          (projectId !== null && (typeof projectId !== "string" || !projectId.trim())) ||
+          typeof archivedAt !== "number" ||
+          !Number.isSafeInteger(archivedAt) ||
+          archivedAt < 0
+        )
+          return { ok: false, error };
+        seen.add(workspaceId);
+        targets.push({ workspaceId, projectId, archivedAt });
+      }
+      return { ok: true, message: { type, targets } };
     }
 
     case "purge_archived": {

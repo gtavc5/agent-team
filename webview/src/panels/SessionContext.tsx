@@ -98,14 +98,6 @@ export function SessionContext({
         })
       : tr("ctxClearsUncappedTitle", { clearCount: snapshot.clearCount })
     : "";
-  const statusPillText = snapshot
-    ? [
-        snapshot.partial ? tr("ctxStatusPartial") : null,
-        snapshot.status === "fallback" ? tr("ctxStatusFallback") : null,
-      ]
-        .filter(Boolean)
-        .join(" · ")
-    : "";
 
   const inlineErrorMessage = requestState.olderError
     ? tr("ctxLoadOlderError", { error: requestState.olderError })
@@ -152,7 +144,7 @@ export function SessionContext({
                 : ""}
             </span>
           )}
-          {statusPillText && <span className="ctx-status-pill">{statusPillText}</span>}
+          {snapshot?.partial && <span className="ctx-status-pill">Partial</span>}
           {requestState.loadingStepBrowser && (
             <span className="ctx-toolbar-meta ctx-loading-step">{tr("ctxLoadingStep")}</span>
           )}

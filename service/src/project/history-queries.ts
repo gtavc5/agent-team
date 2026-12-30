@@ -1,4 +1,5 @@
 import { readHistoryPart } from "./history-references";
+import { recipientOf } from "../../../shared/recipients";
 import { parseSearchQuery } from "../../../shared/search-query";
 import * as fs from "fs";
 import * as path from "path";
@@ -13,7 +14,7 @@ import {
   type SqlValue,
 } from "../workspace/history-index";
 import type { HistoryService } from "../workspace/history-service";
-import { isInterruptedMessage } from "../workspace/types";
+import { isInterruptedMessage, type Message } from "../workspace/types";
 import { originLabel, type Workspace } from "../workspace/workspace";
 import { issueSummary } from "./issue-board";
 import type { IssueStore } from "./issues";
@@ -37,6 +38,7 @@ interface ProjectQueryDeps {
     asidesOf?(parentWorkspaceId: string): Iterable<Workspace>;
     workspace(id: string): Workspace | undefined;
     loadWorkspace(workspace: Workspace): boolean;
+    readFullMessage?(workspace: Workspace, messageId: string): Message | undefined;
     history: HistoryService;
     quotaState?(): QuotaState;
   };
@@ -194,13 +196,20 @@ export function projectQueries(deps: ProjectQueryDeps): QueryTools {
         const dialog = w.hasPendingDialogs ? "; pending dialog waiting for the user" : "";
         const userReview =
           w.isQuiet && w.projectedAttention.needsReview ? "; waiting for user review" : "";
-        const leadReview = w.pendingLeadReview ? "; pending Lead review" : "";
+        const reviewNote =
+          w.reviewStatus?.state === "active"
+            ? `; in review ${w.reviewStatus.round}/${w.reviewStatus.maxRounds} by ${w.reviewStatus.reviewerName}`
+            : w.reviewStatus?.state === "cancelled"
+              ? "; review cancelled (user stepped in), pending Lead review"
+              : w.pendingLeadReview
+                ? "; pending Lead review"
+                : "";
         const tasks = workBySession.get(w.id);
         const linked = tasks?.length ? ` — tasks: ${tasks.join(", ")}` : "";
         const excerpt = last ? ` — last reply: ${oneLine(last.content, 160)}` : "";
         const own = w.projectLink?.unreported ? " (the user's own: does not report to you)" : "";
         out.push(
-          `- ${w.id} "${w.name}"${own} in ${w.cwd} — ${state}${dialog}${linked}${excerpt}${userReview}${leadReview}`,
+          `- ${w.id} "${w.name}"${own} in ${w.cwd} — ${state}${dialog}${linked}${excerpt}${userReview}${reviewNote}`,
         );
       }
       if (archived)
@@ -283,8 +292,11 @@ export function projectQueries(deps: ProjectQueryDeps): QueryTools {
         if (!session || !message || !key || extra.length)
           throw new Error("Invalid history reference");
         const w = restrictToProject ? await allowedSession(caller, session) : readable(session);
-        if (!host.loadWorkspace(w)) throw new Error("Session cannot be loaded");
-        const all = readHistoryPart(w, message, key).split("\n");
+        if (!host.readFullMessage && !host.loadWorkspace(w))
+          throw new Error("Session cannot be loaded");
+        const all = readHistoryPart(w, message, key, (ws, id) =>
+          host.readFullMessage?.(ws, id),
+        ).split("\n");
         const lines = all.slice(from - 1, from - 1 + count);
         if (lines.length && fromChar) lines[0] = lines[0].slice(fromChar);
         return formatEntryPage(
@@ -325,10 +337,16 @@ export function projectQueries(deps: ProjectQueryDeps): QueryTools {
         entries.set(e.message, list);
       }
       for (const m of shown) {
+        const recipient =
+          agents.size > 1 && m.kind === "user" && !m.from
+            ? agents.get(recipientOf(m, messages) ?? "")
+            : undefined;
         const who = m.from
           ? originLabel(m.from)
           : m.kind === "user"
-            ? "user"
+            ? recipient
+              ? `user → ${recipient}`
+              : "user"
             : (agents.get(m.agentId ?? "") ?? "agent");
         const calls = (m.events ?? []).filter((e) => e.kind === "tool_use").length;
         const list = entries.get(m.id);

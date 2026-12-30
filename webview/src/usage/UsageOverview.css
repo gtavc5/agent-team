@@ -342,12 +342,6 @@ button.usage-legend-btn[aria-pressed="true"],
 .usage-rank-head-session h3 {
   flex-shrink: 0;
 }
-.usage-rank-hint {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
 .usage-rank-head > .usage-rank-unattributed {
   margin-left: auto;
   display: inline-flex;

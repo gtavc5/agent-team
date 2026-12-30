@@ -8,7 +8,7 @@ import { ModelSelect } from "./ModelSelect";
 import type { AgentPreset, CodexAuthState, ModelOption, HostInfo } from "../domain/client";
 import { Avatar } from "./avatar";
 import { DialogFrame } from "./DialogFrame";
-import { copyText } from "../ui/clipboard";
+import { CopyButton } from "../ui/CopyButton";
 
 import { dedupeLogicalModels, isCodexSetup, needsCodexSetup, usableModels } from "./models";
 export { ConfirmDialog } from "./ConfirmDialog";
@@ -277,14 +277,8 @@ export function CodexSetupDialog({
   onClose: () => void;
 }) {
   const tr = useWorkspaceT();
-  const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">("idle");
   const [checkRequested, setCheckRequested] = useState(false);
-  const copyTimerRef = useRef<ReturnType<typeof setTimeout>>(undefined);
   const sawRecheckingRef = useRef(false);
-
-  useEffect(() => {
-    return () => clearTimeout(copyTimerRef.current);
-  }, []);
 
   useEffect(() => {
     if (rechecking) {
@@ -296,13 +290,6 @@ export function CodexSetupDialog({
       onClose();
     }
   }, [rechecking, codexAuth?.authenticated, onClose]);
-
-  const handleCopy = async () => {
-    const ok = await copyText(CODEX_LOGIN_COMMAND);
-    setCopyState(ok ? "copied" : "failed");
-    clearTimeout(copyTimerRef.current);
-    copyTimerRef.current = setTimeout(() => setCopyState("idle"), 2000);
-  };
 
   const handleRecheck = () => {
     setCheckRequested(true);
@@ -335,17 +322,11 @@ export function CodexSetupDialog({
       <p className="dialog-body">{tr("codexSetupBody")}</p>
       <div className="codex-cmd-box">
         <code className="codex-cmd-code">{CODEX_LOGIN_COMMAND}</code>
-        <button
-          type="button"
+        <CopyButton
           className="btn-secondary codex-copy-btn"
-          onClick={() => void handleCopy()}
-        >
-          {copyState === "copied"
-            ? tr("copied")
-            : copyState === "failed"
-              ? tr("copyFailed")
-              : tr("copy")}
-        </button>
+          variant="menu"
+          text={() => CODEX_LOGIN_COMMAND}
+        />
       </div>
       {statusNote && (
         <p
@@ -364,6 +345,8 @@ export function CodexSetupDialog({
           type="button"
           className="btn-primary"
           disabled={rechecking}
+          aria-busy={rechecking}
+          aria-live="polite"
           onClick={handleRecheck}
         >
           {rechecking ? tr("checking") : tr("recheck")}

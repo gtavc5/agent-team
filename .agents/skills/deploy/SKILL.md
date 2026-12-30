@@ -1,6 +1,6 @@
 ---
 name: deploy
-description: Build and verify YAAT safely; use the staged controller only for an authorized production restart. Read before any build, restart, deployment, rollback, or restart status check.
+description: Before YAAT builds, restart, deploy, rollback or deploy-status. Stage authorized live restarts.
 ---
 
 # Deploy safely
@@ -37,7 +37,7 @@ If the owner explicitly demands an immediate forced redeploy while sessions are 
 
 ## Drift repair and diagnostics
 
-- Deploy auto-repairs stale `[runtime]` pins and syncs drifted `node_modules`. Deferred jobs acquire and renew a server seal before syncing dependencies (unsealing on failure). Check `deploy-status --json` for `logFile`, `errorDetail`, and any `unitDrift` hint.
-- External `deploy --force` reloads drifted service registrations; Linux `deploy-deferred` reloads drifted `systemd` units at cutover. On macOS, `deploy-deferred` reports `unitDrift` instead of running `bootout` mid-flight — hand off `./scripts/yaat-service.sh install --no-build` (with non-default flags) to an external shell once idle, never inside the panel.
+- Deploy auto-repairs stale `[runtime]` pins and syncs drifted `node_modules`. Deferred jobs acquire and renew a server seal before syncing dependencies (unsealing on failure). Check `deploy-status --json` for `logFile` and `errorDetail`.
+- Deploy preserves owner-edited service registrations and symlinks. An explicit `./scripts/yaat-service.sh install --no-build` replaces the unit or plist with the current template. Run only when requested, with non-default flags, from an external shell once idle, never inside the panel.
 - **macOS Apple Silicon E-core throttling:** `status --json` should show `spawnType: "interactive (4)"` (matching `launchctl print`'s `spawn type = interactive (4)`, plist `ProcessType = Interactive`, and thread `PRI` `31`+). `20T` (`QOS_CLASS_UTILITY`) means a stale plist needing external-shell `install --no-build`; see [docs/DEPLOY.md](../../../docs/DEPLOY.md#troubleshooting-macos-apple-silicon-e-core-throttling--stale-plist).
-- **macOS `afsctool` warning:** On macOS, `doctor --json`, `deploy --json`, `deploy-deferred --json`, and `deploy-status --json` report a non-blocking `MISSING_AFSCTOOL` warning if `afsctool` is absent. It never blocks deploys or rollbacks; install it with `brew install afsctool` or `./scripts/setup-prereqs.sh --install` to enable APFS transparent compression for Pi session logs.
+- **macOS `afsctool` warning:** `MISSING_AFSCTOOL` in `doctor`/`deploy* --json` is non-blocking (the warning payload includes install remediation for APFS log compression).

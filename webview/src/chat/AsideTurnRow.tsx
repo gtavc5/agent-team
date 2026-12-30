@@ -10,7 +10,7 @@ import {
   type Workspace,
 } from "../domain/client";
 import type { RawBlock, RawViewRequest } from "../ui/planSource";
-import { copySelectionAsMarkdown, copyText } from "../ui/clipboard";
+import { copySelectionAsMarkdown } from "../ui/clipboard";
 import { formatFullDateTime, formatMessageTime } from "../ui/format";
 import { useServerClient } from "../state/serverContext";
 import { agentNameColor, agentQueues } from "../workspace/agents";
@@ -212,18 +212,15 @@ export function AsideTurnRow({
       >
         Quote this reply
       </button>
-      <button
-        type="button"
+      <CopyButton
+        variant="menu"
         role="menuitem"
         className="aside-advisor-menu-item"
         disabled={!prose.trim()}
-        onClick={() => {
-          onCloseMenu();
-          void copyText(prose);
-        }}
-      >
-        Copy
-      </button>
+        source={msg.id}
+        text={() => prose}
+        onDismissedFailure={() => client.showError("Could not copy the Aside reply.")}
+      />
     </div>
   );
 

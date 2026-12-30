@@ -1,6 +1,8 @@
 :is(
   .needs-popover,
   .activity-popover,
+  .row-menu-popover,
+  .promote-popover,
   .archive-popover,
   .appearance-popover,
   .previews-popover,
@@ -68,7 +70,7 @@
     --edge: var(--space-4);
     --top: calc(var(--float-inset) + 54px + env(safe-area-inset-top));
   }
-  :is(.needs-popover, .activity-popover, .quota-popover) header {
+  :is(.needs-popover, .activity-popover, .promote-popover, .quota-popover) header {
     /* Let 44px targets use the popup inset to align their icons with the 34px controls. */
     margin: -5px -5px 0 0;
     & > button {
@@ -97,8 +99,10 @@
   }
 }
 :is(.previews-popover, .voice-settings, .browser-bridge-popover) {
-  --top: calc(var(--float-inset) + 68px + env(safe-area-inset-top));
   gap: var(--space-1);
+}
+.previews-popover {
+  --top: calc(var(--float-inset) + 68px + env(safe-area-inset-top));
 }
 .preview-list {
   display: grid;
@@ -139,7 +143,7 @@
   }
 }
 @media (max-width: 768px), (max-height: 500px) {
-  :is(.previews-popover, .voice-settings, .browser-bridge-popover) {
+  .previews-popover {
     /* Align the gap below the 28px debug strip (y=76) with Appearance's 15px gap below the header. */
     --top: calc(var(--float-inset) + 85px + env(safe-area-inset-top));
   }

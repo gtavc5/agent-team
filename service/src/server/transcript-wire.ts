@@ -12,6 +12,7 @@ import {
 } from "../workspace/summary";
 import { readTracePage } from "../../../shared/subagent-trace";
 import {
+  SEARCH_NOTES_PAGE_SIZE,
   SEARCH_PAGE_SIZE,
   type ClientWsMessage,
   type MessageDoneFrame,
@@ -160,13 +161,16 @@ export class TranscriptWire {
     broadcast: (frame: ServerWsMessage) => void,
   ): Pick<WorkspaceCallbacks, "onNewMessage" | "onStreamEvent" | "onMessageDone" | "onAttention"> {
     return {
-      onNewMessage: (wsId, message) =>
-        broadcast(
-          newMessageFrame(wsId, message, {
-            agents: this.registry.any(wsId)?.agents,
-            unreported: this.registry.any(wsId)?.projectLink?.unreported,
+      onNewMessage: (wsId, message) => {
+        const workspace = this.registry.any(wsId);
+        broadcast({
+          ...newMessageFrame(wsId, message, {
+            agents: workspace?.agents,
+            unreported: workspace?.projectLink?.unreported,
           }),
-        ),
+          ...this.registry.root(wsId)?.getSessionPreview(),
+        });
+      },
       onAttention: (workspaceId, unread, lastResult) => {
         broadcast({ type: "workspace_attention", workspaceId, unread, lastResult });
         if (lastResult === undefined) this.residency.schedule(workspaceId);
@@ -179,7 +183,12 @@ export class TranscriptWire {
           this.residency.schedule(wsId);
       },
       onMessageDone: (...args) => {
-        broadcast(messageDoneFrame(args, (id) => this.registry.any(id)?.hasQueuedInput));
+        // A late completion can refer to a row outside the current turn.
+        // Publish the same tail as a reconnect, regardless of the changed row.
+        broadcast({
+          ...messageDoneFrame(args, (id) => this.registry.any(id)?.hasQueuedInput),
+          ...this.registry.root(args[0])?.getSessionPreview(),
+        });
         this.residency.schedule(args[0]);
       },
     };
@@ -223,17 +232,17 @@ export class TranscriptWire {
 
   reply(msg: TranscriptRequest, workspace: Workspace | undefined): ServerWsMessage | undefined {
     if (msg.type === "load_subagent_trace") {
-      const message =
-        workspace && this.residency.load(workspace)
-          ? workspace.findMessage(msg.messageId)
-          : undefined;
+      const message = workspace
+        ? this.residency.readFullMessage(workspace, msg.messageId)
+        : undefined;
       return readTracePage(msg.requestId, message?.events, msg.taskId, msg);
     }
-    if (!workspace || !this.residency.load(workspace)) return;
+    if (!workspace) return;
     if (msg.type === "load_message_details") {
-      const message = workspace.findMessage(msg.messageId);
+      const message = this.residency.readFullMessage(workspace, msg.messageId);
       return message && messageDetailsFrame(workspace.id, message);
     }
+    if (!this.residency.load(workspace)) return;
     const frame = workspaceMessagesFrame(workspace, msg.before, msg.limit, undefined, {
       after: msg.after,
       around: msg.around,
@@ -387,9 +396,15 @@ export class TranscriptWire {
         author = { agentIds: [...(exact.size > 0 ? exact : prefix)] };
       }
     }
+    // The palette advances by a history page; notes contribute a smaller page
+    // of their own without advancing the search by the number of visible rows.
+    const noteOffset = Math.floor(offset / SEARCH_PAGE_SIZE) * SEARCH_NOTES_PAGE_SIZE;
     const notes =
-      manager && scope && !author && offset === 0
-        ? noteHits(manager, scope, state.abort.signal).catch(() => [])
+      manager && scope?.projects.some((p) => p.leadWorkspaceId) && !author
+        ? noteHits(manager, scope, state.abort.signal, noteOffset).catch(() => ({
+            hits: [],
+            more: false,
+          }))
         : undefined;
     void sidebarHitsPage(this.residency.searchIndex, effectiveQuery, sessions, SEARCH_PAGE_SIZE, {
       palette,
@@ -404,15 +419,20 @@ export class TranscriptWire {
       })
       .then(async ({ hits, more }) => {
         if (state.seq !== seq) return;
-        if (!notes || hits.length) reply({ type: "search_results", query, hits, more, ...meta });
-        if (!notes) return;
-        const noteResults = await notes;
-        if ((noteResults.length || !hits.length) && state.seq === seq)
+        if (!notes) {
+          reply({ type: "search_results", query, hits, more, ...meta });
+          return;
+        }
+        // The initial history results may render early, but the palette cannot
+        // advance until both sources have contributed to the page.
+        if (offset === 0 && hits.length) reply({ type: "search_results", query, hits, ...meta });
+        const notePage = await notes;
+        if (state.seq === seq)
           reply({
             type: "search_results",
             query,
-            hits: [...hits, ...noteResults],
-            more,
+            hits: [...hits, ...notePage.hits],
+            more: more || notePage.more,
             ...meta,
           });
       })

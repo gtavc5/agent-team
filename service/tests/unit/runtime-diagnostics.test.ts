@@ -34,22 +34,37 @@ it.runIf(process.platform === "win32").each(["exe", "cmd", "bat"])(
 
 it("accepts ACP proxy enabled and upstream_url settings and ignores unknown keys", () => {
   const dir = base(
-    '[pi.acp.proxy]\nenabled = false\nupstream_url = "http://[::1]:9876/"\nport = 0\nmax_retries = 1\nunexpected = 0',
+    '[pi.acp]\nexclude_builtin_skills = ["antigravity_guide", "conversations", "antigravity_guide"]\n[pi.acp.proxy]\nenabled = false\nupstream_url = "http://[::1]:9876/"\nport = 0\nmax_retries = 1\nunexpected = 0',
   );
-  expect(loadConfig(dir).pi.acp?.proxy).toEqual({
-    enabled: false,
-    upstream_url: "http://[::1]:9876",
+  expect(loadConfig(dir).pi.acp).toEqual({
+    exclude_builtin_skills: ["antigravity_guide", "conversations"],
+    proxy: {
+      enabled: false,
+      upstream_url: "http://[::1]:9876",
+    },
   });
+  expect(
+    loadConfig(base("[pi.acp]\nexclude_builtin_skills = []")).pi.acp?.exclude_builtin_skills,
+  ).toEqual([]);
 });
 
 it.each([
   ["proxy = []", "[pi.acp]", "[pi.acp.proxy] table"],
   ["proxy = 2026-01-01", "[pi.acp]", "[pi.acp.proxy] table"],
+  ['exclude_builtin_skills = "antigravity_guide"', "[pi.acp]", "exclude_builtin_skills"],
+  ["exclude_builtin_skills = [123]", "[pi.acp]", "exclude_builtin_skills"],
+  [
+    'exclude_builtin_skills = ["builtin/skills/antigravity_guide"]',
+    "[pi.acp]",
+    "exclude_builtin_skills",
+  ],
+  ['exclude_builtin_skills = [".."]', "[pi.acp]", "exclude_builtin_skills"],
+  ['exclude_builtin_skills = [""]', "[pi.acp]", "exclude_builtin_skills"],
   ...[
     ['enabled = "false"', "enabled"],
     ['upstream_url = "https://user:supersecret@example.test"', "upstream_url"],
   ].map(([line, field]) => [line, "[pi.acp.proxy]", field]),
-])("rejects ACP proxy setting %s", (line, table, field) => {
+])("rejects ACP setting %s", (line, table, field) => {
   const dir = base(`${table}\n${line}`);
   expect(() => loadConfig(dir)).toThrow(field);
   expect(() => loadConfig(dir)).not.toThrow("supersecret");

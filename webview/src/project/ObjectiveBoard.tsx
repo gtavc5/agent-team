@@ -1,4 +1,10 @@
-import type { WorkActivity } from "../../../shared/workspace-types";
+import {
+  objectiveProgress,
+  objectiveRelations,
+  type LinkedIssues,
+  type ObjectiveRelations,
+} from "../../../shared/board";
+import { OBJECTIVE_STATUSES, type WorkActivity } from "../../../shared/workspace-types";
 import { useActivity, describeActivity } from "./WorkHistory";
 import type { ReactNode, RefObject } from "react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -15,21 +21,14 @@ import {
   isBroken,
   layout,
   matches,
-  openDecisions,
-  progress,
   reach,
-  relations,
   stage,
   type BoardFilter,
-  type Relations,
 } from "./board";
-import { isOpen, type IssueEntry } from "./issues";
 import { ObjectiveDetail } from "./ObjectiveDetail";
 import { STATUS_KEY, PRIORITY_KEY, STAGE_KEY } from "./objectiveLabels";
 import { useProjectT } from "../ui/i18n/project";
 import { brokenFile, FilterChip } from "./parts";
-const STATUSES: ObjectiveStatus[] = ["active", "later", "done", "dropped"];
-const NO_ISSUES: IssueEntry[] = [];
 
 export function useObjectiveBoard(
   project: Project,
@@ -57,7 +56,7 @@ export function useObjectiveBoard(
     () => project.objectives.filter((o): o is Objective => !isBroken(o)),
     [project.objectives],
   );
-  const rel = useMemo(() => relations(objectives), [objectives]);
+  const rel = useMemo(() => objectiveRelations(objectives), [objectives]);
   const ranked = useMemo(
     () => rankBoardItems([...objectives].sort(compareObjectives), filter.search, scoreObjective),
     [objectives, filter.search],
@@ -66,7 +65,7 @@ export function useObjectiveBoard(
   const current = objectives.find((o) => o.id === selected) ?? null;
   const onBoard = ranked.filter((o) => !o.archived && (!filter.area || o.area === filter.area));
   const counts = Object.fromEntries(
-    STATUSES.map((s) => [s, onBoard.filter((o) => o.status === s).length]),
+    OBJECTIVE_STATUSES.map((s) => [s, onBoard.filter((o) => o.status === s).length]),
   ) as Record<ObjectiveStatus, number>;
   const archivedCount = objectives.filter((o) => o.archived).length;
 
@@ -148,7 +147,7 @@ export function ObjectiveNav({ state }: { state: ReturnType<typeof useObjectiveB
       </div>
       <div className="bp-filters">
         <div className="bp-statuses" role="group" aria-label={tr("statusGroupLabel")}>
-          {STATUSES.map((s) => (
+          {OBJECTIVE_STATUSES.map((s) => (
             <FilterChip
               key={s}
               label={tr(STATUS_KEY[s])}
@@ -191,7 +190,7 @@ export function ObjectiveBoard({
   project: Project;
   state: ReturnType<typeof useObjectiveBoard>;
   sessions: Map<string, SessionInfo>;
-  byObjective: Map<string, IssueEntry[]>;
+  byObjective: Map<string, LinkedIssues>;
   mainRef: RefObject<HTMLElement | null>;
   links: (children: ReactNode) => ReactNode;
   onOpenSession: (workspaceId: string) => void;
@@ -240,10 +239,9 @@ export function ObjectiveBoard({
           <ObjectiveDetail
             key={current.id}
             objective={current}
-            all={objectives}
-            rel={rel.get(current.id)!}
+            relations={rel}
             sessions={sessions}
-            issues={byObjective.get(current.id) ?? NO_ISSUES}
+            issues={byObjective.get(current.id)}
             onSelect={setSelected}
             onClose={() => setSelected(null)}
             onOpenSession={onOpenSession}
@@ -274,12 +272,12 @@ function ObjectiveList({
   onSelect,
 }: {
   objectives: Objective[];
-  rel: Map<string, Relations>;
+  rel: Map<string, ObjectiveRelations>;
   grouped: boolean;
   searching: boolean;
   selected: string | null;
   sessions: Map<string, SessionInfo>;
-  issues: Map<string, IssueEntry[]>;
+  issues: Map<string, LinkedIssues>;
   onSelect: (id: string) => void;
 }) {
   const latest = useActivity("summary");
@@ -304,7 +302,7 @@ function ObjectiveList({
                 rel={rel.get(o.id)!}
                 selected={o.id === selected}
                 sessions={sessions}
-                openIssues={issues.get(o.id)?.filter(isOpen).length ?? 0}
+                openIssues={issues.get(o.id)?.open.length ?? 0}
                 onSelect={onSelect}
               />
             ))}
@@ -326,15 +324,15 @@ function ObjectiveCard({
 }: {
   objective: Objective;
   latest?: WorkActivity | null;
-  rel: Relations;
+  rel: ObjectiveRelations;
   selected: boolean;
   sessions: Map<string, SessionInfo>;
   openIssues: number;
   onSelect: (id: string) => void;
 }) {
   const tr = useProjectT();
-  const { done, total } = progress(o);
-  const toDecide = openDecisions(o);
+  const { done, total, openDecisions } = objectiveProgress(o);
+  const toDecide = openDecisions.length;
   const st = o.archived ? null : stage(o, rel);
   const assigned = [
     ...new Set([
@@ -429,18 +427,17 @@ function DependencyGraph({
   onSelect,
 }: {
   objectives: Objective[];
-  rel: Map<string, Relations>;
+  rel: Map<string, ObjectiveRelations>;
   selected: string | null;
   onSelect: (id: string) => void;
 }) {
   const tr = useProjectT();
-  const { columns, independent } = useMemo(() => layout(objectives), [objectives]);
-  const shownIds = useMemo(() => new Set(objectives.map((o) => o.id)), [objectives]);
+  const { shown, columns, independent } = useMemo(() => layout(objectives), [objectives]);
   const [focus, setFocus] = useState<string | null>(null);
   const candidate = focus ?? selected;
-  const lit = candidate && shownIds.has(candidate) ? candidate : null;
-  const up = useMemo(() => (lit ? reach(objectives, lit, "up") : null), [objectives, lit]);
-  const down = useMemo(() => (lit ? reach(objectives, lit, "down") : null), [objectives, lit]);
+  const lit = candidate && shown.has(candidate) ? candidate : null;
+  const up = useMemo(() => (lit ? reach(shown, lit, "up") : null), [shown, lit]);
+  const down = useMemo(() => (lit ? reach(shown, lit, "down") : null), [shown, lit]);
   const boxRef = useRef<HTMLDivElement>(null);
   const nodes = useRef(new Map<string, HTMLElement>());
   const [edges, setEdges] = useState<Edge[]>([]);
@@ -455,7 +452,7 @@ function DependencyGraph({
       const next: Edge[] = [];
       for (const o of objectives) {
         for (const dep of o.dependsOn) {
-          if (!shownIds.has(dep)) continue;
+          if (!shown.has(dep)) continue;
           const a = at(dep);
           const b = at(o.id);
           if (!a || !b) continue;
@@ -482,7 +479,7 @@ function DependencyGraph({
       observer?.disconnect();
       window.removeEventListener("resize", measure);
     };
-  }, [objectives, columns, independent, shownIds]);
+  }, [objectives, columns, independent, shown]);
 
   useEffect(() => reveal(boxRef.current, selected), [selected]);
 
@@ -503,7 +500,7 @@ function DependencyGraph({
   };
   const node = (o: Objective) => {
     const st = stage(o, rel.get(o.id)!);
-    const hidden = o.dependsOn.filter((d) => !shownIds.has(d));
+    const hidden = o.dependsOn.filter((d) => !shown.has(d));
     return (
       <button
         key={o.id}

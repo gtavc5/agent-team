@@ -1,0 +1,29 @@
+{
+  "source": "Playwright Chromium, offline Demo. Module downloads were held or served the local missing-asset response until Retry. Composition used the native IME input API.",
+  "recordedAt": "2026-12-29T17:12:07.875Z",
+  "draft": "Keep this draft",
+  "cancel": [
+    {
+      "chunk": "BoardPage",
+      "open": "Objectives of agent-team",
+      "key": "Escape"
+    },
+    {
+      "chunk": "UsageDashboard",
+      "open": "Usage",
+      "key": "Escape"
+    }
+  ],
+  "usage": {
+    "open": "Usage",
+    "retry": "Retry",
+    "close": "Close",
+    "failureStatus": 404
+  },
+  "palette": {
+    "shortcut": "Control+k",
+    "text": "s mobile",
+    "confirm": "Enter",
+    "clear": ""
+  }
+}

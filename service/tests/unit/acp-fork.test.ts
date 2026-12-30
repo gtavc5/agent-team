@@ -5,7 +5,7 @@ import {
   type Message,
 } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
-import { AgyReplay, model, REPLAY_TIMEOUT_MS } from "./helpers/agy-replay";
+import { AgyReplay, forkDatabase, model, REPLAY_TIMEOUT_MS } from "./helpers/agy-replay";
 import { createAntigravityProvider } from "../../src/acp-provider/provider";
 import { hostAgyOauthTokenPath } from "../../src/storage/host-paths";
 import { classifyNetworkFailure } from "../../src/session/network-failure";
@@ -22,7 +22,6 @@ import {
   appendFileSync,
 } from "node:fs";
 import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import { expect, it, vi } from "vitest";
 import type { SessionEntry, SessionHeader } from "@earendil-works/pi-coding-agent";
 import { AntigravityRuntime } from "../../src/acp-provider/runtime";
@@ -137,17 +136,6 @@ it("recycles the bridge on tool drift and rebuilds when native write authority c
     await runtime.close();
   }
 });
-
-function forkDatabase(layout: AgyReplay["layout"]) {
-  mkdirSync(layout.acpConversationsDir, { recursive: true });
-  mkdirSync(layout.acpProfileDir, { recursive: true });
-  const db = new DatabaseSync(join(layout.acpConversationsDir, `${child}.db`));
-  db.exec("CREATE TABLE steps(idx INTEGER); CREATE TABLE gen_metadata(idx INTEGER)");
-  for (const step of snap.storage.steps) db.prepare("INSERT INTO steps VALUES (?)").run(step);
-  for (const idx of snap.storage.gen_metadata)
-    db.prepare("INSERT INTO gen_metadata VALUES (?)").run(idx);
-  return db;
-}
 
 it("keeps edited history out of forks across later turns and restore", async () => {
   const tape = new AgyReplay();

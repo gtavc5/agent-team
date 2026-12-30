@@ -160,6 +160,23 @@ function openPalette() {
   return screen.getByRole("combobox", { name: "Sessions, files, code…" });
 }
 
+it("loads the selected archive preview even after browsing many other sessions", async () => {
+  const archives = Array.from({ length: 10 }, (_, i) =>
+    workspace(`past-${i}`, { agents: session.agents, archivedAt: 100 - i }),
+  );
+  const sock = boot([], initFrame([session, ...archives]));
+  openPalette();
+  await act(() => vi.dynamicImportSettled());
+  fireEvent.click(screen.getByRole("button", { name: "Archived", pressed: false }));
+  await act(() => vi.dynamicImportSettled());
+  const field = screen.getByRole("combobox", { name: "Sessions, files, code…" });
+  for (const [i, ws] of archives.entries()) {
+    if (i) fireEvent.keyDown(field, { key: "ArrowDown" });
+    advanceTime(300);
+    expect(sock.frames("load_messages").at(-1)?.workspaceId).toBe(ws.id);
+  }
+});
+
 it("applies the session picker before cold Enter and consumes the warm prefix", async () => {
   mountStateApp(initFrame([workspace("Alpha"), workspace("Beta")], { sessionSearch: true }));
   const input = () =>
@@ -169,7 +186,8 @@ it("applies the session picker before cold Enter and consumes the warm prefix", 
     for (const value of prefix) fireEvent.change(input(), { target: { value } });
     fireEvent.keyDown(input(), { key: "Enter" });
     await act(() => vi.dynamicImportSettled());
-    expect(input().placeholder).toContain("Search in Beta");
+    expect(screen.getByRole("button", { name: "Choose session" }).textContent).toContain("Beta");
+    expect(input().placeholder).toBe("Search messages…");
     expect(input().value).toBe("");
     fireEvent.keyDown(input(), { key: "Escape" });
   }
@@ -436,6 +454,34 @@ it("does not jump to a local namesake when the quote source is gone", async () =
   await flushEffects(() => receive(sock, messagePage(other.id, [])));
   expect(document.querySelector("#msg-m.message-highlight")).toBeNull();
   expect(screen.getByText("That message is no longer in the history.")).toBeTruthy();
+});
+
+it("continues and appends note results when the palette reports more at offset 50,000", async () => {
+  const sock = boot();
+  const query = "noteworthy";
+  fireEvent.change(openPalette(), { target: { value: query } });
+  await act(() => vi.dynamicImportSettled());
+  advanceTime(150);
+  const notes = (start: number, count: number) =>
+    Array.from({ length: count }, (_, i) => ({
+      kind: "note",
+      projectId: "core",
+      targetId: `design-${start + i}`,
+      workspaceId: session.id,
+      workspaceName: session.name,
+      messageId: "",
+      timestamp: 1,
+      snippet: `${query} design ${start + i}`,
+    }));
+  const response = { type: "search_results", query, files: false };
+  receive(sock, { ...response, hits: notes(1, 20), offset: 50_000, more: true });
+  fireEvent.click(screen.getByRole("option", { name: "Show more" }));
+  expect(sock.frames("search").at(-1)).toMatchObject({ query, palette: true, offset: 50_050 });
+  expect(screen.getByRole("option", { name: "Loading more…" })).toBeTruthy();
+  receive(sock, { ...response, hits: notes(21, 1), offset: 50_050, more: false });
+  expect(screen.getAllByRole("option")).toHaveLength(21);
+  expect(screen.getByRole("option", { name: /design 21/ })).toBeTruthy();
+  expect(screen.queryByRole("option", { name: "Show more" })).toBeNull();
 });
 
 it("matches strong action aliases in All and typo matches only in Actions", async () => {

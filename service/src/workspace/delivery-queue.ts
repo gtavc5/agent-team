@@ -109,7 +109,7 @@ export class DeliveryQueue {
 
   private snapshot(msg: Message): () => void {
     const status = msg.status;
-    const queuedFor = msg.queuedFor;
+    const { queuedFor, to } = msg;
     const queuedEnvelope = msg.queuedEnvelope;
     const dispatchAttempt = msg.dispatchAttempt;
     const steering = msg.steering;
@@ -120,6 +120,7 @@ export class DeliveryQueue {
     return () => {
       msg.status = status;
       setOptional(msg, "queuedFor", queuedFor);
+      setOptional(msg, "to", to);
       setOptional(msg, "queuedEnvelope", queuedEnvelope);
       setOptional(msg, "dispatchAttempt", dispatchAttempt);
       setOptional(msg, "steering", steering);
@@ -138,6 +139,7 @@ export class DeliveryQueue {
   ): void {
     this.expectedTurnIds.delete(msg.id);
     msg.queuedEnvelope = envelope;
+    if (agentId) msg.to = agentId;
     setOptional(msg, "queuedFor", agentId);
     delete msg.pendingDelivery;
     delete msg.dispatchAttempt;
@@ -153,6 +155,7 @@ export class DeliveryQueue {
 
   assignAgent(msg: Message, agentId: string | undefined): () => void {
     const rollback = this.snapshot(msg);
+    if (agentId) msg.to = agentId;
     setOptional(msg, "queuedFor", agentId);
     return rollback;
   }
@@ -209,6 +212,7 @@ export class DeliveryQueue {
     msg.status = status;
     delete msg.pendingDelivery;
     delete msg.queuedEnvelope;
+    if (msg.queuedFor) msg.to ??= msg.queuedFor;
     delete msg.queuedFor;
     delete msg.quote;
     delete msg.steering;

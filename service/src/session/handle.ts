@@ -147,6 +147,8 @@ export interface HostSessionHandle extends EventEmitter<{ context: [ContextUsage
   readonly isCompacting?: boolean;
   readonly isRunning: boolean;
   readonly dispatchBlocked?: boolean;
+  recheckIsolation?(): Promise<boolean>;
+  releaseUnverifiedIsolation?(): boolean;
   readonly runState?: RunState;
   readonly effectiveEffort?: string | null;
   readonly backgroundTaskList?: BackgroundTask[];

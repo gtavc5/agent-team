@@ -21,6 +21,8 @@ import { deferred } from "./helpers/async";
 import { setupProjects } from "./projectHarness";
 import { testDirectory } from "./helpers/temp-directory";
 import { appServerConnection } from "../snap/app-server-connection";
+import { codexFields, codexFrames } from "./fixtures/codex-wire";
+
 type Reader = () => Promise<QuotaSnapshot>;
 type Readers = (Reader | undefined)[];
 function monitor() {
@@ -284,14 +286,18 @@ it("spawns agy usage --json from a path with spaces while clearing GEMINI_HOME u
   ).toEqual({ label: "5h", usedPct: 50 });
 });
 
-function codexLimits(usedPercent: number, resetsAt: number | null = null, limitId = "codex") {
-  return {
-    primary: { usedPercent, windowDurationMins: 300, resetsAt },
-    secondary: null,
-    limitId,
-    planType: null,
-  };
+function recordedLimits(name: string) {
+  const limits = codexFrames(name).find((frame) => frame.method === "account/rateLimits/updated")
+    ?.params.rateLimits;
+  if (!limits) throw new Error(`No rate limits recorded in ${name}`);
+  return limits;
 }
+
+const usageLimitWindows = [
+  { label: "5h", usedPct: 100, resetsAt: 1795957200000 },
+  { label: "weekly", usedPct: 41, resetsAt: 1796475600000 },
+];
+
 function group(at: number, name: string, pct: number, provider = ACP as string): QuotaSnapshot {
   const groups = [{ name, windows: [{ label: "5h", usedPct: pct }] }];
   return { provider, observedAt: at, availability: "available", groups };
@@ -305,7 +311,7 @@ it("keeps groups and providers independent and never revives an unavailable row 
   q.accept(sample);
   q.accept(group(now - 10, "B", 54));
   q.accept(group(now - 5, "A", 99));
-  const native = codexQuota(codexLimits(41, 123, "account"), now);
+  const native = codexQuota({ ...recordedLimits("usage-limit"), limitId: "account" }, now);
   const nativeReader = () => Promise.resolve(native);
   await q.refresh(() => [nativeReader]);
   q.accept(sample);
@@ -316,9 +322,8 @@ it("keeps groups and providers independent and never revives an unavailable row 
     windows: [{ label: "5h", usedPct: 31 }],
   });
   expect(row("B")).toMatchObject({ observedAt: now - 10, windows: [{ usedPct: 54 }] });
-  expect(q.state().rows.find((row) => row.provider === NATIVE_CODEX)?.windows).toEqual([
-    { label: "5h", usedPct: 41, resetsAt: 123000 },
-  ]);
+  expect(row("account")?.provider).toBe(NATIVE_CODEX);
+  expect(row("account")?.windows).toEqual(usageLimitWindows);
   await q.refresh(() => [nativeReader, () => Promise.resolve(group(now - 1, "A", 81))], {
     newlyReadable: [ACP],
   });
@@ -341,20 +346,23 @@ it("makes room for current groups and providers at capacity", () => {
 it("merges sparse native windows received from independent sessions", () => {
   const q = monitor();
   const at = Date.now();
-  const full = {
-    ...codexLimits(13),
-    secondary: { usedPercent: 27, windowDurationMins: 10080, resetsAt: null },
-  };
+  const full = recordedLimits("usage-limit");
+  const weekly = recordedLimits("steer");
   const source = new CodexQuotaSource();
   q.accept(source.snapshot(full, at - 1));
-  q.accept(source.snapshot({ ...full, primary: null }, at, true));
-  expect(q.state().rows.find((r) => r.provider === NATIVE_CODEX)?.windows).toHaveLength(2);
+  // Inject a missing primary while updating the weekly slot from the other session.
+  q.accept(source.snapshot({ ...weekly, primary: null, secondary: weekly.primary }, at, true));
+  expect(q.state().rows.find((r) => r.provider === NATIVE_CODEX)?.windows).toEqual([
+    usageLimitWindows[0],
+    { label: "weekly", usedPct: 12, resetsAt: 1794204562000 },
+  ]);
 });
 it("closes the Codex quota app-server on shutdown without waiting for RPC or timeout", async () => {
   vi.useFakeTimers();
   const { promise: readStarted, resolve: markReadStarted } = deferred<void>();
   const write = vi.fn((msg: codexRpc.RpcMessage) => {
-    if (msg.method === "initialize") conn.deliver({ id: msg.id, result: {} });
+    if (msg.method === "initialize")
+      conn.deliver({ id: msg.id, result: codexFields("initialize") });
     if (msg.method === "account/rateLimits/read") markReadStarted();
   });
   const conn = appServerConnection(write);
@@ -388,9 +396,8 @@ it("does not spawn a Codex quota app-server for an already cancelled read", asyn
 it("gates CodexQuotaSource.isConfigured() on Codex auth state and recovers immediately once enabled", async () => {
   let authed = false;
   const source = new CodexQuotaSource(() => authed);
-  const fetchSpy = vi
-    .spyOn(source, "fetchQuota")
-    .mockResolvedValue(codexQuota(codexLimits(18), Date.now()));
+  vi.spyOn(codex, "readCodexRateLimits").mockResolvedValue(recordedLimits("usage-limit"));
+  const fetchSpy = vi.spyOn(source, "fetchQuota");
   const registry = new QuotaAdapterRegistry<undefined>([source]);
   const mon = new Monitor(() => {}, registry);
 
@@ -405,7 +412,7 @@ it("gates CodexQuotaSource.isConfigured() on Codex auth state and recovers immed
   expect(fetchSpy).toHaveBeenCalledTimes(1);
   expect(mon.state().rows[0]).toMatchObject({
     availability: "available",
-    windows: [{ label: "5h", usedPct: 18 }],
+    windows: usageLimitWindows,
   });
 });
 
@@ -448,7 +455,7 @@ it("deduplicates Codex rows in ServerQuotaService.state() while preserving provi
 
   // Once native-codex is configured, it wins over openai-codex while providerForModel stays intact.
   nativeConfigured = true;
-  service.monitor.accept(codexQuota(codexLimits(15), Date.now()));
+  service.monitor.accept(codexQuota(recordedLimits("steer")));
   expect(codexProviders()).toEqual([NATIVE_CODEX]);
   expect(service.providerForModel("openai-codex/gpt-5.4")).toBe("openai-codex");
 });

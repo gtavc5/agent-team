@@ -4,7 +4,7 @@ import type { CcpaOperation } from "../../../src/acp-proxy/limit-evidence";
 import type { CcpaProxy } from "../../../src/acp-proxy/proxy";
 import { PiProviderAdapter } from "../../../src/session/acp/adapter";
 import { PanelBridge } from "../../../src/session/panel-bridge";
-import { PiRpcClient, type PiRpcSpawnOptions } from "../../../src/session/pi-rpc";
+import { PiRpcClient, type PiRpcSpawnOptions, type PiTransport } from "../../../src/session/pi-rpc";
 import { PiSession, type PiSessionOptions } from "../../../src/session/pi";
 import type { SessionConfig, SessionState, StreamEvent } from "../../../src/session/types";
 import {
@@ -26,6 +26,7 @@ export type PiHarnessOverrides = {
   options?: Partial<PiSessionOptions>;
   state?: (config: SessionConfig) => SessionState;
   retire?: { ignoreEof?: boolean };
+  connectRpc?: (transport: PiTransport) => PiRpcClient;
   holdPromptReply?: boolean;
   // Withhold the automatic response for this RPC command until the test
   // releases it via clients[i].respond(frame) (startup race tests).
@@ -150,10 +151,9 @@ export function piHarness(
       retired.exit(0);
     });
     stdin.on("finish", end);
-    const rpc = new PiRpcClient(
-      { stdin, stdout, child: retired?.child },
-      { requestTimeoutMs: 800 },
-    );
+    const transport = { stdin, stdout, child: retired?.child };
+    const rpc =
+      override.connectRpc?.(transport) ?? new PiRpcClient(transport, { requestTimeoutMs: 800 });
     const play = (f: object) => {
       const frame = f as { type: string; message?: { role: string; content: unknown } };
       if (frame.type === "message_end" && frame.message?.role === "user") {

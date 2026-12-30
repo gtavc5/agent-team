@@ -8,7 +8,7 @@ import { formatDuration } from "../ui/format";
 
 export interface TaskActions {
   onStopTask: (workspaceId: string, agentId: string, taskId: string) => void;
-  onStopAll: (workspaceId: string) => void;
+  onEndAgent: (workspaceId: string, agentId: string) => void;
 }
 
 const TYPE_LABEL_KEY: Record<string, PanelMessageKey> = {

@@ -156,7 +156,7 @@ export function serviceReport(
         code: "browser_bridge_bind_failed",
         value: `port ${config.browser.port} (${browserBridge.bindError.code ?? "bind failed"})`,
         source: "config.toml: browser.port",
-        impact: "Remote Chrome bridge is unavailable; other YAAT features continue working.",
+        impact: "Remote browser bridge is unavailable; other YAAT features continue working.",
         nextStep: `Free port ${config.browser.port} or change [browser].port in config.toml and restart YAAT.`,
       });
     } else if (browserBridge?.port) {

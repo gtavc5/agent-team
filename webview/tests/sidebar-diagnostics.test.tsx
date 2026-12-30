@@ -9,7 +9,9 @@ import { healthResponse, sidebarProps, stubHealth } from "./helpers/sidebar";
 
 const button = (name: string) => screen.getByRole("button", { name });
 const click = (name: string) => fireEvent.click(button(name));
-const status = () => document.querySelector(".sidebar-debug-status")!.textContent;
+const status = (name = "Notifications") =>
+  document.getElementById(button(name).getAttribute("aria-describedby")!)?.textContent;
+const sendTest = "Send test push";
 const snapshot = "Capture debug snapshot";
 const debug = "Debug tools";
 const bell = () => button("Notifications");
@@ -160,8 +162,9 @@ it("replaces a stale subscription, sends a test, and unsubscribes only on explic
   });
   expect(bell().getAttribute("aria-pressed")).toBe("true");
   click(debug);
-  await flushEffects(() => click("Send test push"));
-  expect(status()).toBe("Sent to push relay (2) · 1 failed");
+  await flushEffects(() => click(sendTest));
+  expect(status(sendTest)).toBe("Sent to push relay (2) · 1 failed");
+  expect(button(sendTest).getAttribute("data-feedback")).not.toBe("saved");
   await clickBell();
   expect(unsubscribe).toHaveBeenCalledTimes(1);
   expect(removeOld).toHaveBeenCalledTimes(1);
@@ -174,10 +177,10 @@ it("replaces a stale subscription, sends a test, and unsubscribes only on explic
 });
 
 it.each([
-  ["Invalid push subscription", "Invalid push subscription"],
-  ["Proxy failed: https://push.example/private-token", "Notification update failed. Try again."],
+  ["Push relay is temporarily unavailable", "Push relay is temporarily unavailable"],
+  ["", "Push service unavailable"],
 ])(
-  "rolls back a rejected push subscription and shows only safe status (%s)",
+  "rolls back a rejected push subscription and shows the API error or fallback (%s)",
   async (error, expected) => {
     const { unsubscribe } = stubPush();
     pushRoutes({ "api/push/subscribe": () => Response.json({ error }, { status: 400 }) });
@@ -202,12 +205,10 @@ it.each(["success", "failure"])(
     await openSidebar({ onDebugSnapshot });
     click(debug);
     click(snapshot);
-    await flushEffects(() => click("Send test push"));
-    const feedback = document.querySelector(".sidebar-debug-status")!;
-    expect(feedback.textContent).toBe("Enable notifications first");
-    expect(feedback.getAttribute("title")).toBe(feedback.textContent);
-    expect(feedback.hasAttribute("aria-live")).toBe(false);
-    expect(feedback.className).toBe("sidebar-debug-status");
+    await flushEffects(() => click(sendTest));
+    expect(status(sendTest)).toBe("Enable notifications first");
+    expect(button(sendTest).title).toBe(status(sendTest));
+    expect(status(snapshot)).toBe("Saving snapshot…");
     expect(button(snapshot).getAttribute("aria-busy")).toBe("true");
     expect(button(snapshot).hasAttribute("disabled")).toBe(true);
     click(snapshot);
@@ -216,12 +217,18 @@ it.each(["success", "failure"])(
       if (result === "success") upload.resolve();
       else upload.reject(new Error("late failure"));
     });
-    expect(document.querySelector(".sidebar-debug-status")).toBe(feedback);
-    expect(status()).toBe("Enable notifications first");
+    expect(status(sendTest)).toBe("Enable notifications first");
+    expect(status(snapshot)).toBe(result === "success" ? "Snapshot saved" : "Snapshot failed");
     expect(button(snapshot).getAttribute("aria-busy")).toBe("false");
     await flushEffects(() => click(snapshot));
+    if (result === "failure") {
+      expect(onDebugSnapshot).toHaveBeenCalledTimes(1);
+      const panel = document.getElementById(button(snapshot).getAttribute("popovertarget")!)!;
+      expect(panel.textContent).toContain("late failure");
+      await flushEffects(() => fireEvent.click(panel.querySelector("button")!));
+    }
     expect(onDebugSnapshot).toHaveBeenCalledTimes(2);
-    expect(status()).toBe("Snapshot saved");
+    expect(status(snapshot)).toBe("Snapshot saved");
   },
 );
 
@@ -261,7 +268,6 @@ it("renders browser bridge states, install command, download link, and refresh",
   );
 
   await openSidebar();
-  click(debug);
   expect(fetch.mock.calls.some(([url]) => url === "api/browser-bridge/status")).toBe(false);
   const trigger = button("Browser bridge");
   const panelId = trigger.getAttribute("popovertarget");
@@ -293,13 +299,48 @@ it("renders browser bridge states, install command, download link, and refresh",
   await refresh({ ...base, port: 9223, state: "waiting_for_client", detail: "Start the bridge." });
   expect(panel.textContent).toContain("Waiting for client");
   expect(panel.textContent).toContain("127.0.0.1:9223 (socket)");
-  await refresh({
-    ...base,
-    port: 9223,
-    state: "waiting_for_chrome",
-    detail: "Open Chrome.",
-    tabs: { state: "waiting_for_extension" },
+  for (const [browser, detail] of [
+    ["edge", "Enable remote debugging at edge://inspect/#remote-debugging."],
+    ["chrome", "Enable remote debugging at chrome://inspect/#remote-debugging."],
+    [
+      undefined,
+      "Enable remote debugging at chrome://inspect/#remote-debugging or edge://inspect/#remote-debugging.",
+    ],
+  ] as const) {
+    await refresh({
+      ...base,
+      port: 9223,
+      state: "waiting_for_chrome",
+      browser,
+      detail,
+      tabs: { state: "waiting_for_extension" },
+    });
+    expect(panel.textContent).toContain("Waiting for browser");
+    expect(panel.textContent).toContain(detail);
+    expect(panel.textContent).toContain("Tabs · Optional · Not connected");
+  }
+});
+
+it("renders active and cancelled host review status pills in the sidebar", async () => {
+  stubHealth([]);
+  await openSidebar({
+    projects: [project("p")],
+    committedProjectId: "p",
+    workspaces: [
+      workspace("lead", { projectLink: { projectId: "p", role: "lead" } }),
+      workspace("active-author", {
+        name: "Slice A",
+        projectLink: { projectId: "p", role: "worker" },
+        reviewStatus: { state: "active", round: 1, maxRounds: 2, reviewerName: "Opus" },
+      }),
+      workspace("cancelled-author", {
+        name: "Slice B",
+        projectLink: { projectId: "p", role: "worker" },
+        pendingLeadReview: true,
+        reviewStatus: { state: "cancelled", round: 1, maxRounds: 2, reviewerName: "Opus" },
+      }),
+    ],
   });
-  expect(panel.textContent).toContain("Waiting for Chrome");
-  expect(panel.textContent).toContain("Tabs · Optional · Not connected");
+  expect(screen.getByText("Review 1/2 · Opus")).toBeTruthy();
+  expect(screen.getByText("Review cancelled — you stepped in")).toBeTruthy();
 });

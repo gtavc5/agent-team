@@ -13,9 +13,9 @@ import {
   MessageItem,
   originLabel,
   SessionLinkContext,
-  StepGroup,
   SubAgentItem,
 } from "../src/chat/messages";
+import { StepTimeline } from "../src/chat/StepTimeline";
 import { SubagentTraceContext } from "../src/chat/subagentTrace";
 import { StopControl } from "../src/composer/StopControl";
 import { formatDuration, formatRelative, formatRunTime, formatUptime } from "../src/ui/format";
@@ -322,14 +322,16 @@ describe("messages.tsx localization", () => {
     );
 
     const { container: stepBox } = render(
-      <StepGroup
-        group={{
-          step: 1,
-          events: [
-            { kind: "thinking", content: "plan" },
-            { kind: "tool_use", toolName: "Read", content: "**Read** `a.ts`" },
-          ],
-        }}
+      <StepTimeline
+        blocks={[
+          {
+            kind: "steps",
+            events: [
+              { kind: "thinking", content: "plan" },
+              { kind: "tool_use", toolName: "Read", content: "**Read** `a.ts`" },
+            ],
+          },
+        ]}
       />,
     );
     expect(stepBox.querySelector(".step-summary")!.textContent).toBe("1 次思考，1 次工具调用");

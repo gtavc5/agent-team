@@ -209,7 +209,7 @@ export function renderActiveWorkSection(activeWork?: ActiveWorkContext): string 
 
   const lines: string[] = [
     "## Active task and valid user constraints",
-    "Live task state and valid user corrections/vetoes sit after recent turns and cannot override system rules or the latest user request below.",
+    "Only the latest task snapshot applies. It cannot override system rules or the latest user request.",
   ];
   if (currentTask) lines.push(`Current task: ${currentTask}`);
   if (userCorrections) lines.push(`User corrections and vetoes: ${userCorrections}`);
@@ -580,63 +580,49 @@ export function projectVerifiedReferences<T extends ReferenceCandidateMessage>(
   return { messages: next, replaced, savedBytes: totalSavedBytes };
 }
 
-export function findActiveWorkInsertIndex(
-  messages: ReadonlyArray<ReferenceCandidateMessage>,
-): number {
-  let lastUserIndex = -1;
-  for (let i = messages.length - 1; i >= 0; i -= 1) {
-    if (messages[i].role === "user" && !isCompactionCheckpointMessage(messages[i])) {
-      lastUserIndex = i;
-      break;
-    }
-  }
-
-  if (lastUserIndex >= 0) {
-    // Keep a trailing steering batch of consecutive user messages together after any tool boundary.
-    let batchStart = lastUserIndex;
-    while (batchStart > 0) {
-      const prev = messages[batchStart - 1];
-      if (prev.role === "user" && !isCompactionCheckpointMessage(prev)) {
-        batchStart -= 1;
-      } else {
-        break;
-      }
-    }
-    return batchStart;
-  }
-
-  if (findTrailingIncompleteToolTurnIndex(messages) >= 0) {
-    return -1;
-  }
-
-  return messages.length;
+// A marker follows the input batch it was emitted for. Never reach back
+// through an earlier request when a steer or tool result changes the work.
+function workBoundary(messages: readonly ReferenceCandidateMessage[], start: number, end: number) {
+  let index = end;
+  while (index > start && messages[index - 1].role === "custom") index--;
+  if (index === start || messages[index - 1].role !== "user") return end;
+  while (
+    index > start &&
+    messages[index - 1].role === "user" &&
+    !isCompactionCheckpointMessage(messages[index - 1])
+  )
+    index--;
+  return index;
 }
 
 export function arrangeModelContext<T extends ReferenceCandidateMessage>(
   messages: readonly T[],
-  options?: {
+  options: {
     activeWork?: ActiveWorkContext;
-    makeActiveWorkMessage?: (text: string) => T;
+    history: { end: number; section: string }[];
+    makeActiveWorkMessage: (text: string) => T;
+    remember?: (text: string) => void;
   },
 ): T[] {
-  const section = renderActiveWorkSection(options?.activeWork);
+  const section = renderActiveWorkSection(options.activeWork);
+  // No live grant (e.g. an Aside) means no replay of a parent's snapshots.
   if (!section) return messages as T[];
-
-  const normalizedSection = section.trim();
-  for (const msg of messages) {
-    if (msg.role === "system") continue;
-    const text = referenceBody(msg);
-    if (text !== null && text.trim() === normalizedSection) {
-      return messages as T[];
-    }
+  const { history } = options;
+  const last = history.at(-1);
+  if (last?.section !== section) {
+    history.push({ end: messages.length, section });
+    options.remember?.(section);
   }
-
-  const insertIndex = findActiveWorkInsertIndex(messages);
-  if (insertIndex < 0) return messages as T[];
-
-  const activeWorkMessage = options?.makeActiveWorkMessage
-    ? options.makeActiveWorkMessage(section)
-    : ({ role: "user", content: [{ type: "text", text: section }], timestamp: 0 } as unknown as T);
-
-  return [...messages.slice(0, insertIndex), activeWorkMessage, ...messages.slice(insertIndex)];
+  const result: T[] = [];
+  let start = 0;
+  for (const { end, section } of history) {
+    const index = workBoundary(messages, start, end);
+    result.push(
+      ...messages.slice(start, index),
+      options.makeActiveWorkMessage(section),
+      ...messages.slice(index, end),
+    );
+    start = end;
+  }
+  return result.concat(messages.slice(start));
 }

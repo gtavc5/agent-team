@@ -53,6 +53,7 @@ it("opens Codex setup from Add Agent and unlocks the model after recheck", async
 
   fireEvent.click(button("Re-check"));
   expect(sock.frames("recheck_codex_auth")).toHaveLength(1);
+  expect(screen.getByRole("button", { name: "Checking…", busy: true })).toBeTruthy();
   const { receive } = socketReceiver(sock);
   receive({ type: "models_update", models: [pi, codex] });
   receive({

@@ -1,4 +1,5 @@
 import type { Root, RootContent } from "hast";
+import { CopyButton } from "../ui/CopyButton";
 import { createSlugger } from "./documentLinks";
 
 import type { MdNode } from "../chat/markdownExtensions";
@@ -63,7 +64,7 @@ function rehypeScopeFootnotes(prefix: string) {
   };
   return () => (tree: Root) => walk(tree);
 }
-function makeHeading(onCopy: (slug: string) => void, Tag: "h1" | "h2" | "h3" | "h4" | "h5" | "h6") {
+function makeHeading(fileName: string, Tag: "h1" | "h2" | "h3" | "h4" | "h5" | "h6") {
   return function MdHeading({
     children,
     node: _node,
@@ -73,37 +74,33 @@ function makeHeading(onCopy: (slug: string) => void, Tag: "h1" | "h2" | "h3" | "
     if (!slug) {
       return <Tag {...rest}>{children}</Tag>;
     }
+    const link = `./${encodeURIComponent(fileName)}#${slug}`;
     return (
       <div className={`md-heading-wrap md-heading-${Tag}`}>
         <Tag {...rest}>{children}</Tag>
-        <button
-          type="button"
+        <CopyButton
+          variant="anchor"
           className="md-heading-anchor"
-          aria-label="Copy link to section"
-          title="Copy section link"
-          onClick={(e) => {
-            e.preventDefault();
-            onCopy(slug);
-          }}
-        >
-          #
-        </button>
+          label="Copy link to section"
+          source={link}
+          text={() => link}
+        />
       </div>
     );
   };
 }
 
-export function documentPlugins(prefix: string, onCopy: (slug: string) => void) {
+export function documentPlugins(prefix: string, fileName: string) {
   return {
     remarkPlugins: [remarkHeadingSlugs(prefix)],
     rehypePlugins: [rehypeScopeFootnotes(prefix)],
     components: {
-      h1: makeHeading(onCopy, "h1"),
-      h2: makeHeading(onCopy, "h2"),
-      h3: makeHeading(onCopy, "h3"),
-      h4: makeHeading(onCopy, "h4"),
-      h5: makeHeading(onCopy, "h5"),
-      h6: makeHeading(onCopy, "h6"),
+      h1: makeHeading(fileName, "h1"),
+      h2: makeHeading(fileName, "h2"),
+      h3: makeHeading(fileName, "h3"),
+      h4: makeHeading(fileName, "h4"),
+      h5: makeHeading(fileName, "h5"),
+      h6: makeHeading(fileName, "h6"),
     },
   };
 }

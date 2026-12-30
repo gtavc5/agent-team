@@ -9,8 +9,13 @@ import { SegmentedControl, type SegmentedOption } from "../ui/SegmentedControl";
 import { useDialogKeys } from "../workspace/DialogFrame";
 import { UsageOverview, type TrendMode, type WorkspaceRef } from "./UsageOverview";
 import "./UsageDashboard.css";
-type Range = "24h" | "7d" | "30d" | "90d";
-const RANGES = (["24h", "7d", "30d", "90d"] as const).map((v) => ({ value: v, label: v }));
+type Preset = "24h" | "7d" | "30d" | "90d";
+type Range = Preset | { since: number; until: number };
+const DAY = 86_400_000;
+const RANGES = (["24h", "7d", "30d", "90d", "Custom"] as const).map((v) => ({
+  value: v,
+  label: v,
+}));
 type Retained = { data: UsageOverviewResponse; granularity: "hour" | "day"; channelLabel: string };
 const OVERVIEW_CACHE_LIMIT = 24;
 const overviewCache = new Map<string, Retained>();
@@ -61,7 +66,6 @@ function validateOverview(payload: unknown): UsageOverviewResponse {
     ![d.count, d.promptBearing, d.unpriced].every(nonNeg) ||
     ![d.input, d.cacheRead, d.cacheWrite, d.output].every(nonNeg) ||
     d.since >= d.until ||
-    d.until - d.since > 90 * 86_400_000 ||
     ![d.since, d.until].every((ms) => Number.isFinite(new Date(ms).getTime())) ||
     d.availableChannels?.every((c) => typeof c === "string") !== true ||
     [d.trend, d.ranking, d.sessionRanking].some((a) => !Array.isArray(a)) ||
@@ -89,6 +93,13 @@ export function UsageDashboard({ onClose, onSelectWorkspace, workspaces }: Dashb
     version: 0,
     refresh: false,
   });
+  const [customOpen, setCustomOpen] = useState(false);
+  const [fromDate, setFromDate] = useState(NaN);
+  const [throughDate, setThroughDate] = useState(NaN);
+  // Native date inputs expose UTC midnight; advance Through to make the date inclusive.
+  const customUntil = throughDate + DAY;
+  const canApply =
+    fromDate >= 0 && fromDate <= throughDate && Number.isFinite(new Date(customUntil).getTime());
   const key = cacheKey(st.range, st.channels);
   const [shown, setShown] = useState<Retained | null>(() => overviewCache.get(key) ?? null);
   const [availableChannels, setAvailableChannels] = useState(
@@ -104,8 +115,17 @@ export function UsageDashboard({ onClose, onSelectWorkspace, workspaces }: Dashb
     setSt((p) => ({ ...p, ...patch, refresh: patch.refresh ?? false, version: p.version + 1 }));
   };
   const [keys, setKeys] = useState({ ready: "", failed: "", pending: "" });
-  const granularity = st.range === "24h" || st.range === "7d" ? "hour" : "day";
-  const params = new URLSearchParams({ range: st.range, granularity });
+  const range = st.range;
+  const hourly =
+    typeof range === "string"
+      ? range === "24h" || range === "7d"
+      : range.until - range.since <= 7 * DAY;
+  const granularity = hourly ? "hour" : "day";
+  const params = new URLSearchParams(
+    typeof range === "string"
+      ? { range, granularity }
+      : { since: String(range.since), until: String(range.until) },
+  );
   if (st.channels.length === 1) params.set("channel", st.channels[0]);
   if (st.channels.length > 1) params.set("channels", [...st.channels].sort().join(","));
   if (st.refresh) params.set("refresh", "1");
@@ -143,10 +163,9 @@ export function UsageDashboard({ onClose, onSelectWorkspace, workspaces }: Dashb
   const data = shown?.data ?? null;
   const fetching = keys.pending === url,
     isFailed = keys.failed === url;
+  const refreshing = st.refresh && fetching;
   const loadState =
-    [data && fetching && tr("updatingUsage"), data && isFailed && tr("updateFailed")].find(
-      Boolean,
-    ) ?? "";
+    data && !refreshing && (fetching ? tr("updatingUsage") : isFailed ? tr("updateFailed") : "");
   const vendors = usageVendors(availableChannels);
   const vendor = vendors.find(({ id }) => id === st.vendor);
   const channelOptions: SegmentedOption<string>[] = [
@@ -221,10 +240,47 @@ export function UsageDashboard({ onClose, onSelectWorkspace, workspaces }: Dashb
           <SegmentedControl
             className="usage-range"
             label={tr("rangeLabel")}
-            value={st.range}
+            value={customOpen || typeof range !== "string" ? "Custom" : range}
             options={RANGES}
-            onChange={(next) => apply({ range: next })}
+            onChange={(next) => {
+              setCustomOpen(next === "Custom");
+              if (next !== "Custom") {
+                setFromDate(NaN);
+                setThroughDate(NaN);
+                apply({ range: next });
+              }
+            }}
           />
+          {customOpen && (
+            <form
+              className="usage-custom-range"
+              aria-label="Custom UTC dates"
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (canApply) apply({ range: { since: fromDate, until: customUntil } });
+              }}
+            >
+              <label>
+                From
+                <input
+                  type="date"
+                  min="1970-01-01"
+                  onChange={(e) => setFromDate(e.currentTarget.valueAsNumber)}
+                />
+              </label>
+              <label>
+                Through
+                <input
+                  type="date"
+                  min="1970-01-01"
+                  onChange={(e) => setThroughDate(e.currentTarget.valueAsNumber)}
+                />
+              </label>
+              <button className="btn-inline btn-quiet" type="submit" disabled={!canApply}>
+                Apply
+              </button>
+            </form>
+          )}
           <SegmentedControl
             className="usage-channel"
             label={tr("vendorLabel")}
@@ -241,9 +297,10 @@ export function UsageDashboard({ onClose, onSelectWorkspace, workspaces }: Dashb
               className="side-panel-btn"
               aria-label={tr("refresh")}
               title={tr("refresh")}
+              aria-busy={refreshing}
               onClick={() => apply({ refresh: true })}
             >
-              <Icon name="refresh" />
+              <Icon name="refresh" className={refreshing ? "action-spinning" : undefined} />
             </button>
             {canBoxCapture && (
               <button

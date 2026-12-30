@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import type { TelemetryBatch } from "../../shared/telemetry";
+import { TELEMETRY_BODY_MAX, type TelemetryBatch } from "../../shared/telemetry";
 import { configureTelemetry, recordTelemetry } from "../src/ui/telemetry";
 import { ServerClient } from "../src/state/serverClient";
 import { WsTransport } from "../src/state/wsTransport";
@@ -154,4 +154,30 @@ it("discards private events while disabled and after opting out", async () => {
   recordTelemetry("panel.agents");
   await vi.advanceTimersByTimeAsync(5000);
   expect(json(0).events.map(({ action }) => action)).toEqual(["panel.agents"]);
+});
+
+it("delivers long multilingual queries separately without losing the selection or neighboring actions", async () => {
+  configureTelemetry(true);
+  const query = "查找 会话 ".repeat(1400);
+  const selected = { kind: "session", title: "Mobile search", rank: 3 };
+  const detail = { visit: "a".repeat(32), mode: "All", query, elapsed_ms: 500, selected };
+  recordTelemetry("search.palette", "activate", detail);
+  recordTelemetry("search.palette", "activate", { ...detail, query: query.repeat(3) });
+  recordTelemetry("panel.files");
+  await vi.advanceTimersByTimeAsync(5000);
+  const events = post.mock.calls.flatMap(([, init], i) => {
+    expect(new Blob([init!.body as string]).size).toBeLessThanOrEqual(TELEMETRY_BODY_MAX);
+    return json(i).events;
+  });
+  expect(events.map((e) => e.action).sort()).toEqual([
+    "panel.files",
+    "search.palette",
+    "search.palette",
+  ]);
+  const searches = events.flatMap((e) => (e.search ? [e.search] : []));
+  expect(searches.find((s) => !s.truncated)).toMatchObject({ query, selected });
+  expect(searches.find((s) => s.truncated)).toMatchObject({
+    query: query.slice(0, 4096),
+    selected,
+  });
 });

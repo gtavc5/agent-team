@@ -109,6 +109,38 @@ it("aborts stale requests and recovers from repeated initial load failures via R
   expect(lastQuery(request2).refresh).toBe("1");
 });
 
+it("applies inclusive UTC dates beyond 90 days and returns to a preset", async () => {
+  const since = Date.UTC(2026, 0, 1);
+  const until = Date.UTC(2026, 5, 2);
+  const request = seqFetch(
+    overviewResponse(),
+    overviewResponse({ since, until, input: 25, cacheRead: 75, cacheWrite: 0 }),
+    overviewResponse(),
+  );
+  mountDash(request);
+  await screen.findByText("92.31%");
+  fireEvent.click(button("Custom"));
+  const from = screen.getByLabelText("From");
+  const through = screen.getByLabelText("Through");
+  fireEvent.change(from, { target: { value: "2026-01-01" } });
+  expect(button("Apply").disabled).toBe(true);
+  fireEvent.change(through, { target: { value: "2025-12-31" } });
+  expect(button("Apply").disabled).toBe(true);
+  fireEvent.change(through, { target: { value: "2026-06-01" } });
+  expect(request).toHaveBeenCalledTimes(1);
+  fireEvent.click(button("Apply"));
+  expect(lastQuery(request)).toEqual({ since: String(since), until: String(until) });
+  expect(await screen.findByText("75%")).toBeTruthy();
+  const chart = screen.getByRole("img", { name: "Token types by UTC day" });
+  expect(chart.querySelector("desc")?.textContent).toContain("152 UTC day buckets");
+  expect(chart.querySelectorAll(".usage-bucket-hit").length).toBeLessThanOrEqual(90);
+  expect(screen.getByText(/^UTC 2 days/)).toBeTruthy();
+  fireEvent.click(button("24h"));
+  expect(lastQuery(request)).toEqual({ range: "24h", granularity: "hour" });
+  expect(screen.queryByLabelText("From")).toBeNull();
+  expect(await screen.findByText("92.31%")).toBeTruthy();
+});
+
 it("renders cached overview immediately on reopen and range switch while refreshing in background", async () => {
   const day30 = overviewResponse({ input: 100, cacheRead: 900, cacheWrite: 0, output: 10 }); // 90%
   const day7 = overviewResponse({ input: 250, cacheRead: 750, cacheWrite: 0, output: 10 }); // 75%
@@ -136,19 +168,23 @@ it("renders cached overview immediately on reopen and range switch while refresh
   expect(screen.getByText("80%")).toBeTruthy();
   expect(screen.queryByText("Loading usage…")).toBeNull();
   expect(screen.getByText("Updating usage…")).toBeTruthy();
+  expect(button("Refresh").getAttribute("aria-busy")).toBe("false");
   act(() => reopenPending.resolve(new Response(null, { status: 503 })));
   expect(await screen.findByText("Update failed; showing previous results")).toBeTruthy();
   expect(screen.getByText("80%")).toBeTruthy();
 
   fireEvent.click(button("Refresh"));
   expect(lastQuery(secondMount)).toEqual({ range: "30d", granularity: "day", refresh: "1" });
-  expect(screen.getByText("Updating usage…")).toBeTruthy();
+  expect(button("Refresh").getAttribute("aria-busy")).toBe("true");
+  expect(screen.queryByText("Updating usage…")).toBeNull();
+  expect(screen.getByText("80%")).toBeTruthy();
   act(() =>
     refreshPending.resolve(
       overviewResponse({ input: 350, cacheRead: 650, cacheWrite: 0, output: 10 }),
     ),
   );
   expect(await screen.findByText("65%")).toBeTruthy();
+  expect(button("Refresh").getAttribute("aria-busy")).toBe("false");
   unmount2();
 
   const thirdMount = seqFetch(deferred<Response>().promise);

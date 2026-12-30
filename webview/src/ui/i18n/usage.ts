@@ -275,6 +275,7 @@ const messages = {
   noCallBridge: { en: "No-call bridge", "zh-CN": "无调用跨段" },
   cacheShareTip: { en: "Cache share", "zh-CN": "缓存占比" },
   utcWeek: { en: "UTC week", "zh-CN": "UTC 周" },
+  utcGroupDays: { en: "UTC {days} days", "zh-CN": "UTC {days} 天" },
   utcGroupHour: { en: "UTC {hours}h · hourly", "zh-CN": "UTC {hours}小时 · 按小时" },
   utcGranularity: { en: "UTC {granularity}", "zh-CN": "UTC {granularity}" },
   openWorkspaceHint: { en: "Click to open workspace", "zh-CN": "点击打开工作区" },

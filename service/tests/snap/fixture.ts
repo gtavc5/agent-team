@@ -1,5 +1,6 @@
 // The capture scripts load this tape schema under plain Node.
 import type { Message } from "../../src/workspace/types";
+import type { CcpaObservation } from "../../src/acp-proxy/limit-evidence";
 import type { PromptEnvelope, StreamEvent, UsageStats } from "../../src/session/types";
 import type { RpcMessage } from "../../src/session/codex-rpc";
 import type { PanelToolset } from "../../src/session/panel-tools";
@@ -46,6 +47,8 @@ export type PiFrame = { type: string; [key: string]: unknown };
 export interface PiCheckpoint {
   steerTurnId?: string | null;
   runState: string;
+  dispatchBlocked: boolean;
+  connections: Array<{ restored: boolean }>;
   userStatuses: string[];
   prompts: string[];
   terminalCount: number;
@@ -103,6 +106,7 @@ export interface Fixture {
   steps: Step[];
   // Runs real project tools over panel RPC at the tape's tool anchors.
   piProject?: true;
+  piLead?: true;
   verify?: (replay: Replay) => void;
 }
 
@@ -213,6 +217,13 @@ export type Entry = { t: number } & (
       panel:
         | { kind: "status"; result: unknown }
         | Extract<import("../../src/session/panel-dispatch").PanelEvent, { kind: "jobs_changed" }>;
+    }
+  | {
+      acpFault: {
+        observation: Extract<CcpaObservation, { kind: "interrupted" }>;
+        isolationError:
+          "Could not identify the attached ACP harness" | "ACP process tree still running";
+      };
     }
   | { sent: unknown }
   | { error: string }

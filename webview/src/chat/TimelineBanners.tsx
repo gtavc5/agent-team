@@ -108,13 +108,31 @@ export interface SessionLinks {
 }
 export const SessionLinkContext = createContext<SessionLinks>({});
 
-const ACTION_LABEL_KEY: Record<string, ChatKey> = {
-  start_session: "newSession",
-  manage_session: "message",
-  message_project: "messageProject",
-  stop_session: "stopped",
-  report_progress: "progressLead",
-  finish_task: "taskFinished",
+const ACTION_LABEL: Record<string, { pending: string; failed: string; done: string }> = {
+  start_session: { pending: "Starting session…", failed: "Start failed", done: "New session" },
+  manage_session: {
+    pending: "Updating session…",
+    failed: "Session update failed",
+    done: "Session update",
+  },
+  message: { pending: "Sending…", failed: "Send failed", done: "Message" },
+  archive: { pending: "Archiving…", failed: "Archive failed", done: "Archived" },
+  message_project: {
+    pending: "Messaging project…",
+    failed: "Project message failed",
+    done: "Message to project",
+  },
+  stop_session: { pending: "Stopping…", failed: "Stop failed", done: "Stopped" },
+  report_progress: {
+    pending: "Reporting to lead…",
+    failed: "Report failed",
+    done: "Progress to lead",
+  },
+  finish_task: {
+    pending: "Finishing task…",
+    failed: "Couldn’t finish task",
+    done: "Task finished",
+  },
 };
 // A panel call as the panel renders it (session/types.ts formatPanelTool): the
 // line after the tool's name (a title, an id), then the quoted text (a
@@ -163,8 +181,17 @@ export const PanelActionItem = memo(function PanelActionItem({
     links.nameOf?.(session ?? project ?? "") ??
     ((!failed && /"([^"]+)"/.exec(result)?.[1]) ||
       (action === "start_session" && cut > 0 ? head.slice(0, cut) : head));
+  // Only archive has an explicit action marker. Silent updates have no message to display.
+  const operation =
+    action === "manage_session"
+      ? head.startsWith("archive ")
+        ? "archive"
+        : quote
+          ? "message"
+          : "manage_session"
+      : action;
+  const label = ACTION_LABEL[operation];
   const preview = bannerFirstLine(quote);
-  const actionKey = ACTION_LABEL_KEY[action];
   return (
     <div
       className={`banner banner-action${open ? "" : " banner-folded"}${failed ? " banner-failed" : ""}${pending ? " banner-pending" : ""}`}
@@ -175,11 +202,9 @@ export const PanelActionItem = memo(function PanelActionItem({
       </span>
       <div className="banner-text">
         <span className="banner-label">
-          {action === "manage_session" && head.startsWith("archive ")
-            ? tr("archivedLabel")
-            : actionKey
-              ? tr(actionKey)
-              : action}
+          {operation === "start_session" && !failed && !pending
+            ? tr("newSession")
+            : (label?.[failed ? "failed" : pending ? "pending" : "done"] ?? action)}
         </span>
         {target &&
           (session && links.open ? (
@@ -258,7 +283,9 @@ export const ScheduleBannerItem = memo(function ScheduleBannerItem({
         <Icon name={failed ? "alert" : "clock"} />
       </span>
       <div className="banner-text">
-        <span className="banner-label">{tr("scheduled")}</span>
+        <span className="banner-label">
+          {failed ? "Scheduling failed" : pending ? "Scheduling…" : tr("scheduled")}
+        </span>
         {validDate && (
           <time className="schedule-banner-time" dateTime={validDate.toISOString()}>
             {formatScheduleTime(validDate.getTime())}
@@ -266,9 +293,7 @@ export const ScheduleBannerItem = memo(function ScheduleBannerItem({
         )}
         {failed ? (
           isFolded ? (
-            <span className="clip action-error">
-              {bannerFirstLine(result) || tr("failedStatus")}
-            </span>
+            result && <span className="clip action-error">{bannerFirstLine(result)}</span>
           ) : open ? (
             <>
               {quote && (
@@ -279,7 +304,7 @@ export const ScheduleBannerItem = memo(function ScheduleBannerItem({
               {result && <div className="action-result">{result}</div>}
             </>
           ) : (
-            <span className="action-error">{result || tr("failedStatus")}</span>
+            result && <span className="action-error">{result}</span>
           )
         ) : isFolded ? (
           quote && <span className="banner-first-line">{bannerFirstLine(quote)}</span>

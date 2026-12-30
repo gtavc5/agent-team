@@ -3,7 +3,8 @@ import { testDirectory } from "./temp-directory";
 import { yaatLayout } from "../../../src/storage/layout";
 import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { AntigravityAcpConnection } from "../../../src/acp-provider/acp/connection";
 import type { AntigravityConnectionFactory } from "../../../src/acp-provider/runtime";
@@ -166,4 +167,15 @@ export class AgyReplay {
         : [],
     );
   }
+}
+
+export function forkDatabase(layout: AgyReplay["layout"]) {
+  mkdirSync(layout.acpConversationsDir, { recursive: true });
+  mkdirSync(layout.acpProfileDir, { recursive: true });
+  const db = new DatabaseSync(join(layout.acpConversationsDir, `${snap.fork.result.sessionId}.db`));
+  db.exec("CREATE TABLE steps(idx INTEGER); CREATE TABLE gen_metadata(idx INTEGER)");
+  for (const step of snap.storage.steps) db.prepare("INSERT INTO steps VALUES (?)").run(step);
+  for (const idx of snap.storage.gen_metadata)
+    db.prepare("INSERT INTO gen_metadata VALUES (?)").run(idx);
+  return db;
 }

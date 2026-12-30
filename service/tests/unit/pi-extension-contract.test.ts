@@ -10,6 +10,7 @@ import {
   type ExtensionAPI,
 } from "@earendil-works/pi-coding-agent";
 import { piFrames } from "../snap/pi-wire";
+import { recordedMessages } from "./helpers/pi-recordings";
 import {
   isRetryableAssistantError,
   type AssistantMessage,
@@ -249,34 +250,16 @@ it.each(["env", "header"] as const)("never connects from a child marked by %s", 
 });
 it("starts a real branched Pi session: header has no parentSession, verifies, auths and readies", async () => {
   const dir = testDirectory("yaat-pi-branched-");
-  const sourceFile = join(dir, "source.jsonl");
-  const entry = (id: string, parentId: string | null, role: string, text: string) => ({
-    type: "message",
-    id,
-    parentId,
-    timestamp: "2026-01-01T00:00:00.000Z",
-    message: { role, content: [{ type: "text", text }] },
-  });
-  writeFileSync(
-    sourceFile,
-    [
-      {
-        type: "session",
-        version: 3,
-        id: "source-session",
-        timestamp: "2026-01-01T00:00:00.000Z",
-        cwd: dir,
-      },
-      entry("u1", null, "user", "question"),
-      entry("a1", "u1", "assistant", "answer"),
-    ]
-      .map((record) => JSON.stringify(record))
-      .join("\n") + "\n",
+  const source = SessionManager.create(dir, dir);
+  const [question, answer, followUp] = recordedMessages("single-queue-order").filter(
+    (message) => message.role === "user" || message.role === "assistant",
   );
+  source.appendMessage(question);
+  const leafId = source.appendMessage(answer);
   const branched = createPiBranchedSession({
-    source: { file: sourceFile, id: "source-session" },
+    source: { file: source.getSessionFile()!, id: source.getSessionId() },
     cwd: dir,
-    leafId: "a1",
+    leafId,
     targetDir: join(dir, "branched"),
   });
   const header = JSON.parse(readFileSync(branched.file, "utf8").split("\n")[0]) as Record<
@@ -288,47 +271,25 @@ it("starts a real branched Pi session: header has no parentSession, verifies, au
     version: 3,
     id: branched.id,
     cwd: dir,
-    yaatInheritedEndId: "a1",
+    yaatInheritedEndId: leafId,
   });
   expect(header).not.toHaveProperty("parentSession");
   expect(verifiesPiSession(branched.file, branched.id)).toBe(true);
-  // Open the branched file through Pi's real SessionManager rather than a
-  // stub header: it must expose the inherited history, and its real
-  // getHeader() (no parentSession child marker) must let the extension
-  // connect/auth and complete ready on the toolset frame.
   const session = SessionManager.open(branched.file);
   expect(session.getSessionId()).toBe(branched.id);
-  expect(session.getHeader()).toMatchObject({
-    id: branched.id,
-    yaatInheritedEndId: "a1",
-  });
+  expect(session.getHeader()).toMatchObject({ id: branched.id, yaatInheritedEndId: leafId });
   expect(session.getHeader()).not.toHaveProperty("parentSession");
-  const inherited = session.buildSessionContext().messages;
-  expect(inherited).toHaveLength(2);
-  expect(inherited[0]).toMatchObject({
-    role: "user",
-    content: [{ type: "text", text: "question" }],
-  });
-  expect(inherited[1]).toMatchObject({
-    role: "assistant",
-    content: [{ type: "text", text: "answer" }],
-  });
+  expect(session.buildSessionContext().messages).toEqual([question, answer]);
   const h = await fixture(undefined, undefined, undefined, [], session);
   expect(h.frames[0]).toEqual({ kind: "auth", token: "offline" });
   h.send(panelToolset(1, tools("branched")));
   await vi.waitFor(() => expect(h.frames.some((frame) => frame.kind === "ready")).toBe(true));
-  // Round-trip through the real manager: appending a new message must
-  // preserve the fork header (including yaatInheritedEndId) on disk.
-  session.appendMessage({
-    role: "user",
-    content: [{ type: "text", text: "follow-up" }],
-    timestamp: 2,
-  });
+  session.appendMessage(followUp);
   const diskHeader = JSON.parse(readFileSync(branched.file, "utf8").split("\n")[0]) as Record<
     string,
     unknown
   >;
-  expect(diskHeader).toMatchObject({ id: branched.id, yaatInheritedEndId: "a1" });
+  expect(diskHeader).toMatchObject({ id: branched.id, yaatInheritedEndId: leafId });
   expect(diskHeader).not.toHaveProperty("parentSession");
 });
 it("sends cancel for a running Pi tool and rejects pending calls on disconnect", async () => {

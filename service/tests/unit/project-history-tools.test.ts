@@ -73,6 +73,16 @@ describe("the lead's history tools at their limits", () => {
     expect(listed).toContain(`(+80 more: search_history with session_id ${w.id} and message_id `);
   });
 
+  it("read_session names the recipient in a shared room", async () => {
+    const { create, call } = setupProjects();
+    const { lead } = create("clice");
+    const other = lead.addAgent("Reader", "gpt-6-astra", "R", "blue", { backend: "codex" });
+    await lead.sendMessage("Check the plan", other.id);
+    expect(await call(lead, "read_session", { session_id: lead.id })).toContain(
+      "--- user → Reader ·",
+    );
+  });
+
   it("read_session says when a turn's tool calls are not indexed yet", async () => {
     const { create, call, saveAll, workers, session } = setupProjects();
     const { lead } = create("clice");

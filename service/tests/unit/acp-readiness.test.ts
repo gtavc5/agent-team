@@ -172,6 +172,7 @@ it("uses static private configuration and passes binding credentials only to the
   const config = path.join(home, "config");
   const mcp = fs.readFileSync(path.join(config, "mcp_config.json"), "utf8");
   const hooks = fs.readFileSync(path.join(config, "hooks.json"), "utf8");
+  const skills = fs.readFileSync(path.join(config, "skills.json"), "utf8");
   expect(JSON.parse(mcp)).toMatchObject({
     mcpServers: {
       "pi-bridge": {
@@ -188,7 +189,22 @@ it("uses static private configuration and passes binding credentials only to the
   });
   expect(hooks).toContain("PreToolUse");
   expect(hooks).toContain("agy-hook.mjs");
-  expect(mcp + hooks + JSON.stringify(launch.nativeCli)).not.toMatch(
+  expect(JSON.parse(skills)).toEqual({
+    exclude: [
+      "/builtin/skills/antigravity_guide",
+      "/builtin/skills/conversations",
+      "/builtin/skills/run-workflow",
+      "/builtin/skills/swarm_monitor",
+      "/builtin/skills/swarm_pane",
+    ],
+  });
+  configureAgyHome(home, dist, process.execPath, ["antigravity_guide", "agy-customizations"]);
+  expect(JSON.parse(fs.readFileSync(path.join(config, "skills.json"), "utf8"))).toEqual({
+    exclude: ["/builtin/skills/antigravity_guide", "/builtin/skills/agy-customizations"],
+  });
+  configureAgyHome(home, dist, process.execPath, []);
+  expect(fs.existsSync(path.join(config, "skills.json"))).toBe(false);
+  expect(mcp + hooks + skills + JSON.stringify(launch.nativeCli)).not.toMatch(
     /test-secret|127\.0\.0\.1:12345/,
   );
 });

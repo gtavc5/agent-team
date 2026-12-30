@@ -1,11 +1,11 @@
 ---
 name: verify-ci
-description: Run pushless pre-merge Linux and Windows CI verification on a fixed linear candidate SHA via agent-box. Read before fast-forwarding main or reloading live service when a candidate hits the cross-platform CI gate in AGENTS.md — skip for pure webview UI polish, intermediate local iterations, or pure docs changes.
+description: Before pushless Linux + Windows agent-box CI on a fixed linear SHA for risky pre-merge or reload changes.
 ---
 
 # Verify CI via `agent-box`
 
-Run cloud CI only on explicit owner instruction or under the lead's pre-authorized gate in AGENTS.md. Use one persistent, dedicated CI verification session per project. Reuse it across candidates instead of spawning and archiving disposable CI sessions. Keep verification read-only on the candidate: the lead assembles the fixed linear commit first. Judge invalidation by file contents: a tree-identical squash/reword or a docs-only follow-up keeps a prior green result valid; a code, test, config or conflict-resolution change invalidates it. See [AGENTS.md](../../../AGENTS.md#development-and-test-tiers) for gate triggers and owner overrides.
+Run cloud CI only on explicit owner instruction or when pre-merge cross-platform verification is warranted in [AGENTS.md](../../../AGENTS.md#development-and-test-tiers). Keep cloud CI serialized across the project (one active run at a time so leases do not collide), and run it directly in the session/worktree working on the candidate branch (`--ref <sha>`) — if Linux or Windows fails, diagnose, fix, commit, and rerun in place on the retained warm lease rather than splitting rebase/fixes and CI across separate sessions. Validity follows file content: a tree-identical squash/reword or docs-only follow-up keeps a prior green pass valid; code, test, config, or conflict changes invalidate it.
 
 From an installed candidate checkout:
 

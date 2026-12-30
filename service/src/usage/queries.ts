@@ -15,10 +15,9 @@ const DAY = 24 * HOUR;
 
 function validateWindow({ since, until }: UsageFilters) {
   const valid = [since, until].every(
-    (value) => Number.isFinite(value) && Number.isFinite(new Date(value).getTime()),
+    (value) => Number.isSafeInteger(value) && Number.isFinite(new Date(value).getTime()),
   );
-  if (!valid || since >= until || until - since > 90 * DAY)
-    throw new RangeError("Usage window must be positive and at most 90 days");
+  if (!valid || since >= until) throw new RangeError("Invalid usage window");
 }
 
 const legacyCodex = "(u.source = 'codex' AND (u.channel IS NULL OR u.channel = ''))";

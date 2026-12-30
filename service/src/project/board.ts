@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { indexIssues, objectiveProgress, objectiveRelations } from "../../../shared/board";
 import { isContextClearedMessage, type Message } from "../workspace/types";
 import { gitCommitsSince } from "../repo/git";
 import { definedFields } from "../session/types";
@@ -11,7 +12,7 @@ import {
   type IssueFilter,
   type IssuePatch,
 } from "./issue-board";
-import { IssueStore, locate, type IssueModule, type ModuleEntry } from "./issues";
+import { IssueStore, type IssueModule, type ModuleEntry } from "./issues";
 import {
   LIMITS,
   OBJECTIVE_STATUSES,
@@ -20,7 +21,6 @@ import {
   checkLength,
   checkTask,
   cycleThrough,
-  dependencies,
   isTombstone,
   type BrokenObjective,
   type Objective,
@@ -151,7 +151,7 @@ export class ProjectBoard {
   listObjectives(projectId: string, filter: ObjectiveFilter): string {
     const all = this.board(projectId).list();
     const objectives = all.filter(isObjective);
-    const deps = dependencies(objectives);
+    const deps = objectiveRelations(objectives);
     const inView = objectives.filter((o) => !!o.archived === !!filter.archived);
     const shown = inView.filter(
       ({ area, status }) =>
@@ -163,13 +163,12 @@ export class ProjectBoard {
     for (const o of shown) {
       if (o.area !== area) out.push(`${out.length ? "\n" : ""}## ${o.area}`);
       area = o.area;
-      const live = o.tasks.filter((t) => t.state !== "dropped");
-      const done = live.filter((t) => t.state === "done").length;
-      const open = o.decisions.filter((d) => !d.outcome).length;
+      const { done, total, openDecisions } = objectiveProgress(o);
+      const open = openDecisions.length;
       const { blockedBy, dropped } = deps.get(o.id)!;
       const bugs = issues.get(o.id)?.open.length ?? 0;
       out.push(
-        `- ${o.id} [${o.status}, ${o.priority}] ${o.title} — tasks ${done}/${live.length}` +
+        `- ${o.id} [${o.status}, ${o.priority}] ${o.title} — tasks ${done}/${total}` +
           (open ? `, ${open} open decision${open === 1 ? "" : "s"}` : "") +
           (bugs ? `, ${bugs} open issue${bugs === 1 ? "" : "s"}` : "") +
           (blockedBy.length ? `; blocked by ${blockedBy.join(", ")}` : "") +
@@ -213,11 +212,10 @@ export class ProjectBoard {
     const out = [`${o.id} — ${o.title}`];
     const archived = o.archived ? " (archived)" : "";
     if (isTombstone(o)) return `${out[0]}\nstatus: dropped${archived} — ${o.reason ?? ""}`;
-    const objectives = this.readableObjectives(projectId);
-    const byId = new Map(objectives.map((x) => [x.id, x]));
-    const info = dependencies(objectives).get(o.id)!;
+    const byId = objectiveRelations(this.readableObjectives(projectId));
+    const info = byId.get(o.id)!;
     const ref = (id: string) => {
-      const target = byId.get(id);
+      const target = byId.get(id)?.objective;
       if (!target) return `${id} (missing)`;
       return `${id} (${target.status}${info.blockedBy.includes(id) ? ", blocking" : ""}${target.archived ? ", archived" : ""})`;
     };
@@ -727,7 +725,7 @@ export class ProjectBoard {
     const modules = this.issues(projectId).list();
     const module = modules.find((m): m is IssueModule => m.id === target.module && !("error" in m));
     const shown = target.id
-      ? [locate(modules).byId.get(target.id)?.issue]
+      ? [indexIssues(modules).get(target.id)?.issue]
       : module && target.group === undefined
         ? issuesOf(module)
         : (module?.groups.find((g) => g.id === target.group)?.issues ?? []);

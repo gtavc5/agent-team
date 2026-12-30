@@ -1,8 +1,12 @@
 import { conclusionText } from "../../../shared/reply-preview";
 import { resolveAgentIdentity, type AgentIdentityRefreshOptions } from "../config/agent-identity";
-import { summarizeLastPreview, summarizeTurnProgress } from "../../../shared/peek-summary";
+import {
+  summarizeLastPreview,
+  summarizeSessionPreview,
+  summarizeTurnProgress,
+} from "../../../shared/peek-summary";
 import { isQuestionDialog } from "../../../shared/ui-dialog";
-import type { ReportKind } from "../../../shared/workspace-types";
+import type { ReportKind, SessionPreview } from "../../../shared/workspace-types";
 import { isAdmittedIntentId, MAX_ADMITTED_REQUEST_IDS } from "../../../shared/ws-protocol";
 import { clampGeminiEffort } from "../quota/gemini-pools";
 import { sharedGeminiSlug, splitAcpEffortModel } from "../../../shared/models";
@@ -45,7 +49,12 @@ import {
 import { isOutstandingSubagentStatus } from "../../../shared/subagent-status";
 import { isCompletedCompactEvent } from "../../../shared/stream-events";
 import { toolCallFor } from "../../../shared/stream-projection";
-import { parseRoomTargets, type DiscussionRounds } from "../../../shared/room-targets";
+import { routeMessage } from "../../../shared/mentions";
+import {
+  isAllMention,
+  parseRoomTargets,
+  type DiscussionRounds,
+} from "../../../shared/room-targets";
 import {
   SessionConfig,
   StreamEvent,
@@ -114,6 +123,7 @@ import {
   projectLiveProgress,
   withoutLiveTiming,
 } from "./stream-projection";
+import { canSummarizeResidentMessage, summarizeResidentMessage } from "./summary";
 
 function makeForwardRef(
   messageId: string,
@@ -182,6 +192,8 @@ export interface WorkspaceCallbacks extends DispatchCallbacks {
     pair: boolean,
   ) => ManualInputAdmission | undefined;
   ensureLoaded?: (ws: Workspace) => boolean;
+  loadFullMessage?: (ws: Workspace, messageId: string) => Message | undefined;
+  onMessageUnpinned?: (ws: Workspace) => void;
   canDispatch?: (ws: Workspace) => boolean;
   onDeployActivity?: () => void;
   trackCleanup?: (work: Promise<void>) => Promise<void>;
@@ -207,13 +219,13 @@ export class Workspace {
   // Timestamp of the newest message; maintained so it survives unloading.
   lastActivityAt: number;
   archivedAt: number | null = null;
-  // Persisted permanent seal copied from the owning project so hot-path checks
+  // Persisted seal copied from the owning project so hot-path checks
   // never reach upward into ProjectManager. Separate from `disposed`.
   sealed = false;
   projectLink?: ProjectLink;
   aside?: AsideState;
   private cachedAsideSummary?: AsideState["summary"];
-  private cachedLastPreview?: string;
+  private cachedPreview: SessionPreview = {};
   unseen = 0;
   hasTerminalFailure = false;
   lastResult: WorkspaceInfo["lastResult"];
@@ -221,6 +233,7 @@ export class Workspace {
   // are process-local and pending Lead review is rebuilt from the journal.
   projectedAttention = { pendingDecision: false, needsReview: false };
   pendingLeadReview = false;
+  reviewStatus?: import("../../../shared/workspace-types").ReviewStatus;
   // False once the history has been unloaded (archived workspace). Every
   // path that touches `messages` must call ensureLoaded via the server first.
   messagesLoaded = true;
@@ -236,6 +249,9 @@ export class Workspace {
   // Messages changed since the history was last saved; new and dropped
   // ones are found without it (HistoryDb.save).
   private changed = new Set<string>();
+  // Completed messages awaiting asynchronous terminal context stats stay full
+  // until the patch lands so message_done never sends a summary over client details.
+  private readonly pendingContextCounts = new Map<string, number>();
   // Recent admissions outlive the socket and host handle, not this transcript's residency.
   private readonly admittedRequestIds = new Map<string, boolean>();
 
@@ -615,7 +631,53 @@ export class Workspace {
   }
 
   touch(ids: Iterable<string>): void {
-    for (const id of ids) this.changed.add(id);
+    for (const id of ids) {
+      if (this.findMessage(id)?.detail === "summary") {
+        throw new Error(`Cannot mark read-only summary message dirty: ${id}`);
+      }
+      this.changed.add(id);
+    }
+  }
+
+  private pinnedFullMessageIds(): Set<string> {
+    const pinned = new Set<string>(this.changed);
+    for (const id of this.pendingContextCounts.keys()) pinned.add(id);
+    for (const entry of this.agents.values()) {
+      if (entry.live.currentMsg) pinned.add(entry.live.currentMsg.id);
+      for (const failure of entry.turns.pendingFailures) pinned.add(failure.replyId);
+    }
+    return pinned;
+  }
+
+  // Replace committed, unpinned full messages in RAM with read-only summaries.
+  // SQLite history.db remains the sole authoritative copy of full events.
+  demoteCommittedMessages(isCommitted?: (id: string) => boolean): number {
+    if (!this.messagesLoaded) return 0;
+    const pinned = this.pinnedFullMessageIds();
+    let demoted = 0;
+    for (let i = 0; i < this.messages.length; i++) {
+      const msg = this.messages[i];
+      if (!canSummarizeResidentMessage(msg, pinned)) continue;
+      if (isCommitted && !isCommitted(msg.id)) continue;
+      this.messages[i] = summarizeResidentMessage(withoutLiveTiming(msg));
+      demoted++;
+    }
+    return demoted;
+  }
+
+  // Restore full events from history.db before mutating a read-only summary.
+  private hydrateMessage(id: string): Message | undefined {
+    const index = this.messages.findIndex((m) => m.id === id);
+    if (index < 0) return undefined;
+    const current = this.messages[index];
+    if (current.detail !== "summary") return current;
+    const full = this.cb?.loadFullMessage?.(this, id);
+    if (!full || full.detail === "summary") {
+      console.error(`[workspace] ${this.id}: could not hydrate summary message ${id}`);
+      return undefined;
+    }
+    this.messages[index] = full;
+    return full;
   }
 
   // Every change a client is told about is one to save.
@@ -687,6 +749,7 @@ export class Workspace {
     const queue =
       msg?.kind === "user"
         ? {
+            to: msg.to ?? null,
             queuedFor: msg.queuedFor ?? null,
             steering: msg.steering ?? false,
             // Rebuilt aside metadata (included) rides every input update so
@@ -762,7 +825,7 @@ export class Workspace {
           this.asideSummaryAgents(),
         );
       }
-      this.cachedLastPreview = summarizeLastPreview(this.messages) ?? this.cachedLastPreview;
+      this.cachedPreview = this.getSessionPreview();
     }
     this.messages = [];
     this.messagesLoaded = false;
@@ -783,7 +846,6 @@ export class Workspace {
     this.messagesLoaded = true;
     this.seedAdmissions();
     this.cachedAsideSummary = undefined;
-    this.cachedLastPreview = summarizeLastPreview(messages) ?? this.cachedLastPreview;
     const last = messages[messages.length - 1];
     if (last && last.timestamp > this.lastActivityAt) this.lastActivityAt = last.timestamp;
   }
@@ -792,7 +854,14 @@ export class Workspace {
     content: string,
     extra?: Pick<Message, "agentId" | "events" | "context" | "systemKind">,
   ): void {
-    const msg: Message = definedFields({
+    this.pushMessage(this.systemMessage(content, extra));
+  }
+
+  private systemMessage(
+    content: string,
+    extra?: Pick<Message, "agentId" | "events" | "context" | "systemKind">,
+  ): Message {
+    return definedFields({
       id: genId("msg"),
       kind: "system",
       agentId: extra?.agentId ?? null,
@@ -803,7 +872,6 @@ export class Workspace {
       context: extra?.context,
       systemKind: extra?.systemKind,
     });
-    this.pushMessage(msg);
   }
 
   private makeAgentMsg(agentId: string, turnFast?: boolean): Message {
@@ -948,17 +1016,26 @@ export class Workspace {
     // Keep the last step visible while Pi reads terminal stats without blocking the queue.
     const revision = entry.live.context.revision + 1;
     entry.live.context = { ...entry.live.context, revision };
-    void pending.then((reported) => {
-      if (this.agents.get(entry.info.id) !== entry) return;
-      if (entry.live.context.revision === revision)
-        this.updateLastContext(entry, reported, msg.model);
-      if (!reported) return;
-      if (!this.messagesLoaded && !this.cb?.ensureLoaded?.(this)) return;
-      const stored = this.findMessage(msg.id);
-      if (!stored) return;
-      stored.context = reported;
-      this.finishMessage(stored, stored.status, { context: reported });
-    });
+    this.pendingContextCounts.set(msg.id, (this.pendingContextCounts.get(msg.id) ?? 0) + 1);
+    void pending
+      .then((reported) => {
+        if (this.agents.get(entry.info.id) !== entry) return;
+        if (entry.live.context.revision === revision)
+          this.updateLastContext(entry, reported, msg.model);
+        if (!reported) return;
+        if (!this.messagesLoaded && !this.cb?.ensureLoaded?.(this)) return;
+        const stored = this.hydrateMessage(msg.id);
+        if (!stored) return;
+        stored.context = reported;
+        this.finishMessage(stored, stored.status, { context: reported });
+      })
+      .catch(() => {})
+      .finally(() => {
+        const next = (this.pendingContextCounts.get(msg.id) ?? 1) - 1;
+        if (next <= 0) this.pendingContextCounts.delete(msg.id);
+        else this.pendingContextCounts.set(msg.id, next);
+        if (next <= 0 && !this.changed.has(msg.id)) this.cb?.onMessageUnpinned?.(this);
+      });
   }
 
   private createEventHandler(agentId: string) {
@@ -976,9 +1053,10 @@ export class Workspace {
         if (!this.messagesLoaded && !this.cb?.ensureLoaded?.(this)) return;
         const found = findMessageEvent(this.messages, toolCallFor(event.toolUseId), agentId);
         if (found && found.message !== entry.live.currentMsg) {
-          const { message: owner, event: call } = found;
-          const start = { ...event, contentOffset: call.contentOffset };
-          owner.events = [...owner.events!, start];
+          const owner = this.hydrateMessage(found.message.id);
+          if (!owner) return;
+          const start = { ...event, contentOffset: found.event.contentOffset };
+          owner.events = [...(owner.events ?? []), start];
           this.streamed(owner, start);
           this.cb?.onSaveNow?.();
           return;
@@ -998,7 +1076,7 @@ export class Workspace {
         )
           return;
         const taskId = event.subagent?.taskId;
-        const owner =
+        const foundOwner =
           taskId &&
           findMessageEvent(
             this.messages,
@@ -1007,7 +1085,10 @@ export class Workspace {
               e.subagent?.taskId === taskId,
             agentId,
           )?.message;
-        if (owner) {
+        if (foundOwner) {
+          if (foundOwner.detail === "summary" && isEphemeralStreamEvent(event)) return;
+          const owner = this.hydrateMessage(foundOwner.id);
+          if (!owner) return;
           this.streamSubagent(owner, event);
           if (enrichment || event.kind === "subagent_done") this.cb?.onSaveNow?.();
         }
@@ -1072,7 +1153,9 @@ export class Workspace {
       // a "streaming" message nothing would ever finish.
       if (!entry.live.currentMsg && !entry.session.isRunning) {
         if (event.kind === "tool_result" && event.toolUseId) {
-          const owner = projectToolResult(this.messages, event);
+          const owner = projectToolResult(this.messages, event, undefined, (m) =>
+            this.hydrateMessage(m.id),
+          );
           if (owner) this.streamLateToolResult(owner, event);
           return;
         }
@@ -1311,7 +1394,10 @@ export class Workspace {
       }
 
       const msg = this.ensureAgentMsg(entry);
-      const { owner, projected } = projectReplyEvent(this.messages, msg, event);
+      const { owner, projected } = projectReplyEvent(this.messages, msg, event, (m) =>
+        this.hydrateMessage(m.id),
+      );
+      if (!owner) return;
       if (owner === msg && event.kind === "compact" && event.context !== undefined) {
         this.updateLastContext(entry, event.context);
       }
@@ -1569,12 +1655,38 @@ export class Workspace {
     this.agents.clear();
   }
 
-  setDefaultAgent(agentId: string): boolean {
+  // Attachment commits the idle room separately; an ordinary switch commits its queue and notice here.
+  setDefaultAgent(agentId: string, commit?: { notice?: string }): boolean {
     const entry = this.agents.get(agentId);
     if (!entry) return false;
+    if (entry.info.isDefault) return true;
 
-    for (const a of this.agents.values()) {
-      a.info.isDefault = a.info.id === agentId;
+    const previous = this.resolveAgent();
+    const wasDefault = entry.info.isDefault;
+    const defaults = [...this.agents.values()].filter((a) => a.info.isDefault);
+    for (const a of defaults) a.info.isDefault = false;
+    entry.info.isDefault = true;
+    if (commit) {
+      const notice = commit.notice ? this.systemMessage(commit.notice) : undefined;
+      const lastActivityAt = this.lastActivityAt;
+      if (notice) {
+        this.messages.push(notice);
+        this.lastActivityAt = Math.max(notice.timestamp, lastActivityAt);
+      }
+      try {
+        this.dispatcher.transferDefaultQueue(
+          previous === entry ? undefined : previous?.info.id,
+          entry,
+          () => this.cb?.onSaveNow?.(),
+        );
+      } catch (error) {
+        entry.info.isDefault = wasDefault;
+        for (const a of defaults) a.info.isDefault = true;
+        if (notice) this.messages.pop();
+        this.lastActivityAt = lastActivityAt;
+        throw error;
+      }
+      if (notice) this.cb?.onNewMessage(this.id, notice);
     }
     return true;
   }
@@ -1709,7 +1821,12 @@ export class Workspace {
       content,
       [...this.agents.values()].map(({ info }) => info),
     );
-    const group = room.targets.length > 1;
+    // Only an explicit @all fans out to the room; prose mentions route to the first recipient.
+    const group = room.targets.length > 1 && isAllMention(room.first ?? "");
+    const routed = routeMessage(
+      content,
+      [...this.agents.values()].map(({ info }) => info),
+    );
     const msgImages = images?.length ? images.map(({ name, url }) => ({ name, url })) : undefined;
     const msgFiles = files?.length ? files.map(({ name, url }) => ({ name, url })) : undefined;
     if (group && !room.slash) {
@@ -1745,10 +1862,8 @@ export class Workspace {
       );
       return;
     }
-    const resolvedTarget =
-      target ||
-      (group ? (room.firstExplicit?.id ?? this.resolveAgent()?.info.id) : room.firstExplicit?.id);
-    let cleanContent = group || room.first !== undefined ? room.clean : content;
+    const resolvedTarget = target || routed.agent?.id;
+    let cleanContent = group ? room.clean : routed.content;
 
     const agent = this.resolveAgent(resolvedTarget);
     if (!agent)
@@ -1768,6 +1883,7 @@ export class Workspace {
       this.dispatcher.cancelDiscussion();
       if (typeof cmdResult === "string") {
         const userMsg = makeUserMessage(content, "done", {
+          to: agent.info.id,
           localCommand: true,
           ...(intentId && { clientRequestId: intentId }),
         });
@@ -2032,6 +2148,10 @@ export class Workspace {
     return { name: "User", avatar: "👤" };
   }
 
+  assertWritable(): void {
+    this.dispatcher.assertWritable();
+  }
+
   deliver(
     text: string,
     from: MessageOrigin,
@@ -2173,6 +2293,19 @@ export class Workspace {
     return this.dispatcher.hasQueuedFor(agentId);
   }
 
+  unseal(): void {
+    if (!this.sealed) return;
+    const host = this.hostRegistry.get(this.hostId);
+    if (!host?.connected) throw new Error(`Host not connected: ${this.hostId}`);
+    // Seal destroyed the registered handles and listeners, not the conversation.
+    for (const [id, entry] of this.agents) {
+      entry.session = host.restoreSession(id, entry.session.getState());
+      entry.handler = this.attachSession(id, entry.session);
+    }
+    // The dispatcher reads these flags through isDisposed on every admission.
+    this.sealed = this.disposed = false;
+  }
+
   // Restored handles still supply metadata. Release them without loading or rewriting history.
   async releaseSealedSessions(): Promise<void> {
     if (!this.sealed) return;
@@ -2279,10 +2412,31 @@ export class Workspace {
     );
   }
 
-  // Stop the running turns and nothing else: background tasks and pending
-  // wake-ups go on. A Stop the backend cannot take as an interrupt stops by
-  // abort: a second one while the first is unanswered (the SDK's request has
-  // no timeout), or one while the process is still starting.
+  // An unresponsive turn can be stopped by abort only if nothing else needs
+  // the process. Pi also lists foreground children as non-cancellable cards.
+  // Codex uses that same flag for independent commands and subagents.
+  private interruptFallback(entry: AgentEntry): void {
+    const { session } = entry;
+    const { config, asyncTasks } = session.getState();
+    const background =
+      asyncTasks?.length ||
+      session.backgroundTaskList?.some(
+        (task) =>
+          (task.status == null || isOutstandingSubagentStatus(task.status)) &&
+          !(config.backend === "pi" && task.type === "local_agent" && task.cancellable === false),
+      );
+    if (!background) return this.abortAgent(entry.info.id);
+    const opening = this.dispatcher.opening(entry);
+    if (opening && (!opening.writeClaimed || !session.isRunning)) {
+      // Invalidate the dispatcher's before-write fence without killing the shared backend.
+      this.dispatcher.cancelOpeningPrompt(entry, "Cancelled by user");
+      this.finalizeAbort(entry, true);
+      if (this.projectLink?.role === "worker") this.cb?.onSaveNow?.();
+    } else if (!session.isRunning) this.settleStale(entry);
+    else if (!session.interruptPending)
+      throw new Error("Could not interrupt this turn without stopping background tasks");
+  }
+
   async interruptAgent(agentId: string): Promise<void> {
     this.dispatcher.cancelDiscussion({ skipAgentId: agentId });
     await this.interruptAgentTurn(agentId);
@@ -2300,8 +2454,7 @@ export class Workspace {
       session.interruptPending ||
       (opening && (!session.isRunning || !opening.writeClaimed))
     ) {
-      this.abortAgentTurn(agentId);
-      return;
+      return this.interruptFallback(entry);
     }
     this.settleStale(entry);
     const inputBefore = entry.turns.input;
@@ -2317,11 +2470,12 @@ export class Workspace {
     if (
       session.isRunning &&
       !(await session.interrupt()) &&
+      this.agents.get(agentId)?.session === session &&
       session.isRunning &&
       entry.turns.input === inputBefore &&
       entry.live.currentMsg?.id === msgBefore
     ) {
-      this.abortAgentTurn(agentId);
+      this.interruptFallback(entry);
     }
   }
 
@@ -2471,6 +2625,9 @@ export class Workspace {
   clearContext(agentId: string): boolean {
     const entry = this.agents.get(agentId);
     if (!entry) return false;
+    if (!entry.session.isRunning && entry.dispatch.phase.kind === "idle") {
+      entry.session.releaseUnverifiedIsolation?.();
+    }
     if (this.dispatcher.dispatchHeld(entry)) return false;
     if (this.hasWork(entry) && entry.turns.input) entry.turns.input.stopped = "user";
     entry.turns.pendingFailures = [];
@@ -2651,11 +2808,14 @@ export class Workspace {
     );
   }
 
+  getSessionPreview(): SessionPreview {
+    if (!this.messagesLoaded) return this.cachedPreview;
+    if (this.aside) return { lastPreview: summarizeLastPreview(this.messages) };
+    return summarizeSessionPreview(this.messages);
+  }
+
   getInfo(includeMessages = true): WorkspaceInfo {
     const aside = this.projectAsideInfo();
-    const lastPreview = this.messagesLoaded
-      ? (summarizeLastPreview(this.messages) ?? this.cachedLastPreview)
-      : this.cachedLastPreview;
     return {
       id: this.id,
       name: this.name,
@@ -2668,7 +2828,7 @@ export class Workspace {
       messages: includeMessages ? this.messages : [],
       createdAt: this.createdAt,
       lastMessageAt: this.lastActivityAt,
-      ...(lastPreview && { lastPreview }),
+      ...this.getSessionPreview(),
       archivedAt: this.archivedAt,
       ...(this.projectLink && { projectLink: this.projectLink }),
       ...(aside && { aside }),
@@ -2720,9 +2880,7 @@ export class Workspace {
       messages: this.messagesLoaded ? this.messages.map(withoutLiveTiming) : undefined,
       createdAt: this.createdAt,
       lastActivityAt: this.lastActivityAt,
-      lastPreview: this.messagesLoaded
-        ? (summarizeLastPreview(this.messages) ?? this.cachedLastPreview)
-        : this.cachedLastPreview,
+      ...this.getSessionPreview(),
       archivedAt: this.archivedAt,
       ...(this.sealed ? { sealed: true } : {}),
       projectLink: this.projectLink ?? undefined,
@@ -2763,7 +2921,7 @@ export class Workspace {
     );
     ws.createdAt = state.createdAt;
     ws.archivedAt = state.archivedAt ?? null;
-    ws.cachedLastPreview = state.lastPreview;
+    ws.cachedPreview = { lastPreview: state.lastPreview, lastExchange: state.lastExchange };
     ws.sealed = state.sealed === true;
     if (ws.sealed) ws.disposed = true;
     ws.projectLink = state.projectLink;
@@ -2949,7 +3107,7 @@ function restoreMessage(
   activeTasks?: ReadonlySet<string>,
 ): boolean {
   clearLiveTiming(msg);
-  if (msg.events) normalizeEvents(msg.events, activeTasks);
+  if (msg.detail !== "summary" && msg.events) normalizeEvents(msg.events, activeTasks);
   const steering = msg.steering !== undefined;
   delete msg.steering;
   if (msg.queuedPrompt === undefined) return steering;

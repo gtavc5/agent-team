@@ -7,13 +7,7 @@ const loadVoiceControls = () =>
 
 export function VoiceSettings({ sidebarOpen }: { sidebarOpen: boolean }) {
   return (
-    <SidebarPopover
-      label="Voice"
-      icon="mic"
-      sidebarOpen={sidebarOpen}
-      triggerClass="sidebar-debug-action"
-      className="voice-settings"
-    >
+    <SidebarPopover label="Voice" icon="mic" sidebarOpen={sidebarOpen} className="voice-settings">
       {(open) =>
         open && (
           <LazyOverlay

@@ -82,7 +82,16 @@ export class AntigravityAcpConnection {
     };
     this.diagnostics = new AcpDiagnostics(undefined, undefined, bindingSetup);
     try {
-      this.process = new AntigravityProcess(options);
+      this.process = new AntigravityProcess({
+        ...options,
+        // The one-shot hook enforces the same denies without reopening the Pi profile.
+        env: {
+          ...options.env,
+          YAAT_ACP_DISABLED_TOOLS: JSON.stringify(
+            this.sessionToolMetadata.antigravity.disabledTools,
+          ),
+        },
+      });
     } catch (error) {
       this.diagnostics.finishBinding("error");
       this.diagnostics.close();

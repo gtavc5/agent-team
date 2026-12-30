@@ -1,9 +1,9 @@
+import { indexIssues } from "../../../shared/board";
 import type { WorkActivity, WorkLink } from "../../../shared/workspace-types";
 import type { WorkScope } from "../workspace/types";
 import type { WorkProbe } from "../workspace/work-source";
 import type { ProjectBoard } from "./board";
 import type { ProjectHost } from "./host";
-import { locate } from "./issues";
 import type { ReportJournalStore } from "./report-journal";
 import { projectLead } from "./session-view";
 import type { ProjectStore } from "./store";
@@ -43,9 +43,9 @@ export async function projectActivity(
   const issueId = target !== "summary" && "issue" in target ? target.issue : undefined;
   const instance = () => {
     if (issueId === undefined) return;
-    const { byId, twice } = locate(board.issues(id).list());
-    if (twice.has(issueId) || !byId.has(issueId)) throw new Error("Issue unavailable");
-    return byId.get(issueId)!.issue.instanceId ?? "";
+    const entry = indexIssues(board.issues(id).list()).get(issueId);
+    if (!entry || entry.duplicateModules) throw new Error("Issue unavailable");
+    return entry.issue.instanceId ?? "";
   };
   const issueInstance = instance();
   if (target !== "summary" && "objective" in target && !objectives.has(target.objective))
@@ -137,7 +137,16 @@ export async function projectActivity(
       const r = reportId && reports.get(reportId);
       if (!r || r.source?.projectId !== id || r.source.leadWsId !== leadId || !member(r.workerWsId))
         return;
-      if (r.leadDelivery.state === "pending" && !r.source.batchMessageId) link.state = "pending";
+      if (r.reviewRoute?.resolvedInternally) {
+        link.state = "delivered";
+        link.workspaceId = r.workerWsId;
+        return;
+      }
+      if (
+        (r.leadDelivery.state === "pending" || r.leadDelivery.state === "held_for_review") &&
+        !r.source.batchMessageId
+      )
+        link.state = "pending";
       checks.push({
         probe: {
           leadId,
@@ -145,7 +154,6 @@ export async function projectActivity(
           messageId: r.source.batchMessageId ?? r.leadMessageId,
           receipt: {
             reportId: r.reportId,
-            digest: r.source.digest,
             batch: !!r.source.batchMessageId,
           },
         },

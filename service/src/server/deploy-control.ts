@@ -127,16 +127,7 @@ export class DeployControl {
     }
     if (this.closed || !["seal", "unseal"].includes(String(msg.cmd)))
       throw new Error("Unavailable command");
-    for (const key of [
-      "pid",
-      "bootId",
-      "releaseId",
-      "installedRepoDir",
-      "baseDir",
-      "label",
-      "port",
-    ] as const)
-      if (msg[key] !== state[key]) throw new Error("Target identity mismatch");
+    if (msg.bootId !== this.bootId) throw new Error("Target identity mismatch");
     const id = msg.deployId;
     if (typeof id !== "string" || !/^[a-zA-Z0-9-]{1,80}$/.test(id))
       throw new Error("Invalid deploy ID");

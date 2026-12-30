@@ -366,7 +366,7 @@ export const panelMessages = {
   },
   taskQueued: { en: "Queued", "zh-CN": "已排队" },
   taskStopLabel: {
-    en: "Stop {target}",
+    en: "Cancel task: {target}",
     "zh-CN": "停止 {target}",
   },
   taskTypeWakeUp: {

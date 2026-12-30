@@ -41,7 +41,6 @@ export function HtmlPreview({
   const id = context.kind === "workspace" ? context.wsId : context.projectId;
   useEffect(() => {
     const controller = new AbortController();
-    let timer: ReturnType<typeof setTimeout> | undefined;
     const scope: ReaderContext =
       kind === "workspace" ? { kind, wsId: id } : { kind, projectId: id };
     void createHtmlPreview(scope, path, request.mode, controller.signal, request.snapshotId)
@@ -52,22 +51,13 @@ export function HtmlPreview({
         }
         active.current = created.id;
         setGrant(created);
-        timer = setTimeout(
-          () => {
-            setGrant(undefined);
-            setError("Preview expired.");
-          },
-          Math.max(0, created.expiresAt - Date.now()),
-        );
       })
       .catch((e: unknown) => {
         if (!controller.signal.aborted) setError(e instanceof Error ? e.message : String(e));
       });
-    return () => {
-      controller.abort();
-      clearTimeout(timer);
-    };
+    return () => controller.abort();
   }, [kind, id, path, request]);
+  const pendingMode = !grant && !error && request.snapshotId ? request.mode : undefined;
   const placeholder = error ? (
     <div className="file-note file-error">
       {error}{" "}
@@ -83,7 +73,7 @@ export function HtmlPreview({
         Reload
       </button>
     </div>
-  ) : (
+  ) : pendingMode ? null : (
     <div className="file-note">Loading preview…</div>
   );
   return (
@@ -91,6 +81,7 @@ export function HtmlPreview({
       viewport={viewport}
       onViewport={onViewport}
       placeholder={placeholder}
+      pendingMode={pendingMode}
       frame={
         grant && {
           kind: "url",

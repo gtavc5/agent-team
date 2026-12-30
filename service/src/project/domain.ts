@@ -1,4 +1,4 @@
-import type { WorkReferences } from "../workspace/types";
+import type { ReviewMode, ReviewVerdict, WorkReferences } from "../workspace/types";
 import type { EntryKind } from "../workspace/history-index";
 import type { GroupPatch, IssueFilter, IssuePatch } from "./issue-board";
 import type { Note, NoteSummary } from "./notes";
@@ -13,13 +13,19 @@ export interface WorkSelection {
   issueIds?: string[];
 }
 
-export interface ManageWork extends WorkSelection, WorkReferences {
+export interface ReviewDispatchArgs {
+  reviewSessionId?: string;
+  reviewMode?: ReviewMode;
+  maxRounds?: number;
+}
+
+export interface ManageWork extends WorkSelection, WorkReferences, ReviewDispatchArgs {
   action: "message" | "accept" | "rework";
   message?: string;
   reportId?: string;
 }
 
-export interface StartSessionArgs extends WorkSelection {
+export interface StartSessionArgs extends WorkSelection, ReviewDispatchArgs {
   inspectReportId?: string;
   title: string;
   cwd: string;
@@ -53,10 +59,12 @@ export interface ItemPatch {
   remove?: boolean;
 }
 
-// What a worker's finish_task also writes: its objective's new context.
+// What a worker's finish_task also writes: its objective's new context,
+// and an optional verdict when finishing a routed review assignment.
 export interface FinishPatch extends WorkSelection {
   context?: string;
   assignmentId?: string;
+  verdict?: ReviewVerdict;
 }
 
 export interface HistorySearch {

@@ -7,6 +7,7 @@ export type BrowserBridgeState =
   | "approval_denied"
   | "connected";
 
+export type BrowserBridgeBrowser = "chrome" | "edge";
 export type BrowserBridgeTransport = "socket" | "tcp";
 
 export interface BrowserBridgeBindError {
@@ -22,6 +23,7 @@ export interface BrowserBridgeTabs {
 
 export interface BrowserBridgeStatus {
   state: BrowserBridgeState;
+  browser?: BrowserBridgeBrowser;
   configured: boolean;
   configuredPort?: number;
   port?: number;

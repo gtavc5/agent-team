@@ -1,5 +1,6 @@
 import { isReplyWorkflowCall } from "../../../shared/reply-workflow";
 import { isBackgroundToolActivity } from "../../../shared/stream-events";
+import { isOutstandingSubagentStatus } from "../../../shared/subagent-status";
 import type { Message } from "./types";
 import { canPromoteQueued, type PromotionOptions } from "./delivery-queue";
 import { definedFields, type StreamEvent } from "../session/types";
@@ -197,12 +198,47 @@ function wireFields(m: Message, opts?: WireMessageOptions): Message {
   };
 }
 
+export function hasOutstandingEvents(events?: readonly StreamEvent[]): boolean {
+  if (!events?.length) return false;
+  for (const e of events) {
+    if (e.kind === "tool_use" && e.toolResult == null && e.resultLength == null) return true;
+    if (e.subagent) {
+      if (
+        isOutstandingSubagentStatus(e.subagent.status) ||
+        (e.kind === "subagent_start" && e.subagent.status == null)
+      )
+        return true;
+      if (hasOutstandingEvents(e.subagent.events)) return true;
+    }
+  }
+  return false;
+}
+
+export function canSummarizeResidentMessage(
+  m: Message & { queuedPrompt?: string },
+  pinnedIds?: ReadonlySet<string>,
+): boolean {
+  if (m.detail === "summary" || !m.events?.length) return false;
+  if (m.status !== "done" && m.status !== "error" && m.status !== "outcome_unknown") return false;
+  if (m.steering !== undefined || m.queuedPrompt !== undefined) return false;
+  if (pinnedIds?.has(m.id)) return false;
+  return !hasOutstandingEvents(m.events);
+}
+
+export function summarizeResidentMessage(m: Message): Message {
+  if (m.detail === "summary" || !m.events?.length) return m;
+  return { ...m, events: m.events.map(summarizeEvent), detail: "summary" };
+}
+
 export function summarizeMessage(m: Message, opts?: WireMessageOptions): Message {
   return summarizeWireMessage(m, opts);
 }
 
 function summarizeWireMessage(m: Message, opts?: WireMessageOptions): Message {
   if (!m.events?.length) return wireMessage(m, opts);
+  // Resident summaries are already reduced; re-running summarizeEvent would
+  // overwrite original bodyLength/resultLength/contentLength with truncated sizes.
+  if (m.detail === "summary") return { ...wireFields(m, opts), detail: "summary" };
   return { ...wireFields(m, opts), events: m.events.map(summarizeEvent), detail: "summary" };
 }
 

@@ -17,6 +17,8 @@ export const ICONS = {
   arrowDown: "M8 3v10M4.5 9.5 8 13l3.5-3.5",
   arrowDownToLine: "M8 2.75v7.5M4.75 7.25 8 10.5l3.25-3.25M4 13h8",
   arrowLeft: "M13 8H3M6.5 4.5 3 8l3.5 3.5",
+  keyboard:
+    "M2 3h12q1 0 1 1v8q0 1-1 1H2q-1 0-1-1V4q0-1 1-1ZM3.2 5.8h.1m2.3 0h.1m2.3 0h.1m2.3 0h.1m2.3 0h.1M3.2 8h.1m2.3 0h.1m2.3 0h.1m2.3 0h.1m2.3 0h.1M5.5 10.4h5",
   mic: "M8 2a2 2 0 0 1 2 2v4a2 2 0 0 1-4 0V4a2 2 0 0 1 2-2zM4.5 7.5a3.5 3.5 0 0 0 7 0M8 11v3M6 14h4",
 
   board: "M2.5 3.5h11v9h-11zM6.2 3.5v9M9.8 3.5v9",
@@ -28,6 +30,7 @@ export const ICONS = {
   usage: "M2.5 2.5v11h11M5.5 10.5V8M8.5 10.5V5.5M11.5 10.5V3.5",
   stats: "M2.5 11.5a5.5 5.5 0 0 1 11 0M8 11l3-4M5 8l.7.7M11 8l-.7.7M8 5.5v1",
   agents: "M8 8a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5zM3 13.5c.6-2.2 2.6-3.5 5-3.5s4.4 1.3 5 3.5",
+  lead: "M2 5l3.5 2L8 3l2.5 4L14 5l-1.5 6h-9zM3.5 13h9",
   files: "M4 2.5h5l3 3v8H4zM9 2.5v3h3",
   maximize: "M2.5 6V2.5H6M10 2.5h3.5V6M13.5 10v3.5H10M6 13.5H2.5V10",
   restore: "M6 2.5V6H2.5M10 2.5V6h3.5M10 13.5V10h3.5M6 13.5V10H2.5",
@@ -68,7 +71,6 @@ export const ICONS = {
   changes: "M8 2.5v6M5 5.5h6M5 12.5h6",
   play: "M5 3.5v9l7.5-4.5z",
   plus: "M8 3.5v9M3.5 8h9",
-  newProject: "M6.5 12.5H2V4h4.5L8 5.5h6v2M11 8.5v5M8.5 11h5",
   debug: "M6 2.5v11M10 2.5v11M2.5 6h11M2.5 10h11",
   bell: "M3 11c1-1 1.5-2.5 1.5-5a3.5 3.5 0 0 1 7 0c0 2.5.5 4 1.5 5zM6.5 13a1.7 1.7 0 0 0 3 0",
   testPush: "M2.5 2.5 13.5 8 2.5 13.5 5.2 8zM5.2 8h8.3",

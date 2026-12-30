@@ -1,6 +1,6 @@
 ---
 name: capture-sdk
-description: Record, anonymize, and replay real Codex or Pi RPC backend streams as pinned snap fixtures. Read before changing backend frame-to-event mapping, updating .snap.md snapshots, or whenever unsure what a backend actually emits — record or extract, never fabricate protocol frames.
+description: Capture, mask and replay real Pi/Codex streams before mapping or .snap.md edits or when frames are unclear.
 ---
 
 # Snap fixtures: record real backend streams

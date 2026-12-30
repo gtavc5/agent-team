@@ -32,6 +32,25 @@ export type SystemMessageKind = "context_cleared";
 
 export type ReportKind = "final" | "progress" | "failure";
 
+export type ReviewMode = "code_blind" | "report_challenge";
+export type ReviewVerdict = "pass" | "rework" | "escalate";
+
+export interface ReviewStatus {
+  state: "active" | "cancelled";
+  round: number;
+  maxRounds: number;
+  reviewerName: string;
+}
+
+export function reviewTagLabel(
+  ws: Pick<WireWorkspaceInfo, "pendingLeadReview" | "reviewStatus">,
+): string | null {
+  const s = ws.reviewStatus;
+  if (s?.state === "active") return `Review ${s.round}/${s.maxRounds} · ${s.reviewerName}`;
+  if (s?.state === "cancelled") return "Review cancelled — you stepped in";
+  return ws.pendingLeadReview ? "Lead review" : null;
+}
+
 export interface GitInfo {
   branch: string | null;
   // Modified + untracked entries in the working tree.
@@ -135,6 +154,8 @@ export interface WireMessage {
   forwardRef?: ForwardRef;
   quote?: MessageQuote;
   from?: MessageOrigin;
+  // The addressee survives delivery; queuedFor only describes unfinished work.
+  to?: string;
   queuedFor?: string;
   pendingDelivery?: "starting" | "sending";
   replyTo?: string;
@@ -192,6 +213,8 @@ export interface AgentTurnProgress {
   backgroundCount?: number;
   backgroundLabel?: string;
   preview?: string;
+  // Before any reply text, preview can be the input that started this turn.
+  previewPrompt?: { id: string; from?: MessageOrigin };
 }
 
 export interface AgentRuntimeFields {
@@ -235,7 +258,22 @@ export interface HostInfo {
   connected: boolean;
 }
 
-export interface WireWorkspaceInfo {
+// lastPreview is the final speaker's text. A null exchange explicitly
+// clears it, while an absent exchange means the source lacks attribution.
+export type SessionPreview = {
+  lastPreview?: string;
+  lastExchange?:
+    | { kind: "user"; id: string; from?: MessageOrigin }
+    | {
+        kind: "agent";
+        id: string;
+        agentId: string | null;
+        prompt?: { id: string; text: string; from?: MessageOrigin };
+      }
+    | null;
+};
+
+export interface WireWorkspaceInfo extends SessionPreview {
   id: string;
   name: string;
   project: string;
@@ -247,7 +285,6 @@ export interface WireWorkspaceInfo {
   messages: WireMessage[];
   createdAt: number;
   lastMessageAt?: number;
-  lastPreview?: string;
   archivedAt?: number | null;
   projectLink?: ProjectLink;
   awaitsUser?: boolean;
@@ -255,6 +292,7 @@ export interface WireWorkspaceInfo {
   pendingDecision?: boolean;
   needsReview?: boolean;
   pendingLeadReview?: boolean;
+  reviewStatus?: ReviewStatus;
   hasPendingQuestions?: boolean;
   hasTerminalFailure?: boolean;
   unread?: number;

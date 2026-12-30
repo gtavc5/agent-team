@@ -1,5 +1,7 @@
 import { agentMentions } from "../../../shared/mentions";
 import { originLabel } from "../workspace/originLabel";
+import { recipientOf } from "../../../shared/recipients";
+import { useServerSelector } from "../state/serverContext";
 import { useT } from "../ui/i18n/chat";
 import { memo, useContext, useMemo, useState } from "react";
 import {
@@ -36,7 +38,6 @@ export { originLabel };
 export { EventItem } from "./EventItem";
 export { chipLabelFor } from "./toolPresentation";
 export { MessageBoundary } from "./MessageBoundary";
-export { StepGroup } from "./StepTimeline";
 export { BannerItem, SessionLinkContext } from "./TimelineBanners";
 export { SubAgentItem } from "./TimelineCards";
 
@@ -143,6 +144,23 @@ function systemAvatar(content: string): [string | null, string] {
 
 const noComposerDraft = () => false;
 
+// Only legacy rows need to look outside the row for the matching reply.
+function LegacyRecipient({
+  msg,
+  workspaceId,
+  agents,
+}: {
+  msg: Message;
+  workspaceId: string;
+  agents: AgentInfo[];
+}) {
+  const id = useServerSelector((s) =>
+    recipientOf(msg, s.workspaces.find((w) => w.id === workspaceId)?.messages ?? []),
+  );
+  const recipient = agents.find((a) => a.id === id);
+  return recipient ? <span className="message-time">→ {recipient.name}</span> : null;
+}
+
 export const MessageItem = memo(function MessageItem({
   user = DEFAULT_USER,
   msg,
@@ -234,6 +252,9 @@ export const MessageItem = memo(function MessageItem({
       : undefined;
   const steerTurnId = queued && target?.steerTurnId;
   const from = isUser ? msg.from : undefined;
+  const showRecipient = isUser && !from && agents.length > 1;
+  const to = showRecipient ? recipientOf(msg, []) : undefined;
+  const recipient = to && agents.find((a) => a.id === to);
   const agent = !isUser ? agents.find((a) => a.id === msg.agentId) : undefined;
   const sender = isUser ? (from ? originLabel(from) : user.name) : (agent?.name ?? "Agent");
   const time = formatMessageTime(
@@ -377,6 +398,11 @@ export const MessageItem = memo(function MessageItem({
                 <span className="message-time" title={timeTitle}>
                   {time}
                 </span>
+                {recipient ? (
+                  <span className="message-time">→ {recipient.name}</span>
+                ) : showRecipient && !to && hasReply && workspaceId ? (
+                  <LegacyRecipient msg={msg} workspaceId={workspaceId} agents={agents} />
+                ) : null}
                 {reportLabel && (
                   <span className="worker-report-prefix">
                     {reportAuthor && (

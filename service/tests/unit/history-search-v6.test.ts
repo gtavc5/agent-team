@@ -26,8 +26,11 @@ describe("Search Index", () => {
     const { signal } = new AbortController();
     const files = async (term: string) => (await repoHitsPage(scope(term), signal)).hits;
     // A matching objective is already visible locally. Only the scoped note comes over the wire.
-    const defaultHits = await noteHits(manager, scope('@"Core Library" modules'), signal);
-    expect(defaultHits).toMatchObject([{ kind: "note", targetId: "design", workspaceId: lead.id }]);
+    const notePage = await noteHits(manager, scope('@"Core Library" modules'), signal);
+    expect(notePage).toMatchObject({
+      hits: [{ kind: "note", targetId: "design", workspaceId: lead.id }],
+      more: false,
+    });
     // Explicit Files search returns repo file + code destinations.
     const repoResults = await files('@"Core Library" modules');
     expect(repoResults.map((h) => h.workspaceId)).toEqual(Array(2).fill(lead.id));

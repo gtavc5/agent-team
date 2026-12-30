@@ -1,24 +1,26 @@
+import {
+  indexIssues,
+  objectiveRelations,
+  type IssueEntry,
+  type ObjectiveRelations,
+} from "../../../shared/board";
+import { OBJECTIVE_STATUSES, PRIORITIES } from "../../../shared/workspace-types";
 import { parseSearchQuery, type ParsedSearchQuery } from "../../../shared/search-query";
 import type {
   BrokenObjective,
   IssueModules,
   Objective,
   ObjectiveStatus,
-  Priority,
   Project,
 } from "../domain/client";
 import { scoreLocalQuery } from "../ui/localSearch";
-import { isBrokenModule, issueEntries, issueSummary, type IssueEntry } from "./issues";
+import { isBrokenModule, issueSummary } from "./issues";
 
 export interface BoardTarget {
   kind: "board" | "note" | "issue" | "objective" | "module" | "group";
   moduleId?: string;
   id: string;
 }
-
-// The board's view of a project's objectives: dependencies both ways, where
-// each objective stands, and the layout of the dependency graph. The server
-// keeps the same relations for the lead (project/objectives.ts).
 
 export function isBroken(o: Objective | BrokenObjective): o is BrokenObjective {
   return "error" in o;
@@ -54,67 +56,21 @@ export function primaryObjectiveId(
   return best?.id ?? null;
 }
 
-export interface Relations {
-  // Prerequisites not done yet.
-  blockedBy: string[];
-  // Objectives that list this one as a prerequisite.
-  unblocks: string[];
-  // Prerequisites given up; they never block.
-  dropped: string[];
-  // Prerequisites that are not objectives.
-  missing: string[];
-}
-
-// Over every objective, archived ones included: an archived prerequisite
-// that is done still counts as done.
-export function relations(objectives: Objective[]): Map<string, Relations> {
-  const byId = new Map(objectives.map((o) => [o.id, o]));
-  const out = new Map<string, Relations>(
-    objectives.map((o) => [o.id, { blockedBy: [], unblocks: [], dropped: [], missing: [] }]),
-  );
-  for (const o of objectives) {
-    const own = out.get(o.id)!;
-    for (const dep of o.dependsOn) {
-      const target = byId.get(dep);
-      if (!target) {
-        own.missing.push(dep);
-        continue;
-      }
-      out.get(dep)!.unblocks.push(o.id);
-      if (target.status === "dropped") own.dropped.push(dep);
-      else if (target.status !== "done") own.blockedBy.push(dep);
-    }
-  }
-  return out;
-}
-
 // Where an active objective stands, for the badge on its card.
 export type Stage = "blocked" | "ready" | "in progress" | "review";
 
-export function stage(o: Objective, rel: Relations): Stage | null {
+export function stage(o: Objective, rel: ObjectiveRelations): Stage | null {
   if (o.status !== "active") return null;
   if (o.tasks.some((t) => t.state === "doing")) return "in progress";
   if (o.tasks.some((t) => t.state === "review")) return "review";
   return rel.blockedBy.length ? "blocked" : "ready";
 }
 
-export function progress(o: Objective): { done: number; total: number } {
-  const live = o.tasks.filter((t) => t.state !== "dropped");
-  return { done: live.filter((t) => t.state === "done").length, total: live.length };
-}
-
-export function openDecisions(o: Objective): number {
-  return o.decisions.filter((d) => !d.outcome).length;
-}
-
-const PRIORITY_ORDER: Record<Priority, number> = { high: 0, normal: 1, low: 2 };
-const STATUS_ORDER: Record<ObjectiveStatus, number> = { active: 0, later: 1, done: 2, dropped: 3 };
-
 // Most pressing first: status, then priority, then most recently touched.
 export function compareObjectives(a: Objective, b: Objective): number {
   return (
-    STATUS_ORDER[a.status] - STATUS_ORDER[b.status] ||
-    PRIORITY_ORDER[a.priority] - PRIORITY_ORDER[b.priority] ||
+    OBJECTIVE_STATUSES.indexOf(a.status) - OBJECTIVE_STATUSES.indexOf(b.status) ||
+    PRIORITIES.indexOf(a.priority) - PRIORITIES.indexOf(b.priority) ||
     b.updatedAt - a.updatedAt
   );
 }
@@ -214,7 +170,7 @@ export function searchBoard(
 ) {
   const hits: Array<{ target: BoardTarget; text: string; score: number }> = [];
   if (parsed.authors.length) return hits;
-  for (const entry of issueEntries(issues)) {
+  for (const entry of indexIssues(issues).values()) {
     const score = scoreIssue(entry, parsed, project.name);
     if (score !== null)
       hits.push({
@@ -259,7 +215,8 @@ export function areaCounts(
   }));
 }
 
-export interface GraphLayout {
+interface GraphLayout {
+  shown: Map<string, ObjectiveRelations>;
   // Left to right: an objective sits one column right of its deepest
   // prerequisite among those shown.
   columns: Objective[][];
@@ -272,15 +229,10 @@ export interface GraphLayout {
 // forward pass). A cycle (only reachable by hand edits; the tools refuse
 // them) is cut where it is found.
 export function layout(objectives: Objective[]): GraphLayout {
-  const shown = new Map(objectives.map((o) => [o.id, o]));
-  const children = new Map<string, string[]>();
-  for (const o of objectives) {
-    for (const dep of o.dependsOn) {
-      if (shown.has(dep)) children.set(dep, [...(children.get(dep) ?? []), o.id]);
-    }
-  }
+  const shown = objectiveRelations(objectives);
+  const children = (o: Objective) => shown.get(o.id)!.unblocks;
   const prereqs = (o: Objective) => o.dependsOn.filter((d) => shown.has(d));
-  const linked = (o: Objective) => prereqs(o).length > 0 || (children.get(o.id)?.length ?? 0) > 0;
+  const linked = (o: Objective) => prereqs(o).length > 0 || children(o).length > 0;
 
   const depth = new Map<string, number>();
   const visiting = new Set<string>();
@@ -290,7 +242,7 @@ export function layout(objectives: Objective[]): GraphLayout {
     if (visiting.has(o.id)) return 0;
     visiting.add(o.id);
     let d = 0;
-    for (const dep of prereqs(o)) d = Math.max(d, visit(shown.get(dep)!) + 1);
+    for (const dep of prereqs(o)) d = Math.max(d, visit(shown.get(dep)!.objective) + 1);
     visiting.delete(o.id);
     depth.set(o.id, d);
     return d;
@@ -320,28 +272,29 @@ export function layout(objectives: Objective[]): GraphLayout {
   const forward = () => dense.slice(1).forEach((c) => reorder(c, (o) => mean(prereqs(o))));
   forward();
   for (let i = dense.length - 2; i >= 0; i--) {
-    reorder(dense[i], (o) => mean(children.get(o.id) ?? []));
+    reorder(dense[i], (o) => mean(children(o)));
   }
   forward();
-  return { columns: dense, independent };
+  return { shown, columns: dense, independent };
 }
 
 // Everything upstream (prerequisites, transitively) or downstream of `id`.
-export function reach(objectives: Objective[], id: string, direction: "up" | "down"): Set<string> {
-  const rel = relations(objectives);
-  const byId = new Map(objectives.map((o) => [o.id, o]));
-  const next = (x: string) =>
-    direction === "up"
-      ? (byId.get(x)?.dependsOn.filter((d) => byId.has(d)) ?? [])
-      : (rel.get(x)?.unblocks ?? []);
+export function reach(
+  shown: GraphLayout["shown"],
+  id: string,
+  direction: "up" | "down",
+): Set<string> {
   const seen = new Set<string>();
-  const stack = next(id);
+  const stack = [id];
   while (stack.length) {
-    const x = stack.pop()!;
-    if (seen.has(x) || x === id) continue;
-    seen.add(x);
-    stack.push(...next(x));
+    const current = stack.pop()!;
+    const entry = shown.get(current);
+    if (!entry || seen.has(current)) continue;
+    seen.add(current);
+    const next = direction === "up" ? entry.objective.dependsOn : entry.unblocks;
+    for (const target of next) stack.push(target);
   }
+  seen.delete(id);
   return seen;
 }
 

@@ -422,10 +422,7 @@ describe("Pi RPC process-tree shutdown", () => {
     }
   });
 
-  const spawnSupervisorTree = (
-    cwd: string,
-    opts: { withRunner?: boolean; detachLeaf?: boolean } = {},
-  ) => {
+  const spawnSupervisorTree = (cwd: string) => {
     const providerDir = path.join(cwd, "custom provider pkg");
     const sup = path.join(providerDir, "src", "acp", "supervisor.mjs");
     const wrapper = path.join(cwd, "custom bin", "my-wrapper.mjs");
@@ -444,11 +441,11 @@ describe("Pi RPC process-tree shutdown", () => {
       mark(role);
       if(role==='pi'){
         exitWith(go([${JSON.stringify(sup)},'--command',${JSON.stringify(wrapper)}],true));
-        if(${String(!!opts.withRunner)})go([__filename,'runner'],true).unref();
+        go([__filename,'runner'],true).unref();
         process.stdin.resume().once('end',()=>fs.writeFileSync('eof',''));
         setTimeout(()=>process.exit(1),20000);
       }else if(role==='sup'){exitWith(go([${JSON.stringify(wrapper)}],true));}
-      else if(role==='wrapper'){go([__filename,'leaf'],${String(!!opts.detachLeaf)}||process.platform==='win32').unref();wait('eof');}
+      else if(role==='wrapper'){go([__filename,'leaf'],process.platform==='win32').unref();wait('eof');}
       else if(role==='leaf'){wait('release','finished');}
       else if(role==='runner'){go([${JSON.stringify(sup)},'--command',${JSON.stringify(wrapper)},'--nested'],true).unref();wait('release-runner');}
       else if(role==='nested-sup'){wait('release-runner');}`,
@@ -473,7 +470,7 @@ describe("Pi RPC process-tree shutdown", () => {
 
   it("isolates a detached ACP supervisor tree with custom paths while leaving an unrelated detached runner intact", async () => {
     const cwd = testDirectory("pi-acp-supervisor-exit-");
-    const { proc, rpc, pidOf, target } = spawnSupervisorTree(cwd, { withRunner: true });
+    const { proc, rpc, pidOf, target } = spawnSupervisorTree(cwd);
     let acpPids: number[] = [],
       runnerPids: number[] = [],
       isolated: Promise<void> | undefined;
@@ -501,25 +498,6 @@ describe("Pi RPC process-tree shutdown", () => {
       await rpc.shutdown();
       for (const pid of [...acpPids, ...runnerPids])
         await vi.waitFor(() => expectExited(pid), { timeout: 3000 });
-    }
-  }, 20000);
-
-  it("fails closed when a detached descendant in the ACP supervisor tree refuses to exit", async () => {
-    const cwd = testDirectory("pi-acp-supervisor-stuck-");
-    const { rpc, pidOf, target } = spawnSupervisorTree(cwd, { detachLeaf: true });
-    let acpPids: number[] = [];
-    try {
-      acpPids = await vi.waitFor(() => ["pi", "sup", "wrapper", "leaf"].map(pidOf), {
-        timeout: 5000,
-      });
-      await expect(rpc.isolateAcp({ ...target, timeoutMs: 500 })).rejects.toThrow(
-        "ACP process tree still running",
-      );
-      expect(process.kill(acpPids[3], 0)).toBe(true);
-    } finally {
-      fs.writeFileSync(path.join(cwd, "release"), "");
-      await rpc.shutdown();
-      for (const pid of acpPids) await vi.waitFor(() => expectExited(pid), { timeout: 3000 });
     }
   }, 20000);
 });

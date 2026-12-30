@@ -14,11 +14,17 @@ const codexSetup = browser("codex-setup");
 const voiceInput = browser("voice-input");
 const uiBuilds = browser("ui-builds");
 const markdownImages = e2e("journey-markdown-images");
+const boardFiles = e2e("journey-board-files");
+const pageLoading = e2e("journey-page-loading");
 const telemetryBrowser = e2e("telemetry-browser");
 
 // App and WorkspaceView are graph cut points. Map the exercised shared chrome,
 // not every test that happens to mount App and not every leaf inside a panel.
 export const sharedShell = {
+  "page loading": [
+    /^webview\/src\/(workspace\/(LazyOverlay|DialogFrame)|shell\/(PageFallback|WorkspaceModalsHost|SidebarPane)|palette\/(PaletteHost|CommandPalette))\.tsx$/,
+    pageLoading,
+  ],
   "panel shell": [
     /^webview\/src\/panels\/(SidePanel\.tsx|panel-shell\.css|Rail\.tsx|useWorkspacePanels\.ts)$/,
     codexSetup,
@@ -50,6 +56,7 @@ export const domains = {
     /\/sidebar\/|SidebarPane|\/quota\/|\/workspace\/attention\.tsx|\/palette\/CommandPalette\.tsx/,
     browser("appearance"),
     browser("work-attention"),
+    browser("sidebar-project-actions"),
     "webview/tests/sidebar-diagnostics.test.tsx",
     demo,
     telemetryBrowser,
@@ -67,17 +74,19 @@ export const domains = {
     /selection|select|annotation|region|capture|penTools|textInk/i,
     "webview/tests/multi-select.test.tsx",
   ],
-  board: [/\/project\//, browser("board-page"), demo, markdownImages],
-  usage: [/usage|session-?context/i, "service/tests/unit/session-context.test.ts"],
+  board: [/\/project\//, browser("board-page"), demo, markdownImages, boardFiles, pageLoading],
+  usage: [/usage|session-?context/i, "service/tests/unit/session-context.test.ts", pageLoading],
   reader: [
     /\/(chat|viewport|documents|media)\/|history|transcript|\/RawTextPanel\.tsx$/i,
     browser("chat-lane-resize"),
     browser("workbench"),
+    browser("chat-step-skip"),
     markdownImages,
+    boardFiles,
     e2e("journey-mermaid"),
     telemetryBrowser,
   ],
-  diff: [/\/(panels|repo)\//, demo, markdownImages],
+  diff: [/\/(panels|repo)\//, browser("webshell"), demo, markdownImages, boardFiles],
   push: [
     /push/i,
     "webview/tests/sidebar-diagnostics.test.tsx",
@@ -100,10 +109,12 @@ export const domains = {
   ],
   http: [
     /server\/(http|auth|browser-bridge)/,
+    e2e("browser-bridge"),
     telemetryBrowser,
     demo,
     e2e("journey-ui-preview"),
     markdownImages,
+    boardFiles,
   ],
   queue: [/queue|delivery|dispatcher|stopControl/i, demo, "webview/tests/queue-journey.test.tsx"],
   aside: [/aside/i, "webview/tests/aside.test.tsx", "service/tests/unit/aside.test.ts"],

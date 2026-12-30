@@ -1,4 +1,10 @@
-import { agentMentions, asideMentions, mentionTrigger } from "../../../shared/mentions";
+import {
+  agentMentions,
+  asideMentions,
+  mentionTrigger,
+  routeMessage,
+} from "../../../shared/mentions";
+import { recipientOf, resolveRecipient } from "../../../shared/recipients";
 import { wireMessage } from "../../src/workspace/summary";
 import { join } from "node:path";
 import { it, expect } from "vitest";
@@ -123,15 +129,127 @@ it("routes only the first matching room mention in prose and keeps package names
       queuedEnvelope: { text: literal },
     });
     await room.sendMessage(literal + "\n这里＠pErSeUs，帮我 @Reader");
-    const multi = room.messages.at(-1)!;
-    expect(multi.roomRecipients).toEqual([other.id, main.id]);
-    expect(multi.roomInputs?.map((input) => input.queuedFor)).toEqual([other.id, main.id]);
-    for (const slot of multi.roomInputs ?? [])
-      expect(slot.queuedEnvelope?.text).toBe(literal + "\n这里，帮我");
+    expect(room.messages.at(-1)).toMatchObject({
+      queuedFor: other.id,
+      queuedEnvelope: { text: literal + "\n这里＠pErSeUs，帮我 @Reader" },
+    });
+    const text = "我同意 @Perseus 的看法";
+    await room.sendMessage(text, main.id);
+    expect(room.messages.at(-1)).toMatchObject({
+      to: main.id,
+      queuedFor: main.id,
+      queuedEnvelope: { text },
+    });
+    await room.sendMessage("  @Perseus /model");
+    expect(room.messages.at(-2)).toMatchObject({ localCommand: true, to: other.id });
   } finally {
     await room.dispose();
     await host.close();
   }
+});
+
+it("resolves one main recipient from prose, locks, quoted anchors and delivered rows", () => {
+  const agents = [
+    { id: "a", name: "Ann" },
+    { id: "b", name: "Ann Lee", isDefault: true },
+    { id: "c", name: "Reader" },
+  ];
+  const user = { id: "u", kind: "user" as const, agentId: null, content: "hello" };
+  const reply = {
+    kind: "agent" as const,
+    id: "reply",
+    agentId: "a",
+    replyTo: user.id,
+    content: "schema.sql",
+  };
+  const messages = [
+    user,
+    reply,
+    { ...user, id: "cmd", localCommand: true, to: "b" },
+    { ...user, id: "schedule", triggerId: "task", to: "c" },
+    {
+      ...user,
+      id: "peer",
+      from: { role: "lead" as const, name: "Lead", workspaceId: "w" },
+      to: "c",
+    },
+    { ...reply, id: "anchor", agentId: "c", replyTo: undefined },
+    { ...reply, id: "gone", agentId: "removed", replyTo: undefined },
+  ];
+  const room = { agents, messages };
+  expect(recipientOf(user, messages)).toBe("a");
+  expect(recipientOf({ ...user, queuedFor: "b" }, messages)).toBe("b");
+  expect(recipientOf({ ...user, queuedFor: "b", to: "c" }, messages)).toBe("c");
+  for (const [text, lock, anchorMessageId, id] of [
+    ["Ann Lee: ask @Ann", "c", "anchor", "a"],
+    ["Ann Lee，hello", "a", "anchor", "a"],
+    ["  Ann Lee：hello", null, "anchor", "b"],
+    ["ann lee, hi", null, "anchor", "b"],
+    ["Ann Lee 刚才说的不对", null, "anchor", "c"],
+    ["Ann Leeway: hello", null, "anchor", "c"],
+    ["hello", null, "u", "a"],
+    ["hello", null, "gone", "a"],
+    ["hello", null, undefined, "a"],
+  ] as const)
+    expect(resolveRecipient(room, text, lock, { anchorMessageId }).target.id).toBe(id);
+  expect(resolveRecipient({ agents, messages: [] }, "", null).target.id).toBe("b");
+  expect(resolveRecipient(room, "@Ann @Ann `@Ann Lee`", "b").mentions).toEqual([agents[0]]);
+  expect(resolveRecipient(room, "@Ann @Ann Lee", "c").mentions).toEqual(agents.slice(0, 2));
+  expect(routeMessage("  @Ann /model", agents).content).toBe("/model");
+  expect(
+    resolveRecipient({ agents, messages: [reply] }, "check schema.sql", null).suggestion?.id,
+  ).toBe("a");
+});
+
+it("keeps the last conversational addressee across forwarded commands", () => {
+  const agents = [
+    { id: "a", name: "Lead" },
+    { id: "b", name: "Ayanami" },
+  ];
+  const turn = {
+    kind: "user" as const,
+    agentId: null,
+    id: "u",
+    to: "b",
+    content: "/home/foo/bar.ts check this",
+  };
+  const commands = ["@Lead /compact", " /usage", "/my-tool arg", "/skill:example arg"].map(
+    (content, i) => ({
+      ...turn,
+      id: `cmd${i}`,
+      to: "a",
+      content,
+    }),
+  );
+  expect(resolveRecipient({ agents, messages: [turn, ...commands] }, "", null).target.id).toBe("b");
+});
+
+it("attributes room and Aside references without guessing from mixed or page-only selections", () => {
+  const agents = [
+    { id: "a", name: "Lead" },
+    { id: "b", name: "Ayanami" },
+    { id: "c", name: "Reader" },
+  ];
+  const user = { kind: "user" as const, agentId: null, id: "u", content: "question" };
+  const messages = [
+    user,
+    { kind: "agent" as const, agentId: "b", id: "r", replyTo: "u", content: "answer" },
+    { kind: "agent" as const, agentId: "c", id: "s", content: "schema.sql" },
+    { ...user, id: "last", to: "a" },
+  ];
+  const room = { id: "room", agents, messages };
+  const asides = [{ id: "side", aside: { parentWorkspaceId: room.id, anchorMessageId: "u" } }];
+  const page = { messageId: "__page__" };
+  const aside = { sourceWsId: "side", messageId: "advice" };
+  const picks = (annotations: { messageId: string; sourceWsId?: string }[], messageId?: string) =>
+    resolveRecipient(room, "schema.sql", null, { messageId }, false, { annotations, asides })
+      .suggestion?.id;
+  expect.soft(resolveRecipient(room, "", null, { anchorMessageId: "u" }).target.id).toBe("b");
+  expect.soft(picks([aside])).toBe("b");
+  expect.soft(picks([page, { messageId: "u", sourceWsId: room.id }, { messageId: "r" }])).toBe("b");
+  expect.soft(picks([aside, { messageId: "s" }])).toBeUndefined();
+  expect.soft(picks([page])).toBeUndefined();
+  expect.soft(picks([{ messageId: "s" }], "u")).toBe("b");
 });
 
 it("shares prose offsets, longest names, unique model aliases and triggers with the composer", () => {

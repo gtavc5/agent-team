@@ -4,13 +4,13 @@ import { recordTelemetry } from "../ui/telemetry";
 import { useWorkspaceT } from "../ui/i18n/workspace";
 import { DialogFrame } from "./DialogFrame";
 
-// Small modal confirmation used for destructive actions (purging archived
-// workspaces). Enter confirms, Escape cancels.
+// For destructive actions, focus Cancel so Enter cannot confirm on open.
 export function ConfirmDialog({
   title,
   body,
   confirmLabel,
   danger = false,
+  disabledReason,
   telemetryAction,
   onConfirm,
   onClose,
@@ -19,6 +19,7 @@ export function ConfirmDialog({
   body: string;
   confirmLabel?: string;
   danger?: boolean;
+  disabledReason?: string;
   telemetryAction?: TelemetryConfirmation;
   onConfirm: () => void;
   onClose: () => void;
@@ -38,6 +39,11 @@ export function ConfirmDialog({
   return (
     <DialogFrame title={title} className="dialog-confirm" onClose={cancel}>
       <p className="dialog-body">{body}</p>
+      {disabledReason && (
+        <p className="dialog-body" role="status">
+          {disabledReason}
+        </p>
+      )}
       <div className="dialog-actions">
         <button
           data-dialog-focus={danger ? "" : undefined}
@@ -50,6 +56,7 @@ export function ConfirmDialog({
         <button
           data-dialog-focus={danger ? undefined : ""}
           type="button"
+          disabled={!!disabledReason}
           className={danger ? "btn-danger" : "btn-primary"}
           onClick={() => {
             if (telemetryAction) recordTelemetry(telemetryAction, "confirm");

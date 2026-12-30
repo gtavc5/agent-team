@@ -6,7 +6,7 @@ import {
   type QuestionAnswer,
   type QuestionItem,
 } from "../../../shared/questions";
-import type { UiDialogRequest } from "../../../shared/ui-dialog";
+import type { UiDialogRequest } from "../domain/client";
 import { formatQuestionDraft, loadQuestionDraft, saveQuestionDraft } from "../state/questionDrafts";
 import { CopyButton } from "../ui/CopyButton";
 
@@ -98,6 +98,7 @@ export function QuestionForm({
   const tr = useWorkspaceT();
   const [answers, setAnswers] = useState(() => loadQuestionDraft(dialog));
   const questions = dialog.questions ?? [];
+  const submitting = disabled && !dialog.cancelling;
   const draftText = expired ? formatQuestionDraft(questions, answers) : "";
   return (
     <form
@@ -143,8 +144,9 @@ export function QuestionForm({
           type="submit"
           className="btn-primary"
           disabled={disabled || expired || !validQuestionAnswers(questions, answers)}
+          aria-busy={submitting}
         >
-          {tr("submit")}
+          {submitting ? "Waiting…" : tr("submit")}
         </button>
       </div>
     </form>

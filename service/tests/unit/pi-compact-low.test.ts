@@ -1,175 +1,76 @@
-import {
-  createAssistantMessageEventStream,
-  type Api,
-  type AssistantMessage,
-  type Message,
-  type Model,
-} from "@earendil-works/pi-ai";
-import type { ExtensionAPI, SessionBeforeCompactEvent } from "@earendil-works/pi-coding-agent";
-import { describe, expect, it, vi } from "vitest";
+import { contentText, createAssistantMessageEventStream } from "@earendil-works/pi-ai";
+import { expect, it } from "vitest";
 import piCompactLow from "../../src/session/pi-compact-low";
+import { recordedMessages, toolHistoryMessages } from "./helpers/pi-recordings";
+import { compactionSession, offlineRuntime } from "./helpers/pi-compaction";
 
-type TestModel = Model<Api>;
-
-type BeforeCompactHandler = (
-  event: SessionBeforeCompactEvent,
-  ctx: {
-    model?: TestModel;
-    modelRegistry: { streamSimple: ReturnType<typeof vi.fn> };
-    ui: { notify: ReturnType<typeof vi.fn> };
-  },
-) => Promise<unknown>;
-
-function makeModel(overrides: Partial<TestModel> = {}): TestModel {
-  return {
-    id: "gpt-5",
-    name: "GPT-5",
-    api: "openai-responses",
-    provider: "openai",
-    baseUrl: "https://example.invalid",
-    reasoning: true,
-    thinkingLevels: ["off", "low", "high"],
-    input: ["text"],
-    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    contextWindow: 128_000,
-    maxTokens: 16_384,
-    ...overrides,
-  } as TestModel;
-}
-
-function makeUserMessage(text: string): Message {
-  return {
-    role: "user",
-    content: [{ type: "text", text }],
-    timestamp: 1_700_000_000_000,
-  };
-}
-
-function makeSummaryMessage(model: TestModel, text = "checkpoint summary"): AssistantMessage {
-  return {
-    role: "assistant",
-    api: model.api,
-    provider: model.provider,
-    model: model.id,
-    content: [{ type: "text", text }],
-    stopReason: "stop",
-    timestamp: 1_700_000_001_000,
-    usage: {
-      input: 100,
-      output: 20,
-      cacheRead: 0,
-      cacheWrite: 0,
-      totalTokens: 120,
-      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-    },
-  };
-}
-
-function makeOkStream(model: TestModel, text = "checkpoint summary") {
-  const message = makeSummaryMessage(model, text);
-  const stream = createAssistantMessageEventStream();
-  stream.push({ type: "start", partial: message });
-  stream.push({ type: "done", reason: "stop", message });
-  stream.end();
-  return stream;
-}
-
-function makeHarness(activeTools: string[]) {
-  let handler: BeforeCompactHandler | undefined;
-  const pi = {
-    on: vi.fn((eventName: string, fn: BeforeCompactHandler) => {
-      if (eventName === "session_before_compact") handler = fn;
-    }),
-    getSettings: vi.fn(() => ({})),
-    getActiveTools: vi.fn(() => activeTools),
-    getAllTools: vi.fn(() => activeTools.map((name) => ({ name }))),
-  } as unknown as ExtensionAPI;
-
-  piCompactLow(pi);
-  if (!handler) throw new Error("piCompactLow did not register session_before_compact");
-  return { handler };
-}
-
-function makeEvent(overrides: Record<string, unknown> = {}): SessionBeforeCompactEvent {
-  const preparationOverrides = (overrides.preparation as Record<string, unknown> | undefined) ?? {};
-  return {
-    type: "session_before_compact",
-    reason: "manual",
-    willRetry: false,
-    branchEntries: [],
-    signal: new AbortController().signal,
-    ...overrides,
-    preparation: {
-      firstKeptEntryId: "entry-kept",
-      messagesToSummarize: [makeUserMessage("Summarize earlier work.")],
-      turnPrefixMessages: [],
-      isSplitTurn: false,
-      tokensBefore: 10_000,
-      previousSummary: undefined,
-      fileOps: {
-        read: new Set<string>(),
-        written: new Set<string>(),
-        edited: new Set<string>(),
+it("counts custom instructions before Pi summarizes, splits or rejects history", async () => {
+  const modelRuntime = await offlineRuntime();
+  // Only the terminal messages serve as summary responses. Pi prepares each request and
+  // writes the resulting checkpoint, including usage accumulated over rolling chunks.
+  const replies = recordedMessages("single-queue-order").filter((m) => m.role === "assistant");
+  const requests: string[] = [];
+  modelRuntime.registerProvider("offline", {
+    api: "pi-replay",
+    baseUrl: "http://127.0.0.1",
+    apiKey: "fixture",
+    models: [
+      {
+        id: "summary",
+        name: "Summary",
+        reasoning: true,
+        input: ["text"],
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+        contextWindow: 4_000,
+        maxTokens: 1_000,
       },
-      settings: { enabled: true, reserveTokens: 16_384, keepRecentTokens: 20_000 },
-      ...preparationOverrides,
+    ],
+    streamSimple(_model, context) {
+      const stream = createAssistantMessageEventStream();
+      const reply = replies[requests.length];
+      requests.push(contentText(context.messages.at(-1)!.content));
+      if (!reply) throw Error("Unexpected summary request");
+      stream.end(reply);
+      return stream;
     },
-  } as unknown as SessionBeforeCompactEvent;
-}
-
-describe("piCompactLow Option B integration", () => {
-  it("counts effectiveInstructions tokens in the rolling chunk budget", async () => {
-    const model = makeModel({ contextWindow: 4_000, maxTokens: 1_000 });
-    const notify = vi.fn();
-    const { handler } = makeHarness(["read"]);
-
-    // Each message is ~950 replay tokens (two fit comfortably in the ~2,600-token baseline budget).
-    const msgA = makeUserMessage("alpha ".repeat(480));
-    const msgB = makeUserMessage("beta ".repeat(480));
-
-    const baselineCalls: unknown[] = [];
-    const baselineStream = vi.fn((_target: TestModel, context: unknown) => {
-      baselineCalls.push(context);
-      return makeOkStream(model, "short");
-    });
-    const baseline = (await handler(
-      makeEvent({ preparation: { messagesToSummarize: [msgA, msgB] } }),
-      { model, modelRegistry: { streamSimple: baselineStream }, ui: { notify } },
-    )) as { compaction?: { summary: string } };
-    expect(baseline?.compaction?.summary).toBeDefined();
-    expect(baselineCalls).toHaveLength(1);
-
-    // Oversized customInstructions shrinks the rolling chunk budget so the same two messages must split.
-    const chunkedCalls: unknown[] = [];
-    const chunkedStream = vi.fn((_target: TestModel, context: unknown) => {
-      chunkedCalls.push(context);
-      return makeOkStream(model, "short");
-    });
-    const chunked = (await handler(
-      makeEvent({
-        customInstructions: "guide ".repeat(650),
-        preparation: { messagesToSummarize: [msgA, msgB] },
-      }),
-      { model, modelRegistry: { streamSimple: chunkedStream }, ui: { notify } },
-    )) as { compaction?: { summary: string } };
-    expect(chunked?.compaction?.summary).toBeDefined();
-    expect(chunkedCalls.length).toBeGreaterThanOrEqual(2);
-    expect(notify).not.toHaveBeenCalled();
-
-    // If effectiveInstructions leaves less budget than a single message, it cancels instead of overflowing.
-    const overflowStream = vi.fn(() => makeOkStream(model, "short"));
-    const overflow = await handler(
-      makeEvent({
-        customInstructions: "limit ".repeat(1_100),
-        preparation: { messagesToSummarize: [msgA] },
-      }),
-      { model, modelRegistry: { streamSimple: overflowStream }, ui: { notify } },
-    );
-    expect(overflow).toEqual({ cancel: true });
-    expect(overflowStream).not.toHaveBeenCalled();
-    expect(notify).toHaveBeenCalledWith(
-      expect.stringContaining("exceeds the summary input budget"),
-      "error",
-    );
   });
+  const model = modelRuntime.getModel("offline", "summary");
+  if (!model) throw Error("Missing Pi replay provider");
+  const { session, sessionManager, notices } = await compactionSession(
+    modelRuntime,
+    model,
+    piCompactLow,
+    1,
+  );
+
+  // Two similarly sized recorded prompts, then a short retained user turn.
+  const [first, second, last] = toolHistoryMessages("0000009d", "000000a3", "000000a9");
+  sessionManager.appendMessage(first);
+  const singleTail = sessionManager.appendMessage(second);
+  const tail = sessionManager.appendMessage(last);
+  const baseline = await session.compact();
+  expect(baseline.summary).toContain(contentText(replies[0].content));
+  expect(requests).toHaveLength(1);
+
+  sessionManager.branch(tail);
+  const split = await session.compact("guide ".repeat(650));
+  expect(requests).toHaveLength(3);
+  expect(requests[2]).toContain(`<previous-summary>\n${contentText(replies[1].content)}\n`);
+  expect(split.summary).toContain(contentText(replies[2].content));
+  expect(split.usage?.totalTokens).toBe(
+    replies[1].usage.totalTokens + replies[2].usage.totalTokens,
+  );
+  const prompts = [first, second].map((message) => contentText(message.content));
+  expect(requests.map((text) => prompts.map((prompt) => text.includes(prompt)))).toEqual([
+    [true, true],
+    [true, false],
+    [false, true],
+  ]);
+  expect(notices).toEqual([]);
+
+  sessionManager.branch(singleTail);
+  await expect(session.compact("limit ".repeat(1_100))).rejects.toThrow("Compaction cancelled");
+  expect(sessionManager.getLeafId()).toBe(singleTail);
+  expect(requests).toHaveLength(3);
+  expect(notices).toEqual([expect.stringMatching(/^error .*exceeds the summary input budget/)]);
 });

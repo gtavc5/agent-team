@@ -63,7 +63,7 @@ Internal ACP home layout, tool-folding rules, and proxy behavior live in [docs/A
 
 ### Troubleshooting macOS: Apple Silicon E-core throttling / stale plist
 
-**Symptoms:** only Efficiency cores busy while Performance cores sit idle, slow builds/tests, or `deploy-status` reports `unitDrift`.
+**Symptoms:** only Efficiency cores busy while Performance cores sit idle, slow builds or tests.
 
 **Check (read-only):**
 
@@ -85,7 +85,7 @@ ps -M -o pid,pri,stat,comm -p <server-pid>
 ./scripts/yaat-service.sh health --wait 15
 ```
 
-Pass custom `--host`, `--port`, `--base-dir`, or `--label` flags if your installation uses them. Your existing `~/.yaat/config.toml` is preserved.
+Pass custom `--host`, `--port`, `--base-dir`, or `--label` flags if your installation uses them. Your existing `~/.yaat/config.toml` is preserved, but `install` overwrites any local plist edits (including through symlinks).
 
 ## Linux (`systemd --user`)
 
@@ -95,6 +95,8 @@ Pass custom `--host`, `--port`, `--base-dir`, or `--label` flags if your install
 - **Keep running after SSH logout:** run `loginctl enable-linger "$USER"` once.
 
 ## Updating & self-deployment
+
+Deployments preserve your installed systemd unit or launchd plist, including symlinks and local settings. Use `install` only when you intend to write the current template; it replaces local edits, including in a linked file.
 
 YAAT keeps strictly two release generations on disk (`current` and `previous` under `.yaat/releases/`), syncs `node_modules` automatically when `package-lock.json` changes, and prunes older generations after each deploy or rollback. Deploy logs are saved under `~/.yaat/logs/deploy/<id>.log`.
 
@@ -110,6 +112,8 @@ git pull --ff-only && ./scripts/yaat-service.sh deploy-deferred --when-idle --ti
 
 `deploy-status` prints plain-language `Waiting on:` items (active sessions, timers, probes) while waiting. Add `--json` for structured machine fields (`blockers`, `blockingWorkspaces`, `blockerDetails`).
 
+If the deploy log says `seal error: Target identity mismatch` after an upgrade or rollback, check that the running instance and checkout are the intended ones. Older pre-`5b8141d3` servers expected additional target-identity fields on `seal`/`unseal` beyond `bootId` + `deployId`; to upgrade one, let active work finish and use the immediate deployment below from an external terminal.
+
 ### Immediate force deployment & rollback
 
 From an **external terminal** only:
@@ -120,7 +124,3 @@ From an **external terminal** only:
 ```
 
 If cutover health verification fails, YAAT automatically rolls back to `previous`.
-
-## Service CLI reference
-
-Run `./scripts/yaat-service.sh --help` for the complete list of commands and flags.

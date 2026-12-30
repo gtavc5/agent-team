@@ -39,7 +39,7 @@ it("bounds multilingual previews by sentence, grapheme and payload bytes", () =>
 });
 
 it("holds a live Lead reply notification until settlement", () => {
-  const { lead } = setupProjects().create("demo");
+  const { lead, project } = setupProjects().create("Lead");
   const agent = lead.resolveAgent()!;
   const input = {
     id: "input",
@@ -58,7 +58,7 @@ it("holds a live Lead reply notification until settlement", () => {
     () => true,
     () => (atRest ? "ready" : "busy"),
     send,
-    () => "demo",
+    () => project.name,
   );
   cues.terminal(lead, agent.info.id, reply, false);
   cues.flush(lead);
@@ -67,7 +67,7 @@ it("holds a live Lead reply notification until settlement", () => {
   atRest = true;
   cues.flush(lead);
   expect(send).toHaveBeenCalledWith(
-    expect.objectContaining({ trigger: "reply", body: "All done." }),
+    expect.objectContaining({ trigger: "reply", title: "Lead", body: "All done." }),
   );
   agent.turns.input = { id: input.id, replies: [reply.id] };
   cues.terminal(lead, agent.info.id, reply, false);

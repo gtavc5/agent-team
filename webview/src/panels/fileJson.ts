@@ -1,17 +1,8 @@
 import { useState, useEffect } from "react";
+import type { FileView as RepoFileView } from "../../../shared/repo-files";
 
-interface DirEntry {
-  name: string;
-  dir: boolean;
-  size: number;
-}
-
-// `ref`: a note's notes/... path, its notes/... links being the project's.
-export type FileView = (
-  | { kind: "dir"; path: string; entries: DirEntry[]; truncated: boolean }
-  | { kind: "text"; path: string; size: number; content: string; truncated: boolean }
-  | { kind: "image" | "binary"; path: string; size: number }
-) & { ref?: string };
+// HTTP adds the resolved Board path for project previews and workspace previews of project notes.
+export type FileView = RepoFileView & { ref?: string };
 
 type Failure = { error: string; path?: string; candidates?: string[] };
 export type FileResponse<T> = { value: T } | Failure;

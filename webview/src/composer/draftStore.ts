@@ -84,6 +84,7 @@ export type ComposerDraftSnapshot = {
   mentionTarget: string | null;
   hasInput: boolean;
   recoveredRecipient: string | null;
+  targetAgentId: string | null;
   text: string;
   note: string;
   sending: boolean;
@@ -141,7 +142,8 @@ type ComposerDraft = {
   quote: QuotedComposerMessage | null;
   annotations: PickItem[];
   attachments: PendingAttachment[];
-  recoveredRecipient: string | null;
+  targetAgentId: string | null;
+  recoveredRecipient?: string | null;
   note: string;
   rounds?: DiscussionRounds;
 };
@@ -151,7 +153,7 @@ const EMPTY_DRAFT: ComposerDraft = {
   quote: null,
   annotations: [],
   attachments: [],
-  recoveredRecipient: null,
+  targetAgentId: null,
   note: "",
 };
 
@@ -174,6 +176,7 @@ function combineDrafts(a: ComposerDraft, b: ComposerDraft): ComposerDraft {
     attachments: [...a.attachments, ...b.attachments],
     recoveredRecipient: null,
     rounds: a.rounds ?? b.rounds,
+    targetAgentId: a.targetAgentId,
   };
 }
 
@@ -185,7 +188,8 @@ const EMPTY_AGENTS: AgentInfo[] = [];
 // A cancelled queue entry already has an admitted recipient; the persistent
 // workspace lock resumes only after this restored draft is sent or edited.
 function draftRouting(agents: AgentInfo[], lock: string | undefined, draft: ComposerDraft) {
-  if (!draft.recoveredRecipient) return resolveTargetState(agents, lock, draft.text);
+  if (!draft.recoveredRecipient)
+    return resolveTargetState(agents, draft.targetAgentId ?? lock, draft.text);
   const recovered = agents.find(
     (a) => a.id === draft.recoveredRecipient || a.name === draft.recoveredRecipient,
   );
@@ -279,6 +283,7 @@ function sameDraft(a: ComposerDraft, b: ComposerDraft): boolean {
     a.text === b.text &&
     a.rounds === b.rounds &&
     a.recoveredRecipient === b.recoveredRecipient &&
+    a.targetAgentId === b.targetAgentId &&
     a.note === b.note &&
     a.quote === b.quote &&
     a.annotations === b.annotations &&
@@ -380,7 +385,8 @@ export class ComposerDraftStore {
       discussionRounds: this.visibleDraft.rounds ?? 0,
       mentionTarget: this.visibleDraft.text.match(/(?:^|\s)@(\S+)/)?.[1] ?? null,
       hasInput: this.visibleDraft.text.trim().length > 0,
-      recoveredRecipient: this.visibleDraft.recoveredRecipient,
+      recoveredRecipient: this.visibleDraft.recoveredRecipient ?? null,
+      targetAgentId: this.visibleDraft.targetAgentId ?? null,
       text: this.visibleDraft.text,
       note: this.visibleDraft.note,
       sending: this.sending,
@@ -420,6 +426,7 @@ export class ComposerDraftStore {
       next.mentionTarget === previous.mentionTarget &&
       next.hasInput === previous.hasInput &&
       next.recoveredRecipient === previous.recoveredRecipient &&
+      next.targetAgentId === previous.targetAgentId &&
       next.text === previous.text &&
       next.note === previous.note &&
       next.sending === previous.sending &&
@@ -730,10 +737,23 @@ export class ComposerDraftStore {
     this.publishSnapshot();
   };
 
+  setRecipient = (target: ComposerDraftTarget, targetAgentId: string | null): void => {
+    if (!this.isActiveTarget(target) || this.asideScope) return;
+    const wsId = target.workspaceId;
+    if (targetAgentId) this.locks.set(wsId, targetAgentId);
+    else this.locks.delete(wsId);
+    this.storeDraft(target.key, {
+      ...this.captureDraft(target.key),
+      targetAgentId,
+      recoveredRecipient: null,
+    });
+    this.publishSnapshot();
+  };
+
   clearTextIfMatches = (wsId: string, expectedText: string): boolean => {
     const current = this.drafts.get(wsId);
     if (!current || current.text !== expectedText) return false;
-    this.applyDraft(wsId, { ...current, text: "", recoveredRecipient: null }, false);
+    this.applyDraft(wsId, { ...current, text: "", targetAgentId: null }, false);
     this.publishSnapshot();
     return true;
   };
@@ -773,11 +793,14 @@ export class ComposerDraftStore {
     if (id) this.locks.set(workspaceId, id);
     else this.locks.delete(workspaceId);
     const chosen = agents.find((a) => a.id === id) ?? getDefaultAgent(agents);
-    const draft = this.captureDraft(workspaceId);
-    if (chosen) {
-      const text = clearConflictingMention(draft.text, chosen, agents);
-      if (text !== draft.text || draft.recoveredRecipient) this.replaceComposerText(target, text);
-    }
+    const current = this.captureDraft(workspaceId);
+    const text = chosen ? clearConflictingMention(current.text, chosen, agents) : current.text;
+    // applyDraft also syncs the uncontrolled textarea when a conflicting mention is stripped.
+    this.applyDraft(
+      workspaceId,
+      { ...current, text, targetAgentId: id, recoveredRecipient: null },
+      true,
+    );
     this.publishSnapshot();
     this.focusDraft(target);
   };
@@ -904,6 +927,7 @@ export class ComposerDraftStore {
         ],
         note: "",
         recoveredRecipient: cancelled.queuedFor ?? null,
+        targetAgentId: cancelled.to ?? cancelled.queuedFor ?? null,
       };
       // A newer draft was never approved for replacement. Keep the
       // recovered draft for the next successful send of that newer one.
@@ -946,7 +970,7 @@ export class ComposerDraftStore {
 
   resolveDraftKey = (key: string) => this.graduated.get(key) ?? key;
 
-  moveDraft(target: ComposerDraftTarget, destination: DraftDestination) {
+  moveDraft(target: ComposerDraftTarget, destination: DraftDestination, picks?: DraftAsidePick[]) {
     if (!this.isActiveTarget(target) || this.sending || this.isAsideInviting) return;
     const { workspaceId, key } = target;
     const to =
@@ -972,7 +996,18 @@ export class ComposerDraftStore {
     this.storeDraft(key, EMPTY_DRAFT);
     if (destination.kind === "main") this.exitAsideScope(target);
     else if (destination.kind === "live") this.enterAsideScope(workspaceId, destination.asideId);
-    else this.enterDraftAsideScope(workspaceId, destination.anchorMessageId);
+    else {
+      if (picks) {
+        // A parked Aside keeps its choices; aliases of a model share one advisor seat.
+        const merged = [...(this.advisorsByAnchor.get(to) ?? [])];
+        for (const pick of picks) {
+          if (!merged.some((p) => sameLogicalModel(p.model, pick.model))) merged.push(pick);
+        }
+        this.advisorsByAnchor.set(to, merged);
+      }
+      this.enterDraftAsideScope(workspaceId, destination.anchorMessageId);
+      if (picks && this.snapshotTarget) this.setAsidePickerOpen(this.snapshotTarget, false);
+    }
   }
 
   private async preparePayload(
@@ -1083,10 +1118,10 @@ export class ComposerDraftStore {
       if (a.kind === "image" && a.file) URL.revokeObjectURL(a.preview);
   }
 
-  handleSend = async ({
-    workspaceId: wsId,
-    key: targetKey,
-  }: ComposerDraftTarget): Promise<void> => {
+  handleSend = async (
+    { workspaceId: wsId, key: targetKey }: ComposerDraftTarget,
+    recipient: string | null,
+  ): Promise<void> => {
     const { sealed, showError, selectedWsId } = this.context;
     if (
       this.activeDraftKey() !== targetKey ||
@@ -1098,6 +1133,10 @@ export class ComposerDraftStore {
     const submitted = this.captureDraft(targetKey);
     if (!hasPayload(submitted)) return;
     const routing = this.routing(submitted);
+    // Explicit @mentions (and @all) are parsed natively by the backend; only pass a
+    // scalar target when fork lock/recovery or an explicit chip/quote route resolves one.
+    const sendTarget =
+      routing.sendTarget ?? (routing.mentionedAgent ? undefined : (recipient ?? undefined));
     const scope = this.asideScope;
     if (scope?.kind === "draft" && !scope.picks.length) return;
     const pickedQuote = scope ? null : this.activeQuote;
@@ -1115,7 +1154,7 @@ export class ComposerDraftStore {
                   wsId,
                   scope,
                   draftContent(submitted),
-                  submitted.recoveredRecipient,
+                  sendTarget ?? null,
                   retry,
                 ) ?? false,
             )
@@ -1127,7 +1166,7 @@ export class ComposerDraftStore {
       const outcome = await this.context.sendMessage(
         wsId,
         payload.content,
-        routing.sendTarget,
+        sendTarget,
         payload.images,
         toWireQuote(pickedQuote ?? submitted.quote),
         "composer",

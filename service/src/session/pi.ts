@@ -32,7 +32,11 @@ import type {
 } from "./backend-lifecycle";
 import { allowsBoundarySteer, bundledProvider } from "./acp/capabilities";
 
-import { providerProcessTarget, type AcpProcessTarget } from "./acp/process-exit";
+import {
+  AcpProcessStillRunningError,
+  providerProcessTarget,
+  type AcpProcessTarget,
+} from "./acp/process-exit";
 import {
   discoverLocalPiPackages,
   isWorkflowScriptsDisabled,
@@ -177,7 +181,20 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
   // both fields can temporarily point to the same Turn.
   private opening?: Turn;
   private disposed = false;
-  private isolationFailed = false;
+  // Tracked holds stay blocked until the captured OS process tree actually exits;
+  // unverified holds (e.g. ACP vanished before capture or snapshot failed) block
+  // unattended dispatch until an explicit user action clears them.
+  private isolationHold:
+    | null
+    | {
+        kind: "tracked";
+        checkExited: () => Promise<boolean>;
+        acpUnverified: boolean;
+        checking?: Promise<boolean>;
+        timer?: NodeJS.Timeout;
+        delayMs: number;
+      }
+    | { kind: "unverified" } = null;
   private routed = false;
   private routing = false;
   private reloading = false;
@@ -322,7 +339,90 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
   }
 
   get dispatchBlocked() {
-    return this.isolationFailed || !!(this.life.phase === "closing" && this.life.isolation);
+    return this.isolationHold !== null || !!(this.life.phase === "closing" && this.life.isolation);
+  }
+
+  recheckIsolation(): Promise<boolean> {
+    return this.verifyIsolationCleared();
+  }
+
+  releaseUnverifiedIsolation(): boolean {
+    if (this.disposed || this.life.phase === "closing") return false;
+    if (this.isolationHold?.kind === "unverified") {
+      this.clearIsolationHold();
+      return true;
+    }
+    if (this.isolationHold?.kind === "tracked") void this.verifyIsolationCleared();
+    return false;
+  }
+
+  private enterIsolationHold(error: unknown) {
+    if (this.isolationHold?.kind === "tracked") clearTimeout(this.isolationHold.timer);
+    if (error instanceof AcpProcessStillRunningError) {
+      this.isolationHold = {
+        kind: "tracked",
+        checkExited: error.checkExited,
+        acpUnverified: error.acpUnverified,
+        delayMs: 250,
+      };
+      this.scheduleIsolationCheck();
+    } else {
+      this.isolationHold = { kind: "unverified" };
+    }
+  }
+
+  private scheduleIsolationCheck() {
+    const hold = this.isolationHold;
+    if (!hold || hold.kind !== "tracked" || this.disposed) return;
+    clearTimeout(hold.timer);
+    hold.timer = setTimeout(() => {
+      if (this.isolationHold !== hold) return;
+      hold.timer = undefined;
+      void this.verifyIsolationCleared().then((cleared) => {
+        if (!cleared && this.isolationHold === hold && !this.disposed) {
+          hold.delayMs = Math.min(hold.delayMs * 2, 5_000);
+          this.scheduleIsolationCheck();
+        }
+      });
+    }, hold.delayMs);
+    hold.timer.unref?.();
+  }
+
+  private verifyIsolationCleared(): Promise<boolean> {
+    const hold = this.isolationHold;
+    if (!hold) return Promise.resolve(!(this.life.phase === "closing" && this.life.isolation));
+    if (hold.kind !== "tracked") return Promise.resolve(false);
+    if (hold.checking) return hold.checking;
+    const checking = hold
+      .checkExited()
+      .then(
+        (exited) => {
+          if (this.disposed || this.isolationHold !== hold)
+            return !this.disposed && this.isolationHold === null;
+          if (!exited) return false;
+          if (hold.acpUnverified) {
+            clearTimeout(hold.timer);
+            this.isolationHold = { kind: "unverified" };
+            return false;
+          }
+          this.clearIsolationHold();
+          return true;
+        },
+        () => false,
+      )
+      .finally(() => {
+        if (hold.checking === checking) hold.checking = undefined;
+      });
+    hold.checking = checking;
+    return checking;
+  }
+
+  private clearIsolationHold() {
+    const hold = this.isolationHold;
+    if (!hold) return;
+    if (hold.kind === "tracked") clearTimeout(hold.timer);
+    this.isolationHold = null;
+    this.emit("isolation_cleared");
   }
 
   get steerTurnId(): string | null {
@@ -603,6 +703,7 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
   async setRoutedModel(model: string, effort?: string): Promise<void> {
     if (this.idleRetirement && !(await this.waitForRetirement()))
       throw Error("Pi routed model change cancelled");
+    if (this.isolationHold?.kind === "tracked") await this.verifyIsolationCleared();
     if (this.disposed || this.dispatchBlocked || this.isRunning || this.routing)
       throw Error("Pi is not idle for a routed model change");
     if (this.life.phase !== "idle" && this.life.phase !== "ready")
@@ -678,7 +779,12 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
     if (this.idleRetirement && !(await this.waitForRetirement()))
       throw Error("Pi startup cancelled");
     if (this.disposed) throw new Error("Pi session is disposed");
-    if (this.isolationFailed) throw new Error("ACP process isolation was not confirmed");
+    // A cold reload may inspect the new engine, but cannot admit prompts until it succeeds.
+    if (this.isolationHold && !(this.reloading && this.isolationHold.kind === "unverified")) {
+      if (!(await this.verifyIsolationCleared()))
+        throw new Error("ACP process isolation was not confirmed");
+      if (this.disposed) throw new Error("Pi session is disposed");
+    }
     if (this.resetting) {
       await this.resetting;
       return this.ensureStarted();
@@ -970,10 +1076,11 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
   }
 
   async reload(): Promise<void> {
+    const held = this.isolationHold?.kind === "unverified" ? this.isolationHold : undefined;
     const requireIdle = () => {
       if (
         this.disposed ||
-        this.dispatchBlocked ||
+        (this.dispatchBlocked && this.isolationHold !== held) ||
         this.stopping ||
         this.resetting ||
         this.turn ||
@@ -983,6 +1090,7 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
       )
         throw Error("Pi reload requires an idle session with no active subagents");
     };
+    if (this.isolationHold?.kind === "tracked") await this.verifyIsolationCleared();
     requireIdle();
     if (this.deployBusy) throw Error("Pi reload requires an idle session");
 
@@ -1040,6 +1148,7 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
         check();
         this.emit("commands", this.getCommands());
         this.emit("thinking_levels");
+        this.releaseUnverifiedIsolation();
       } catch (error) {
         // Never dispatch against an unverified or partially replaced extension runner.
         if (this.engine === engine) await this.close("Pi reload failed");
@@ -1057,15 +1166,15 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
   ): Promise<host.SendReceipt> {
     if (this.idleRetirement && !(await this.waitForRetirement()))
       return rejected("Pi dispatch cancelled");
-    // The workspace owns proxy-evidenced replay. A direct caller after a local
-    // failure may wait in ensureStarted(), but cannot open a process before isolation.
-    if (this.isolationFailed || (this.life.phase === "closing" && this.life.isolation === "proxy"))
+    if (this.isolationHold && !(await this.verifyIsolationCleared()))
+      return rejected("ACP process isolation is not confirmed");
+    if (this.dispatchBlocked || (this.life.phase === "closing" && this.life.isolation === "proxy"))
       return rejected("ACP process isolation is not confirmed");
     if (this.disposed || this.isRunning || this.routing)
       return rejected("Pi session is busy or disposed", !this.disposed);
     if (this.life.phase === "ready" && this.life.engine.rpc.stdinEnded) {
       await this.close("Pi stdin ended");
-      if (this.isolationFailed) return rejected("ACP process isolation is not confirmed");
+      if (this.dispatchBlocked) return rejected("ACP process isolation is not confirmed");
       if (this.disposed || this.isRunning || this.routing)
         return rejected("Pi session is busy or disposed", !this.disposed);
     }
@@ -2061,7 +2170,7 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
     try {
       await closed;
     } catch (error) {
-      if (isolation) this.isolationFailed = true;
+      if (isolation) this.enterIsolationHold(error);
       throw error;
     } finally {
       this.set({ phase: "idle" });
@@ -2072,6 +2181,7 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
   async dispose() {
     this.disposed = true;
     this.clearIdleTimer();
+    if (this.isolationHold?.kind === "tracked") clearTimeout(this.isolationHold.timer);
     if (this.idleRetirement) await this.idleRetirement;
     this.children.closed = true;
     // Detached package runners have their own control inbox, outside the parent process group.

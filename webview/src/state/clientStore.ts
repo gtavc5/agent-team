@@ -11,6 +11,7 @@ import {
   type QuestionAnswer,
   type HostInfo,
   type IssueModules,
+  type Message,
   type ModelOption,
   type Project,
   type SearchHit,
@@ -23,7 +24,11 @@ import { FAST_NOTICE_ID, sameAgent } from "../../../shared/extension-ui";
 import { summarizeLastPreview } from "../../../shared/peek-summary";
 import type { QuotaState } from "../../../shared/quota";
 import type { UiDialogRequest as WireDialog } from "../../../shared/ui-dialog";
-import type { GlobalFastState, UiDialogIdentity } from "../../../shared/workspace-types";
+import type {
+  GlobalFastState,
+  SessionPreview,
+  UiDialogIdentity,
+} from "../../../shared/workspace-types";
 import type {
   InitFrame,
   MessageDoneFrame,
@@ -55,6 +60,7 @@ export interface ClientState {
   projects: Project[];
   uiPrefs?: InitFrame["uiPrefs"];
   sessionSearch?: boolean;
+  deleteArchivedMatches?: boolean;
   historyWindow?: boolean;
   issues: Record<string, IssueModules>;
   user: typeof DEFAULT_USER;
@@ -141,12 +147,14 @@ function reconcileDialogs(
     const previous = pending.find((item) => sameDialog(item, dialog));
     if (!previous) return dialog;
     const { answeredEpoch, draft, rejection, expired } = previous;
+    const sameEpoch = epoch === undefined || epoch === answeredEpoch;
     const next = {
       ...dialog,
       draft,
       rejection,
       expired,
-      answeredEpoch: epoch === undefined || epoch === answeredEpoch ? answeredEpoch : undefined,
+      answeredEpoch: sameEpoch ? answeredEpoch : undefined,
+      answeredOption: sameEpoch ? previous.answeredOption : undefined,
       cancelling: previous.cancelling,
     };
     return keepRecord(previous, next);
@@ -190,6 +198,28 @@ function keepUi(previous: LiveUi, next: LiveUi): LiveUi {
     agents: keepList(previous.agents, next.agents),
     notices: keepList(previous.notices, next.notices),
   });
+}
+
+// Only the authoritative tail can change the speaker. A history page may
+// be detached or omit the prompt paired with the latest reply.
+function previewPatch(frame: SessionPreview, fallback?: Message): SessionPreview {
+  if (frame.lastExchange !== undefined) {
+    return { lastExchange: frame.lastExchange, lastPreview: frame.lastPreview };
+  }
+  const lastPreview = fallback && summarizeLastPreview([fallback]);
+  return lastPreview ? { lastPreview } : {};
+}
+
+function previewFromPage(current: SessionPreview, messages: Message[]) {
+  return current.lastExchange === undefined
+    ? (summarizeLastPreview(messages) ?? current.lastPreview)
+    : current.lastPreview;
+}
+
+function previewFromSnapshot(next: SessionPreview, prior: SessionPreview) {
+  return next.lastExchange === undefined
+    ? (next.lastPreview ?? prior.lastPreview)
+    : next.lastPreview;
 }
 
 function applyMessagesPageToWorkspace(
@@ -256,7 +286,7 @@ function applyMessagesPageToWorkspace(
       messages: keepList(w.messages, incoming),
       messagesLoaded: true,
       messagesEpoch: epoch,
-      lastPreview: summarizeLastPreview(incoming) ?? w.lastPreview,
+      lastPreview: previewFromPage(w, incoming),
       hasMore,
       hasNewer: false,
       loadingOlder: false,
@@ -276,7 +306,7 @@ function applyMessagesPageToWorkspace(
     // An unpaged reply stamps this epoch (roots and bundled asides alike),
     // so an open aside waits for its parent instead of refetching standalone.
     messagesEpoch: epoch,
-    lastPreview: summarizeLastPreview(messages) ?? w.lastPreview,
+    lastPreview: previewFromPage(w, messages),
     hasMore: messages.length > incoming.length ? !w.messagesLoaded || w.hasMore : hasMore,
     hasNewer: false,
     // A newest-page reply cannot complete a request still targeting the same cursor.
@@ -709,7 +739,7 @@ export class ClientStore {
         const isAside = !!info.aside || this.state.asides.some((w) => w.id === info.id);
         const merge = (w: Workspace) => ({
           ...info,
-          lastPreview: info.lastPreview ?? w.lastPreview,
+          lastPreview: previewFromSnapshot(info, w),
           messages: w.messages,
           messagesLoaded: w.messagesLoaded,
           messagesEpoch: w.messagesEpoch,
@@ -850,6 +880,7 @@ export class ClientStore {
       case "ui_dialog_rejected": {
         this.updateDialog(msg, {
           answeredEpoch: undefined,
+          answeredOption: undefined,
           cancelling: undefined,
           rejection: msg.reason,
           expired: msg.expired,
@@ -968,12 +999,11 @@ export class ClientStore {
         this.flushStreamEvents();
         this.updateWorkspace(msg.workspaceId, (w) => {
           const messages = w.hasNewer ? w.messages : [...w.messages, msg.message];
-          const preview = summarizeLastPreview([msg.message]);
           return {
             ...w,
             // Never splice live tail messages onto a detached historical slice.
             messages,
-            ...(preview && { lastPreview: preview }),
+            ...previewPatch(msg, msg.message),
             lastMessageAt: Math.max(w.lastMessageAt ?? w.createdAt, msg.message.timestamp),
             queued: msg.queued ?? w.queued,
           };
@@ -1048,7 +1078,11 @@ export class ClientStore {
         break;
 
       case "workspace_unarchived":
-        this.updateWorkspace(msg.workspaceId, (w) => ({ ...w, archivedAt: null }));
+        this.updateWorkspace(msg.workspaceId, (w) => ({
+          ...w,
+          ...previewPatch(msg),
+          archivedAt: null,
+        }));
         break;
 
       case "message_details":
@@ -1085,6 +1119,7 @@ export class ClientStore {
         this.flushStreamEvents();
         this.updateWorkspace(msg.workspaceId, (w) => ({
           ...w,
+          ...previewPatch(msg),
           queued: msg.queued ?? w.queued,
           messages: keepList(
             w.messages,
@@ -1192,7 +1227,7 @@ export class ClientStore {
         return old?.messagesLoaded
           ? keepRecord(old, {
               ...w,
-              lastPreview: w.lastPreview ?? old.lastPreview,
+              lastPreview: previewFromSnapshot(w, old),
               messages: old.messages,
               messagesLoaded: true,
               messagesEpoch: old.messagesEpoch,
@@ -1236,6 +1271,7 @@ export class ClientStore {
       projects: msg.projects ?? [],
       uiPrefs: msg.uiPrefs,
       sessionSearch: msg.sessionSearch === true,
+      deleteArchivedMatches: msg.deleteArchivedMatches === true,
       historyWindow: msg.historyWindow === true,
       issues: msg.issues ?? {},
       quota: msg.quota ?? null,
@@ -1397,6 +1433,7 @@ export class ClientStore {
                 status,
                 ...(msg.fast !== undefined && { fast: msg.fast || undefined }),
                 content,
+                ...("to" in msg && { to: msg.to ?? undefined }),
                 ...("queuedFor" in msg && {
                   queuedFor: msg.queuedFor ?? undefined,
                   canPromote: msg.canPromote === true || undefined,
@@ -1418,12 +1455,11 @@ export class ClientStore {
         ),
       );
       const doneMsg = nextMessages.find((m) => m.id === messageId);
-      const preview = !w.hasNewer && doneMsg ? summarizeLastPreview([doneMsg]) : undefined;
       return {
         ...w,
         queued: msg.queued ?? w.queued,
         messages: nextMessages,
-        ...(preview && { lastPreview: preview }),
+        ...previewPatch(msg, w.hasNewer ? undefined : doneMsg),
       };
     });
   }

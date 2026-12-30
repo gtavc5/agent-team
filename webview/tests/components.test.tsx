@@ -38,11 +38,14 @@ describe("SubAgentItem", () => {
     }));
     const ev = sa({ status: "completed" });
     const trace = [{ ...ev, subagent: { ...ev.subagent, events } }];
+    let receiveEarlier!: () => void;
     const scope: NonNullable<React.ContextType<typeof SubagentTraceContext>> = {
       workspaceId: "ws",
       epoch: 1,
       requestPage: ({ taskId }, window, receive) => {
-        receive(readTracePage(1, trace, taskId, { ...window, limit: 1 }));
+        const deliver = () => receive(readTracePage(1, trace, taskId, { ...window, limit: 1 }));
+        if (window.direction === "before") receiveEarlier = deliver;
+        else deliver();
         return () => {};
       },
     };
@@ -60,6 +63,10 @@ describe("SubAgentItem", () => {
     click("more");
     expect(view.getByText("Latest result")).toBeTruthy();
     click("Earlier");
+    expect(button("Earlier").getAttribute("aria-busy")).toBe("true");
+    expect(view.getByText("Latest result")).toBeTruthy();
+    act(receiveEarlier);
+    expect(button("Earlier").hasAttribute("aria-busy")).toBe(false);
     expect(view.queryByText("Latest result")).toBeNull();
     expect(view.queryByText("Earlier result")).toBeNull();
     expect(button("Earlier").disabled).toBe(true);
@@ -433,15 +440,6 @@ describe("MessageItem subagent lifecycle placement", () => {
     expect(items[0].className).toContain("subagent-completed");
     expect(items[0].querySelector(".subagent-desc")!.textContent).toBe("search");
   });
-});
-
-it("uses the turn's model, not the agent's current model", () => {
-  const view = messageView([agent("a", { model: "claude-fable-5-1" })]);
-  const { getByText, queryByText } = render(
-    view(message("r", { agentId: "a", model: "claude-opus-5-5" })),
-  );
-  expect(getByText("opus 5.5")).toBeTruthy();
-  expect(queryByText("fable 5.1")).toBeNull();
 });
 
 describe("live tool output and subagent preview", () => {

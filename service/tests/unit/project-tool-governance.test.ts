@@ -13,7 +13,7 @@ import {
 } from "../../src/project/tools";
 import { scheduleMessageTool } from "../../src/project/schedule-tool";
 import type { Project } from "../../src/project/store";
-import { validateNoteSlug } from "../../src/project/notes";
+import type { NoteSummary } from "../../src/project/notes";
 import {
   dispatchPanelTool,
   panelToolset,
@@ -21,6 +21,8 @@ import {
 } from "../../src/session/panel-dispatch";
 import { panelToolJsonSchema } from "../../src/session/panel-schema";
 import type { PanelToolset } from "../../src/session/panel-tools";
+import { piFrames } from "../snap/pi-wire";
+import { setupWorkerProject } from "./helpers/project-worker";
 
 const project = { id: "p", name: "Project", root: "/repo" } as Project;
 const history = ["search_history", "read_entry", "query_history"];
@@ -119,10 +121,10 @@ it("publishes exactly the role-scoped eager and deferred catalogs", () => {
   }
 });
 
-function call(set: PanelToolset, name: string, params: object) {
+function call(set: PanelToolset, name: string, params: unknown, callId = "test") {
   return dispatchPanelTool(
     set,
-    { kind: "call", name, params, callId: "test" },
+    { kind: "call", name, params, callId },
     new AbortController().signal,
   );
 }
@@ -186,11 +188,8 @@ it("rejects mismatched action fields before running an operation", async () => {
   expect(operation).not.toHaveBeenCalled();
 });
 it("lists or reads notes with a portable schema and enforces full slug validation on the host", async () => {
-  const api = {
-    listNotes: () => [],
-    readNote: (_id: string, slug: string) => ({ slug: validateNoteSlug(slug) }),
-  } as unknown as PanelApi;
-  const set = worker(api);
+  const h = await setupWorkerProject({ title: "Writer", task: "Document the design" });
+  const set = h.manager.toolsFor(h.worker);
   const wire = panelToolset(1, set);
   for (const name of ["read_note", "write_note"]) {
     expect(wire.tools.find((t) => t.name === name)?.schema).toMatchObject({
@@ -198,10 +197,24 @@ it("lists or reads notes with a portable schema and enforces full slug validatio
     });
   }
   for (const args of [{}, { slug: null }])
-    expect(await call(set, "read_note", args)).toMatchObject({ text: "[]" });
-  expect(await call(set, "read_note", { slug: "design" })).toMatchObject({
-    text: '{"slug":"design"}',
-  });
+    expect(await call(set, "read_note", args)).toEqual({ text: "[]", isError: false });
+  const write = piFrames("panel-tools-roundtrip").find(
+    (f) => f.type === "tool_execution_start" && f.toolName === "write_note",
+  )!;
+  const written = await call(set, "write_note", write.args, write.toolCallId as string);
+  expect(written?.isError).toBe(false);
+  const summary = JSON.parse(written!.text) as NoteSummary;
+  const content = "pi-e2e note body";
+  const { version, updatedAt, ...metadata } = summary;
+  expect(version).toMatch(/^[a-f0-9]{16}$/);
+  expect(updatedAt).toBeTypeOf("number");
+  expect(metadata).toEqual({ slug: "design", sizeBytes: Buffer.byteLength(content) });
+  const listed = await call(set, "read_note", {});
+  expect(listed?.isError).toBe(false);
+  expect(JSON.parse(listed!.text)).toEqual([summary]);
+  const read = await call(set, "read_note", { slug: "design" });
+  expect(read?.isError).toBe(false);
+  expect(JSON.parse(read!.text)).toEqual({ ...summary, content });
   for (const slug of ["a..b", "a.Md"]) {
     const result = await call(set, "read_note", { slug });
     expect(result?.isError).toBe(true);

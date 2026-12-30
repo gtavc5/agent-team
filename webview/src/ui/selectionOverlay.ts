@@ -17,7 +17,9 @@ export function isSelectionOverlayTarget(target: EventTarget | null): boolean {
 }
 
 export function isSelectionOverlayActive(): boolean {
-  return Boolean(document.querySelector(".pick-shell, .box-capture-overlay"));
+  return Boolean(
+    document.querySelector(".pick-shell:not(.is-typing), .pick-tray, .box-capture-overlay"),
+  );
 }
 
 function promoteTopLayer(el: HTMLElement) {
@@ -201,6 +203,24 @@ export function subscribeBoxCapture(listener: BoxCaptureListener): () => void {
     boxCaptureListeners.delete(listener);
     if (boxCaptureListeners.size === 0) notifyAvailability();
   };
+}
+
+// More than one surface can cover the composer, e.g. an image over a board.
+const composerRevealListeners = new Set<() => void>();
+
+export function revealSelectionComposer() {
+  dismissManagedPopovers();
+  for (const reveal of composerRevealListeners) reveal();
+}
+
+export function useOnSelectionTyping(onType?: () => void) {
+  useEffect(() => {
+    if (!onType) return;
+    composerRevealListeners.add(onType);
+    return () => {
+      composerRevealListeners.delete(onType);
+    };
+  }, [onType]);
 }
 
 export function useBoxCaptureAvailable(): boolean {

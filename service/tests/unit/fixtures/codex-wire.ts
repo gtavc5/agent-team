@@ -1,8 +1,36 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import type { RpcMessage } from "../../../src/session/codex-rpc";
+import type {
+  CodexTurn,
+  RateLimitSnapshot,
+  RpcMessage,
+  ThreadItem,
+  ThreadTokenUsage,
+} from "../../../src/session/codex-rpc";
 
 type Fields = Record<string, unknown>;
+function records(name: string) {
+  const file = join(__dirname, "../../snap/codex", `${name}.jsonl`);
+  return readFileSync(file, "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line) as { sent?: RpcMessage; frame?: RpcMessage });
+}
+
+// Some tests need a particular event in context instead of the first sample by method.
+export function codexFrames(name: string) {
+  type Frame = {
+    method: string;
+    params: {
+      item?: ThreadItem;
+      turn?: CodexTurn;
+      tokenUsage?: ThreadTokenUsage;
+      rateLimits?: RateLimitSnapshot;
+    };
+  };
+  return records(name).flatMap(({ frame }) => (frame?.method ? [frame as Frame] : []));
+}
+
 const samples = new Map<string, Fields>();
 for (const fixture of [
   "steer",
@@ -13,10 +41,8 @@ for (const fixture of [
   "usage-limit",
   "steer-interrupt",
 ]) {
-  const file = join(__dirname, "../../snap/codex", `${fixture}.jsonl`);
   const pending = new Map<RpcMessage["id"], string>();
-  for (const line of readFileSync(file, "utf8").trim().split("\n")) {
-    const { sent, frame } = JSON.parse(line) as { sent?: RpcMessage; frame?: RpcMessage };
+  for (const { sent, frame } of records(fixture)) {
     if (sent?.method && sent.id != null) pending.set(sent.id, sent.method);
     if (!frame) continue;
     const key = frame.method ?? pending.get(frame.id);

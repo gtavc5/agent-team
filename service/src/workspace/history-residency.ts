@@ -6,11 +6,28 @@ import {
   historyIndexFile,
   historyOf,
   loadAll,
+  loadWorkspaceMessage,
   loadWorkspaceMessages,
+  prepareLoadedMessage,
   saveIndex,
   saveWorkspace,
 } from "./state";
+import { normalizeEvents } from "./stream-projection";
+import type { Message } from "./types";
 import type { Workspace } from "./workspace";
+
+function activeTasksForWorkspace(ws: Workspace): Map<string, ReadonlySet<string>> {
+  return new Map(
+    [...ws.agents].map(([id, entry]) => [
+      id,
+      new Set(entry.session.getState().asyncTasks?.map((task) => task.taskId)),
+    ]),
+  );
+}
+
+function pinnedReplyIds(ws: Workspace): Set<string> {
+  return new Set(ws.pendingTurnFailures().map((failure) => failure.replyId));
+}
 
 export interface WorkspaceLookup {
   any(id: string): Workspace | undefined;
@@ -45,10 +62,14 @@ export class HistoryResidency {
   }
 
   readStates() {
-    return loadAll(this.baseDir, (id, error) => {
-      this.preserveUnavailable(id);
-      console.error(`[state] ${id}: workspace metadata unreadable`, error);
-    });
+    return loadAll(
+      this.baseDir,
+      (id, error) => {
+        this.preserveUnavailable(id);
+        console.error(`[state] ${id}: workspace metadata unreadable`, error);
+      },
+      { summarize: true },
+    );
   }
 
   settleOnRestore(settle: (workspace: Workspace) => void): void {
@@ -87,7 +108,13 @@ export class HistoryResidency {
   load(ws: Workspace): boolean {
     if (ws.messagesLoaded) return true;
     try {
-      ws.setMessages(loadWorkspaceMessages(this.baseDir, ws.id));
+      const activeTasks = activeTasksForWorkspace(ws);
+      const pinnedIds = pinnedReplyIds(ws);
+      ws.setMessages(
+        loadWorkspaceMessages(this.baseDir, ws.id, (msg) =>
+          prepareLoadedMessage(msg, activeTasks, pinnedIds),
+        ),
+      );
     } catch (error) {
       // Leave it unloaded; saving an empty array would destroy the unreadable history.
       console.error(`[state] ${ws.id}: history unreadable`, error);
@@ -97,6 +124,39 @@ export class HistoryResidency {
     }
     this.onLoaded?.(ws);
     return true;
+  }
+
+  // Point-read one authoritative full message from history.db when the resident
+  // copy is a read-only summary or the workspace is an unloaded archive.
+  readFullMessage(ws: Workspace, messageId: string): Message | undefined {
+    if (ws.messagesLoaded) {
+      const existing = ws.findMessage(messageId);
+      if (!existing) return undefined;
+      if (existing.detail !== "summary") return existing;
+    }
+    try {
+      const full = loadWorkspaceMessage(this.baseDir, ws.id, messageId);
+      if (!full) return undefined;
+      if (full.events) {
+        const entry = full.agentId ? ws.agents.get(full.agentId) : undefined;
+        const active = entry
+          ? new Set(entry.session.getState().asyncTasks?.map((task) => task.taskId))
+          : undefined;
+        normalizeEvents(full.events, active);
+      }
+      return full;
+    } catch (error) {
+      console.error(`[state] ${ws.id}: message ${messageId} unreadable`, error);
+      const reason = error instanceof Error ? error.message : String(error);
+      this.reportError(`History of "${ws.name}" could not be read: ${reason}`);
+      return undefined;
+    }
+  }
+
+  demoteCommitted(ws: Workspace): void {
+    if (!ws.messagesLoaded || this.timers.has(ws.id) || ws.hasChanges()) return;
+    const db = historyOf(this.baseDir);
+    ws.demoteCommittedMessages((id) => db.hasWritten(ws.id, id));
   }
 
   schedule(id: string): void {
@@ -131,6 +191,13 @@ export class HistoryResidency {
     const ws = this.lookup.any(id);
     if (!ws) return;
     const changed = ws.takeChanged();
+    if (ws.messagesLoaded) {
+      for (const msgId of changed) {
+        if (ws.findMessage(msgId)?.detail === "summary") {
+          throw new Error(`Refusing to save mutated summary message: ${msgId}`);
+        }
+      }
+    }
     try {
       if (saveWorkspace(this.baseDir, ws.getState(), all ? "all" : changed))
         this.searchIndex.changed(id);
@@ -138,6 +205,7 @@ export class HistoryResidency {
       ws.touch(changed);
       throw error;
     }
+    if (ws.messagesLoaded) ws.demoteCommittedMessages();
   }
 
   private evictArchive(ws: Workspace): void {
@@ -147,8 +215,8 @@ export class HistoryResidency {
     historyOf(this.baseDir).forget(ws.id);
   }
 
-  archive(ws: Workspace): number {
-    ws.abortAll();
+  archive(ws: Workspace, by: "user" | "lead" = "user"): number {
+    ws.abortAll(by);
     ws.settleForArchive();
     ws.archivedAt = Date.now();
     this.evictArchive(ws);

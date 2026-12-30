@@ -1,7 +1,8 @@
 // @module-tag mixed-tier
 import { act, fireEvent, within } from "@testing-library/react";
 import asideEffort from "../../service/tests/corpus/aside-effort.json";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { flushEffects } from "./helpers/appTestKit";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   type AgentInfo,
   type AgentPreset,
@@ -277,7 +278,7 @@ describe("Message-anchored Aside", () => {
     modelRow(app, t)?.querySelector<HTMLButtonElement>(".aside-model-ctx-toggle") ?? null;
   const ctxLabel = (app: ReturnType<typeof bootProjectApp>, t: string) =>
     modelRow(app, t)?.querySelector(".aside-model-ctx-label")?.textContent;
-  const bootDraftPicker = (opts: AsideBootOpts = {}) => {
+  const bootDraftPicker = async (opts: AsideBootOpts = {}) => {
     const { app } = bootAnchoredAside({
       history: [rMsg("m1", "a1", "Anchor", 100)],
       bootFields: { ...asideTestConfig(models, true) },
@@ -285,10 +286,11 @@ describe("Message-anchored Aside", () => {
       noAside: opts.noAside ?? true,
     });
     fireEvent.click(app.container.querySelector<HTMLButtonElement>("#msg-m1 .btn-aside")!);
+    await act(() => vi.dynamicImportSettled());
     return app;
   };
 
-  it("keeps one Lead row across a Gemini pool change", () => {
+  it("keeps one Lead row across a Gemini pool change", async () => {
     const presetModel = "antigravity-acp/gemini-4-neon";
     const parentModel = "google-ai-ultra/gemini-4-neon";
     const lead = presetAgent("a1", "Lead", presetModel, {
@@ -309,6 +311,7 @@ describe("Message-anchored Aside", () => {
     });
 
     clickButton(app, "Ask aside");
+    await act(() => vi.dynamicImportSettled());
     clickButton(app, /gemini 4 neon.*Lead/);
     app.recv({ type: "agent_updated", workspaceId: "w1", agent: { ...lead, model: parentModel } });
     const picker = within(app.getByRole("region", { name: "Select aside models" }));
@@ -318,7 +321,7 @@ describe("Message-anchored Aside", () => {
   it(
     "inherits the parent's effort when inviting an advisor to a live Aside",
     { tags: ["fast"] },
-    () => {
+    async () => {
       const { parent, firstReply, joined } = asideEffort.live;
       const first = presetAgent("adv", "Perseus", firstReply.model, firstReply);
       const { app } = bootAnchoredAside({
@@ -337,18 +340,33 @@ describe("Message-anchored Aside", () => {
       });
       clickButton(app, "Expand");
       fireEvent.click(app.container.querySelector(".aside-card-body")!);
-      clickButton(app, "Add or remove models");
+      clickButton(app, "Add advisors");
+      await act(() => vi.dynamicImportSettled());
       clickButton(app, /gemini 4 carbon/i);
       expect(app.getByLabelText("Reasoning effort for gemini 4 carbon")).toHaveProperty(
         "value",
         parent.effort,
       );
+      const add = app.getByRole("button", { name: /^Add (?!advisors$)/ });
+      fireEvent.click(add);
+      expect(add.textContent).toBe("Adding…");
+      expect(add).toHaveProperty("disabled", true);
     },
   );
 
-  it("inherits the parent's effort in the Aside draft", { tags: ["fast"] }, () => {
+  it("keeps clipboard failure on the Aside copy action while the menu is open", async () => {
+    const { app } = bootReconnectAside();
+    clickButton(app, "Expand");
+    clickButton(app, "More actions for Perseus");
+    const item = app.getByRole("menuitem", { name: "Copy" });
+    // jsdom exposes neither Clipboard.writeText nor the browser fallback.
+    await flushEffects(() => fireEvent.click(item));
+    expect(app.getByRole("menuitem", { name: "Copy failed" })).toBe(item);
+  });
+
+  it("inherits the parent's effort in the Aside draft", { tags: ["fast"] }, async () => {
     const { parent, advisor } = asideEffort.draft;
-    const app = bootDraftPicker({
+    const app = await bootDraftPicker({
       parentAgents: [presetAgent("a1", "Allen", parent.model, parent)],
       bootFields: asideTestConfig([
         modelOpt(advisor.model, "gemini 4 hydrogen", "pi", {
@@ -363,8 +381,8 @@ describe("Message-anchored Aside", () => {
     );
   });
 
-  it("keeps the historical fork toggle enabled while the author is busy", () => {
-    const app = bootDraftPicker({
+  it("keeps the historical fork toggle enabled while the author is busy", async () => {
+    const app = await bootDraftPicker({
       parentAgents: [
         presetAgent("a1", "Allen", "openai-codex/gpt-5.4", { backend: "pi", busy: true }),
       ],

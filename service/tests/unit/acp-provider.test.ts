@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { testDirectory } from "./helpers/temp-directory";
 import { isRetryableAssistantError, type AssistantMessage } from "@earendil-works/pi-ai";
 import { PROTOCOL_VERSION, RequestError } from "@agentclientprotocol/sdk/unstable";
@@ -29,7 +29,6 @@ import {
 } from "../../src/acp-provider/primitives/models";
 import { missingSession } from "../../src/acp-provider/runtime";
 import { quotaFromPrompt } from "../../src/acp-provider/status";
-import { identifyAcpRoots } from "../../src/session/acp/process-exit";
 
 it("projects sanitized native retry status until progress or prompt disposal", () => {
   const statuses: Array<string | undefined> = [];
@@ -103,39 +102,6 @@ describe("absorbed ACP provider", () => {
       { timeout: 5000 },
     );
     expect(result.status).toBe(64);
-  });
-
-  it("resolves the bundled agy-acp-supervisor.mjs artifact and matches ACP process-tree isolation", () => {
-    const supervisor = resolveSupervisorEntry();
-    expect(path.basename(supervisor)).toBe("agy-acp-supervisor.mjs");
-    expect(fs.existsSync(supervisor)).toBe(true);
-
-    const rows = [
-      { pid: 100, parent: 1, group: 100, zombie: false, command: "pi --mode rpc" },
-      {
-        pid: 200,
-        parent: 100,
-        group: 200,
-        zombie: false,
-        command: `${process.execPath} ${supervisor} --command /usr/local/bin/agy acp`,
-      },
-      {
-        pid: 201,
-        parent: 100,
-        group: 100,
-        zombie: false,
-        command: `${process.execPath} /other/worker.mjs`,
-      },
-    ];
-    expect([...identifyAcpRoots(rows, 100, { providerDir: path.dirname(supervisor) })]).toEqual([
-      200,
-    ]);
-    expect([...identifyAcpRoots(rows, 100)]).toEqual([200]);
-    const dir = path.dirname(supervisor);
-    const alias = path.join(path.dirname(dir), path.basename(dir).toUpperCase());
-    expect([...identifyAcpRoots(rows, 100, { providerDir: alias })]).toEqual(
-      fs.existsSync(alias) ? [200] : [],
-    );
   });
 
   it("resolves only Helium variants from the offline and discovered catalogs", () => {
@@ -441,6 +407,36 @@ describe("absorbed ACP provider", () => {
     const file = path.join(dir, "config.json");
     fs.writeFileSync(file, JSON.stringify({ contextWindow: 1_048_576 }));
     expect(loadConfig(file).contextWindow).toBe(1_048_576);
+    expect(loadConfig(file).excludedBuiltinSkills).toEqual([
+      "antigravity_guide",
+      "conversations",
+      "run-workflow",
+      "swarm_monitor",
+      "swarm_pane",
+    ]);
+    fs.writeFileSync(file, JSON.stringify({ nativeWorkflows: true }));
+    expect(loadConfig(file).excludedBuiltinSkills).toEqual([
+      "antigravity_guide",
+      "conversations",
+      "swarm_monitor",
+      "swarm_pane",
+    ]);
+    fs.writeFileSync(
+      file,
+      JSON.stringify({ nativeWorkflows: true, disabledTools: ["run_workflow"] }),
+    );
+    expect(loadConfig(file).excludedBuiltinSkills).toContain("run-workflow");
+    vi.stubEnv("YAAT_ACP_EXCLUDE_BUILTIN_SKILLS", JSON.stringify([]));
+    try {
+      expect(loadConfig(file).excludedBuiltinSkills).toEqual([]);
+      vi.stubEnv(
+        "YAAT_ACP_EXCLUDE_BUILTIN_SKILLS",
+        JSON.stringify(["antigravity_guide", "../bad"]),
+      );
+      expect(loadConfig(file).excludedBuiltinSkills).toEqual(["antigravity_guide"]);
+    } finally {
+      vi.unstubAllEnvs();
+    }
     fs.writeFileSync(file, JSON.stringify({ contextWindow: 1_048_577 }));
     expect(() => loadConfig(file)).toThrow(/1048576/);
   });

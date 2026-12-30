@@ -1,33 +1,47 @@
-import { memo, useState } from "react";
-import type { Workspace } from "../domain/client";
+import { memo, useRef, useState } from "react";
+import type { ArchivedTarget } from "../../../shared/ws-protocol";
+import type { Project, Workspace } from "../domain/client";
 import { formatRelative } from "../ui/format";
+import type { ArchiveDeletion } from "../workspace/WorkspaceModals";
 import { sessionFields } from "../workspace/agents";
 import { scoreLocalQuery } from "../ui/localSearch";
 import { parseSearchQuery } from "../../../shared/search-query";
 import { Icon } from "../ui/Icon";
 import { SegmentedControl } from "../ui/SegmentedControl";
 import { AgentAvatar } from "../workspace/avatar";
-import type { groupWorkspaces, WorkspaceGroup } from "./groups";
+import { SessionSummary } from "../workspace/SessionSummary";
+import { archivedFolderLabel, type groupWorkspaces, type WorkspaceGroup } from "./groups";
 
 export interface ArchiveActions {
   onPeek: (wsId: string) => void;
   onRestore: (wsId: string) => void;
-  onPurgeArchived: (projectId: string | null) => void;
+  onPurgeArchived: (request: ArchiveDeletion) => void;
   onRestoreProject?: (projectId: string) => void;
 }
 
-const tabs = ["All", "Projects", "Sessions", "Chats"].map((label) => ({ value: label, label }));
+const categories = ["Projects", "Sessions", "Chats"].map((label) => ({ value: label, label }));
 
 function ArchiveContents({
   groups,
   archived,
   owners,
   p,
+  current,
+  defaultTab,
+  onRequestDelete,
   now = Date.now(),
-}: ReturnType<typeof groupWorkspaces> & { p: ArchiveActions; now?: number }) {
+}: ReturnType<typeof groupWorkspaces> & {
+  p: ArchiveActions;
+  current?: Project;
+  defaultTab: string;
+  onRequestDelete: (wsId: string) => void;
+  now?: number;
+}) {
   const [query, setQuery] = useState("");
-  const [tab, setTab] = useState("All");
-  const parsed = parseSearchQuery(query);
+  const [tab, setTab] = useState(defaultTab);
+  const input = useRef<HTMLInputElement>(null);
+  const keyword = query.trim();
+  const parsed = parseSearchQuery(keyword);
   const all = tab === "All";
   const owner = (ws: Workspace) => ws.projectLink && owners.get(ws.projectLink.projectId);
   const projects = groups
@@ -48,16 +62,76 @@ function ArchiveContents({
   const chats: Workspace[] = [];
   const sessions: Workspace[] = [];
   for (const { ws } of matches) (owner(ws) ? sessions : chats).push(ws);
-  const recent = all && sessions.length > 3;
+  const local = current ? sessions.filter((ws) => owner(ws) === current) : [];
+  const scoped = tab === "Current";
+  const tabs = [
+    ...(current
+      ? [
+          {
+            value: "Current",
+            title: `Archived sessions in ${current.name}`,
+            label: (
+              <>
+                <span className="clip">{current.name}</span> {local.length}
+              </>
+            ),
+          },
+        ]
+      : []),
+    { value: "All", label: `All ${matches.length + projects.length}` },
+    ...(scoped ? [] : categories),
+  ];
+  const recent = all && !keyword && sessions.length > 3;
   const sections = [
     { tab: "Projects", title: "Archived projects", rows: projects },
     { tab: "Chats", title: "Archived chats", rows: chats },
     {
-      tab: "Sessions",
-      title: all ? "Recent archived sessions" : "All archived sessions",
-      rows: recent ? sessions.slice(0, 3) : sessions,
+      tab: scoped ? "Current" : "Sessions",
+      title: recent ? "Recent archived sessions" : "Archived sessions",
+      rows: scoped ? local : recent ? sessions.slice(0, 3) : sessions,
     },
   ].filter((section) => (all || tab === section.tab) && section.rows.length);
+
+  function deletionForView(): { label: string; request: ArchiveDeletion } | undefined {
+    if (keyword) {
+      // Freeze exactly the eligible rows in this tab. A later match cannot join the confirmation.
+      const targets: ArchivedTarget[] = [];
+      for (const section of sections) {
+        for (const ws of section.rows) {
+          if ("lead" in ws || ws.archivedAt == null) continue;
+          const project = owner(ws);
+          if (
+            ws.projectLink &&
+            (!project || ws.projectLink.role !== "worker" || project.status === "sealed")
+          )
+            continue;
+          targets.push({
+            workspaceId: ws.id,
+            projectId: project?.id ?? null,
+            archivedAt: ws.archivedAt,
+          });
+        }
+      }
+      if (!targets.length) return;
+      return {
+        label: `Delete ${targets.length} match${targets.length === 1 ? "" : "es"}…`,
+        request: {
+          kind: "deleteMatches",
+          query: keyword,
+          projectName: scoped ? current?.name : undefined,
+          targets,
+        },
+      };
+    }
+    if (scoped && current && current.status !== "sealed" && local.length)
+      return {
+        label: `Delete all archived sessions in ${current.name}…`,
+        request: { kind: "purge", projectId: current.id },
+      };
+    if ((all || tab === "Chats") && chats.length)
+      return { label: "Delete all archived chats…", request: { kind: "purge", projectId: null } };
+  }
+  const deletion = deletionForView();
 
   function row(item: WorkspaceGroup | Workspace) {
     const isProject = "lead" in item;
@@ -65,9 +139,12 @@ function ArchiveContents({
     const project = isProject ? item.project : owner(item);
     const { id, name, archivedAt } = isProject ? item.project : item;
     const agents = ws?.agents ?? [];
+    const folder = !isProject && project?.root ? archivedFolderLabel(item, project) : null;
     const detail = isProject
       ? item.project.root || "No repo"
-      : (project?.name ?? (agents.map((a) => a.name).join(" + ") || "Chat"));
+      : [!scoped && project?.name, folder].filter(Boolean).join(" · ") ||
+        agents.map((a) => a.name).join(" + ") ||
+        "Chat";
     return (
       <div key={id} className="archive-row">
         <button
@@ -86,11 +163,20 @@ function ArchiveContents({
             )}
           </span>
           <span className="archive-info">
-            <span className="clip">{isProject ? <strong>{name}</strong> : name}</span>
-            <small>
-              <span className="clip">{detail}</span>
-              {archivedAt != null && ` · ${formatRelative(archivedAt, now)}`}
-            </small>
+            <span className="archive-title">
+              <span className="clip">{name}</span>
+              {archivedAt != null && <small>{formatRelative(archivedAt, now)}</small>}
+            </span>
+            {!isProject && scoped && !folder ? (
+              <SessionSummary ws={item}>
+                <small className="clip">{detail}</small>
+              </SessionSummary>
+            ) : (
+              <>
+                {!isProject && <SessionSummary ws={item} />}
+                <small className="clip">{detail}</small>
+              </>
+            )}
           </span>
         </button>
         {project?.status === "sealed" ? (
@@ -98,15 +184,29 @@ function ArchiveContents({
             Sealed
           </span>
         ) : (
-          <button
-            type="button"
-            className="btn-inline icon-btn"
-            aria-label={`Restore ${name}`}
-            title={`Restore ${name}`}
-            onClick={() => (isProject ? p.onRestoreProject?.(id) : p.onRestore(id))}
-          >
-            <Icon name="undo" />
-          </button>
+          <>
+            <button
+              type="button"
+              className="btn-inline icon-btn"
+              aria-label={`Restore ${name}`}
+              title={`Restore ${name}`}
+              onClick={() => (isProject ? p.onRestoreProject?.(id) : p.onRestore(id))}
+            >
+              <Icon name="undo" />
+            </button>
+            {!isProject && (
+              <button
+                type="button"
+                className="btn-inline icon-btn"
+                aria-label={`Delete archived ${name}`}
+                title={`Delete archived ${name}`}
+                data-leave-shelf
+                onClick={() => onRequestDelete(id)}
+              >
+                <Icon name="trash" />
+              </button>
+            )}
+          </>
         )}
       </div>
     );
@@ -120,10 +220,12 @@ function ArchiveContents({
           e.currentTarget.closest("section")?.hidePopover();
       }}
     >
-      <label className="archive-filter">
+      <div className="archive-filter">
         <Icon name="search" />
         <input
-          type="search"
+          ref={input}
+          type="text"
+          role="searchbox"
           aria-label="Filter archive"
           placeholder="Filter archive…"
           autoComplete="off"
@@ -131,7 +233,20 @@ function ArchiveContents({
           value={query}
           onChange={(e) => setQuery(e.target.value)}
         />
-      </label>
+        <button
+          type="button"
+          className="btn-inline icon-btn"
+          aria-label={query ? "Clear filter" : "Close archived"}
+          title={query ? "Clear filter" : "Close archived"}
+          onClick={(event) => {
+            if (!query) return event.currentTarget.closest("section")?.hidePopover();
+            setQuery("");
+            input.current?.focus();
+          }}
+        >
+          <Icon name="close" />
+        </button>
+      </div>
       <SegmentedControl
         className="archive-tabs"
         label="Archive type"
@@ -142,28 +257,30 @@ function ArchiveContents({
       <div key={tab} className="archive-entries">
         {sections.map((section) => (
           <div key={section.tab}>
-            <h3>
-              {section.title} ({section.rows.length})
-              {section.tab === "Sessions" && recent && (
-                <button type="button" onClick={() => setTab("Sessions")}>
-                  See all {sessions.length}
-                </button>
-              )}
-            </h3>
+            {all && (
+              <h3>
+                {section.title} ({section.rows.length})
+                {section.tab === "Sessions" && recent && (
+                  <button type="button" onClick={() => setTab("Sessions")}>
+                    See all {sessions.length}
+                  </button>
+                )}
+              </h3>
+            )}
             {section.rows.map(row)}
           </div>
         ))}
         {!sections.length && <p>No matches</p>}
       </div>
-      {chats.length > 0 && (all || tab === "Chats") && (
+      {deletion && (
         <button
           type="button"
           className="btn-inline btn-quiet"
           data-leave-shelf
-          title="Delete the archived workspaces that belong to no project"
-          onClick={() => p.onPurgeArchived(null)}
+          title={deletion.label}
+          onClick={() => p.onPurgeArchived(deletion.request)}
         >
-          Clear archived chats
+          <span className="clip">{deletion.label}</span>
         </button>
       )}
     </div>
@@ -176,6 +293,8 @@ export default memo(
   ArchiveContents,
   (a, b) =>
     a.now === b.now &&
+    a.current === b.current &&
+    a.onRequestDelete === b.onRequestDelete &&
     a.p.onPeek === b.p.onPeek &&
     a.p.onRestore === b.p.onRestore &&
     a.p.onRestoreProject === b.p.onRestoreProject &&

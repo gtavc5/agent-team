@@ -4,7 +4,6 @@ import type { Root, ElementContent } from "hast";
 import { parseQueryClauses, parseSearchQuery } from "../../../shared/search-query";
 import type { SearchHit } from "../domain/client";
 import { formatRelative } from "../ui/format";
-import { usePaletteT, type PaletteMessageKey } from "../ui/i18n/palette";
 import { memo, useEffect, useState } from "react";
 import Markdown from "react-markdown";
 import { prepareSource } from "../chat/mdSource";
@@ -71,19 +70,6 @@ function HighlightedText({ text, needle }: { text: string; needle: string }) {
   return <HighlightedRange text={text} start={at} end={at + clean.length} />;
 }
 
-const labelKeys = {
-  file: "kindFile",
-  code: "kindCode",
-  note: "kindNote",
-  board: "kindBoard",
-  said: "kindSaid",
-  aside: "kindAside",
-  subagent: "kindSubagent",
-  tool_call: "kindToolCall",
-  thinking: "kindThinking",
-  tool_output: "kindToolOutput",
-} as const satisfies Record<string, PaletteMessageKey>;
-
 export default function Hit({
   hit,
   term,
@@ -93,7 +79,6 @@ export default function Hit({
   term: string;
   scoped: boolean;
 }) {
-  const tr = usePaletteT();
   const { kind = "said", path, line, workspaceName, snippet, timestamp } = hit;
   const location = path && `${path}${line ? `:${line}` : ""}`;
   const title = location || hit.targetId || workspaceName;
@@ -121,13 +106,9 @@ export default function Hit({
 
   return (
     <>
-      {agent ? (
+      {agent && (
         <span className="palette-author">
           <AgentAvatar agent={agent} size={22} inline />
-        </span>
-      ) : (
-        <span className="palette-type" data-kind={kind}>
-          {tr(labelKeys[kind])}
         </span>
       )}
       <div className="palette-main">
@@ -174,9 +155,9 @@ export default function Hit({
           </div>
         )}
       </div>
-      <span className="tnum">
-        {location || hit.targetId ? tr("openAction") : timestamp > 0 && formatRelative(timestamp)}
-      </span>
+      {!location && !hit.targetId && timestamp > 0 && (
+        <span className="tnum">{formatRelative(timestamp)}</span>
+      )}
     </>
   );
 }

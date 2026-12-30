@@ -84,10 +84,6 @@ export class WsClientHub {
     }
   }
 
-  broadcastMessageRemoved(workspaceId: string, messageId: string, queued?: boolean): void {
-    this.broadcastUI({ type: "message_removed", workspaceId, messageId, queued });
-  }
-
   broadcastAgentUpdated(workspaceId: string, agent: AgentRuntimeInfo): void {
     this.broadcastUI({ type: "agent_updated", workspaceId, agent });
   }

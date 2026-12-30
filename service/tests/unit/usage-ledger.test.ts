@@ -3,7 +3,6 @@ import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { testDirectory } from "./helpers/temp-directory";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { piUsage } from "../../src/session/usage-observation";
 import {
   queryUsage,
   readUsage,
@@ -38,19 +37,6 @@ describe("durable usage", () => {
     });
     expect(queryUsage(dir)).toEqual([fact]);
     expect(queryUsage(dir)).toEqual([fact]);
-  });
-  it("does not count an aborted Pi placeholder as a native inference", () => {
-    expect(
-      piUsage(
-        "session",
-        {
-          role: "assistant",
-          stopReason: "aborted",
-          usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-        },
-        "entry",
-      ),
-    ).toBeNull();
   });
   it("preserves all tokens despite invalid pricing and deduplicates on reopen", () => {
     writePricing(dir, { schedules: 1 });

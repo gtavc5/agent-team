@@ -78,7 +78,11 @@ export function QuotaPanel({
     return () => clearInterval(timer);
   }, [open]);
   const time = Math.max(now, clock);
+  const refreshing = connected && quota.refreshing;
   const labels = quotaRowLabels(quota.rows);
+  const hasMonthly = quota.rows.some((row) =>
+    row.windows.some((w) => windowLabel(w.label) === "Monthly"),
+  );
   const rows = quota.rows.map((row, i) => {
     const available = row.availability === "available";
     const statusOnly = row.provider === GOOGLE_AI_ULTRA && !row.windows.length;
@@ -173,10 +177,11 @@ export function QuotaPanel({
             type="button"
             disabled={!connected || quota.refreshing}
             onClick={() => refresh(true)}
+            aria-busy={refreshing}
             aria-label={quota.refreshing ? tr("refreshing") : tr("refreshQuota")}
             title={tr("refreshQuota")}
           >
-            <Icon name="refresh" />
+            <Icon name="refresh" className={refreshing ? "action-spinning" : undefined} />
           </button>
         )
       }
@@ -189,7 +194,7 @@ export function QuotaPanel({
             <tr>
               <th aria-label={tr("quotaProviderHeader")} />
               <th scope="col">5H</th>
-              <th scope="col">7D</th>
+              <th scope="col">{hasMonthly ? "Period" : "7D"}</th>
             </tr>
           </thead>
           {rows.map(({ row, key, label, icon, status, available }) => {
@@ -214,6 +219,8 @@ export function QuotaPanel({
                             <abbr className="quota-period" title={tr("quotaDetailMonthly")}>
                               1M
                             </abbr>
+                          ) : hasMonthly ? (
+                            <span className="quota-period">7D</span>
                           ) : undefined
                         }
                       />

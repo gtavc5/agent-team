@@ -9,47 +9,70 @@ import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
 
-const SAFE_REMOTE_PATH = /^(?:~\/|\/)[A-Za-z0-9._/@+-]+$/;
-
 const windows = process.platform === "win32";
-function defaultChromeUserDataDir(channel = "stable") {
-  const home = os.homedir();
-  const names =
-    windows || process.platform === "darwin"
-      ? {
-          stable: "Chrome",
-          beta: "Chrome Beta",
-          dev: "Chrome Dev",
-          canary: windows ? "Chrome SxS" : "Chrome Canary",
-        }
-      : {
-          stable: "google-chrome",
-          beta: "google-chrome-beta",
-          dev: "google-chrome-unstable",
-          canary: "google-chrome-canary",
-        };
-  if (!Object.hasOwn(names, channel)) throw new Error(`Unsupported Chrome channel: ${channel}`);
-  const folder = names[channel];
-  if (windows) {
-    const local = process.env.LOCALAPPDATA || path.join(home, "AppData", "Local");
-    return path.join(local, "Google", folder, "User Data");
-  }
-  return process.platform === "darwin"
-    ? path.join(home, "Library", "Application Support", "Google", folder)
-    : path.join(home, ".config", folder);
+const channels = ["stable", "beta", "dev", "canary"];
+const browserNames = { chrome: "Google Chrome", edge: "Microsoft Edge" };
+const inspect = (browser) => `${browser}://inspect/#remote-debugging`;
+const enableDebugging = (browser) =>
+  `Enable remote debugging at ${browser ? inspect(browser) : `${inspect("chrome")} or ${inspect("edge")}`}.`;
+
+export function browserTargets(platform, home, env) {
+  const layout = {
+    win32: {
+      chrome: ["Chrome", "Chrome Beta", "Chrome Dev", "Chrome SxS"],
+      edge: ["Edge", "Edge Beta", "Edge Dev", "Edge SxS"],
+    },
+    darwin: {
+      chrome: ["Chrome", "Chrome Beta", "Chrome Dev", "Chrome Canary"],
+      edge: [
+        "Microsoft Edge",
+        "Microsoft Edge Beta",
+        "Microsoft Edge Dev",
+        "Microsoft Edge Canary",
+      ],
+    },
+    linux: {
+      chrome: [
+        "google-chrome",
+        "google-chrome-beta",
+        "google-chrome-unstable",
+        "google-chrome-canary",
+      ],
+      edge: ["microsoft-edge", "microsoft-edge-beta", "microsoft-edge-dev"],
+    },
+  }[platform];
+  if (!layout) return [];
+  return Object.entries(layout).flatMap(([browser, folders]) =>
+    folders.map((folder, i) => {
+      const userDataDir =
+        platform === "win32"
+          ? path.win32.join(
+              env.LOCALAPPDATA || path.win32.join(home, "AppData", "Local"),
+              browser === "chrome" ? "Google" : "Microsoft",
+              folder,
+              "User Data",
+            )
+          : platform === "darwin"
+            ? path.posix.join(
+                home,
+                "Library",
+                "Application Support",
+                ...(browser === "chrome" ? ["Google", folder] : [folder]),
+              )
+            : path.posix.join(
+                (browser === "chrome" && env.CHROME_CONFIG_HOME) ||
+                  env.XDG_CONFIG_HOME ||
+                  path.posix.join(home, ".config"),
+                folder,
+              );
+      return { browser, channel: channels[i], userDataDir };
+    }),
+  );
 }
 
 function readDevToolsActivePort(userDataDir) {
   const filePath = path.join(userDataDir, "DevToolsActivePort");
-  let raw;
-  try {
-    raw = fs.readFileSync(filePath, "utf-8");
-  } catch (err) {
-    throw new Error(
-      `Could not read ${filePath}. Open Chrome and enable remote debugging at chrome://inspect/#remote-debugging.`,
-      { cause: err },
-    );
-  }
+  const raw = fs.readFileSync(filePath, "utf-8");
   const lines = raw
     .split(/\r?\n/)
     .map((line) => line.trim())
@@ -60,7 +83,7 @@ function readDevToolsActivePort(userDataDir) {
   const port = Number(lines[0]);
   const wsPath = lines[1];
   if (
-    !Number.isInteger(port) ||
+    !/^\d+$/.test(lines[0]) ||
     port <= 0 ||
     port > 65535 ||
     !/^\/[a-zA-Z0-9/._-]+$/.test(wsPath)
@@ -85,7 +108,7 @@ function allowed(req) {
   );
 }
 
-function probeChromeTcp(port, timeoutMs = 1_000) {
+function probeDevToolsTcp(port) {
   return new Promise((resolve) => {
     const socket = net.connect({ host: "127.0.0.1", port });
     let settled = false;
@@ -95,10 +118,74 @@ function probeChromeTcp(port, timeoutMs = 1_000) {
       socket.destroy();
       resolve(ok);
     };
-    socket.setTimeout(timeoutMs, () => finish(false));
+    socket.setTimeout(1_000, () => finish(false));
     socket.once("connect", () => finish(true));
     socket.once("error", () => finish(false));
   });
+}
+
+async function activeDevToolsPort(userDataDir) {
+  try {
+    const { port } = readDevToolsActivePort(userDataDir);
+    if (await probeDevToolsTcp(port)) return port;
+  } catch {
+    // A missing or malformed endpoint is not a browser candidate.
+  }
+}
+
+function targetLabel({ browser, channel, userDataDir, port }) {
+  return `${browser ? browserNames[browser] : "Browser"}${channel ? ` (${channel})` : ""}: ${userDataDir}${port ? ` (127.0.0.1:${port})` : ""}`;
+}
+
+async function resolveBrowserTarget(args, installed) {
+  const { browser, channel, userDataDir } = args;
+  const targets = browserTargets(process.platform, os.homedir(), process.env);
+  function fixedDir(dir, name) {
+    const resolved = path.resolve(dir);
+    const known = targets.find((target) => !path.relative(resolved, target.userDataDir));
+    return { userDataDir: resolved, browser: name ?? known?.browser };
+  }
+  if (userDataDir) {
+    if (channel) throw new Error("--channel cannot be combined with --user-data-dir");
+    return fixedDir(userDataDir, browser);
+  }
+  if (browser) {
+    const target = targets.find(
+      (row) => row.browser === browser && row.channel === (channel ?? "stable"),
+    );
+    if (target) return target;
+    throw new Error(
+      `${browserNames[browser]} ${channel ?? "stable"} has no default User Data directory on ${process.platform}. Pass --user-data-dir <dir>.`,
+    );
+  }
+  if (installed.userDataDir) {
+    if (channel)
+      throw new Error(
+        "--channel cannot override the installed browser on its own. Pass --browser chrome|edge as well.",
+      );
+    return fixedDir(installed.userDataDir, installed.browser);
+  }
+  const results = await Promise.all(
+    targets
+      .filter((target) => !channel || target.channel === channel)
+      .map(async (target) => {
+        const port = await activeDevToolsPort(target.userDataDir);
+        return port ? { ...target, port } : null;
+      }),
+  );
+  const active = results.filter(Boolean);
+  if (!active.length) {
+    throw new Error(
+      `No active Chrome or Edge DevTools endpoint${channel ? ` for ${channel}` : ""}. ${enableDebugging()} Or pass --browser chrome|edge or --user-data-dir <dir>.`,
+    );
+  }
+  if (active.length > 1) {
+    throw new Error(
+      `Multiple active browsers:\n${active.map((target) => `  ${targetLabel(target)}`).join("\n")}\nPass --browser, --channel, or --user-data-dir to select one.`,
+    );
+  }
+  console.log(`[browser-bridge] Auto-selected ${targetLabel(active[0])}`);
+  return active[0];
 }
 
 function webUrl(url) {
@@ -157,7 +244,199 @@ function pageText(maxChars, links) {
   };
 }
 
-function backgroundChrome(userDataDir) {
+const pageCall = (fn, ...args) => `(${fn})(...${JSON.stringify(args)})`;
+
+function selectorArg(value) {
+  if (typeof value !== "string" || !value.trim()) throw new Error("Missing CSS selector");
+  return value;
+}
+
+// These functions are serialized into the attached page. Keep their DOM
+// dependencies local and pass selectors and data as values, not source code.
+function snapshotPage(selector, maxElements) {
+  const root = selector === null ? document : document.querySelector(selector);
+  if (!root) throw new Error("Snapshot selector did not match");
+  const controls =
+    'a[href], button, input:not([type="hidden"]), select, textarea, summary, [role], [tabindex], [contenteditable]:not([contenteditable="false"])';
+  function css(el) {
+    const parts = [];
+    for (let node = el; node; node = node.parentElement) {
+      if (node.id) {
+        const id = `#${CSS.escape(node.id)}`;
+        const matches = document.querySelectorAll(id);
+        if (matches.length === 1 && matches[0] === node) {
+          parts.unshift(id);
+          break;
+        }
+      }
+      const tag = CSS.escape(node.localName);
+      const index = node.parentElement
+        ? Array.from(node.parentElement.children).indexOf(node) + 1
+        : 0;
+      parts.unshift(index ? `${tag}:nth-child(${index})` : tag);
+    }
+    return parts.join(" > ");
+  }
+  const short = (value) => value?.trim().slice(0, 500);
+  const elements = [];
+  const candidates = root.matches?.(controls)
+    ? [root, ...root.querySelectorAll(controls)]
+    : root.querySelectorAll(controls);
+  for (const el of candidates) {
+    if (!el.getClientRects().length || getComputedStyle(el).visibility !== "visible") continue;
+    const label =
+      Array.from(el.labels ?? [])
+        .map((node) => node.innerText)
+        .join(" ") ||
+      (el.getAttribute("aria-labelledby") ?? "")
+        .split(/\s+/)
+        .map((id) => document.getElementById(id)?.innerText)
+        .join(" ");
+    elements.push({
+      selector: css(el),
+      tag: el.localName,
+      role: short(el.getAttribute("role")),
+      type: short(el.getAttribute("type") ?? (typeof el.type === "string" ? el.type : null)),
+      name: short(el.getAttribute("name")),
+      label: short(label),
+      placeholder: short(el.getAttribute("placeholder")),
+      ariaLabel: short(el.getAttribute("aria-label")),
+      text: short(el.innerText ?? el.textContent),
+      value:
+        typeof el.value === "string" && !["password", "file"].includes(el.type)
+          ? el.value.slice(0, 500)
+          : undefined,
+      checked:
+        typeof el.checked === "boolean"
+          ? el.checked
+          : (el.getAttribute("aria-checked") ?? undefined),
+      disabled: el.matches(":disabled") || !!el.closest('[inert], [aria-disabled="true"]'),
+    });
+    if (elements.length >= maxElements) break;
+  }
+  return { url: location.href, title: document.title, elements };
+}
+
+function actOnElement(op, selector, value, deadline) {
+  if (Date.now() >= deadline) return false;
+  const matches = document.querySelectorAll(selector);
+  if (!matches.length) return false;
+  if (matches.length > 1) throw new Error("CSS selector matches more than one element");
+  const el = matches[0];
+  if (
+    !el.getClientRects().length ||
+    getComputedStyle(el).visibility !== "visible" ||
+    el.matches(":disabled") ||
+    el.closest('[inert], [aria-disabled="true"]')
+  )
+    return false;
+
+  const textInput =
+    el instanceof HTMLTextAreaElement ||
+    (el instanceof HTMLInputElement &&
+      [
+        "text",
+        "search",
+        "tel",
+        "url",
+        "email",
+        "password",
+        "number",
+        "date",
+        "datetime-local",
+        "month",
+        "week",
+        "time",
+      ].includes(el.type));
+  if (op === "fill" || op === "type") {
+    if (!textInput && !el.isContentEditable)
+      throw new Error("Expected a text input, textarea or contenteditable element");
+    if (el.readOnly) return false;
+  }
+  if (op === "select" && !(el instanceof HTMLSelectElement))
+    throw new Error("Expected a select element");
+
+  el.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" });
+  el.focus();
+  if (!el.isConnected) throw new Error("Element changed during focus; inspect the page again");
+  if (op === "click") {
+    if (typeof el.click === "function") el.click();
+    else
+      el.dispatchEvent(
+        new MouseEvent("click", { bubbles: true, cancelable: true, composed: true }),
+      );
+    return true;
+  }
+  if (document.activeElement !== el) throw new Error("Element did not receive focus");
+  if (op === "type" || op === "press") return true;
+
+  if (op === "select") {
+    const option = Array.from(el.options).find(
+      (option) => option.value === value && !option.matches(":disabled"),
+    );
+    if (!option) throw new Error("No enabled option matches the supplied value");
+    Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "selectedIndex").set.call(
+      el,
+      option.index,
+    );
+  } else if (el.isContentEditable) {
+    el.textContent = value;
+  } else {
+    const proto =
+      el instanceof HTMLTextAreaElement
+        ? HTMLTextAreaElement.prototype
+        : HTMLInputElement.prototype;
+    Object.getOwnPropertyDescriptor(proto, "value").set.call(el, value);
+  }
+  el.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+  el.dispatchEvent(new Event("change", { bubbles: true }));
+  return true;
+}
+
+function keyParams(key) {
+  const named = {
+    Backspace: 8,
+    Tab: 9,
+    Enter: 13,
+    Escape: 27,
+    Space: 32,
+    PageUp: 33,
+    PageDown: 34,
+    End: 35,
+    Home: 36,
+    ArrowLeft: 37,
+    ArrowUp: 38,
+    ArrowRight: 39,
+    ArrowDown: 40,
+    Delete: 46,
+  };
+  if (Object.hasOwn(named, key)) {
+    return {
+      key: key === "Space" ? " " : key,
+      code: key,
+      windowsVirtualKeyCode: named[key],
+      ...(key === "Enter" ? { text: "\r" } : key === "Space" ? { text: " " } : {}),
+    };
+  }
+  if (typeof key === "string" && /^[0-9a-z]$/i.test(key)) {
+    const upper = key.toUpperCase();
+    return {
+      key,
+      code: (/^\d$/.test(key) ? "Digit" : "Key") + upper,
+      windowsVirtualKeyCode: upper.charCodeAt(0),
+      text: key,
+    };
+  }
+  throw new Error(
+    "Unsupported key: use a named key (e.g. Enter, Tab, Escape) or a letter or digit",
+  );
+}
+
+const actions = ["bg.click", "bg.fill", "bg.type", "bg.press", "bg.select"];
+const pageUnavailable =
+  /No page document|context was destroyed|Cannot find context|Cannot find object|Inspected target navigated/i;
+
+function backgroundBrowser(userDataDir) {
   let state = "waiting_for_chrome",
     deniedEndpoint,
     ws,
@@ -180,7 +459,7 @@ function backgroundChrome(userDataDir) {
         state = "approval_denied";
         return;
       }
-      if (!(await probeChromeTcp(port)) || stopped) {
+      if (!(await probeDevToolsTcp(port)) || stopped) {
         state = "waiting_for_chrome";
         return;
       }
@@ -202,7 +481,7 @@ function backgroundChrome(userDataDir) {
         ws = undefined;
         if (state !== "connected") deniedEndpoint = url;
         state = state === "connected" ? "waiting_for_chrome" : "approval_denied";
-        for (const request of pending.values()) request.reject(new Error("Chrome disconnected"));
+        for (const request of pending.values()) request.reject(new Error("Browser disconnected"));
         sessions.clear();
         ownedTargets.clear();
       };
@@ -214,11 +493,11 @@ function backgroundChrome(userDataDir) {
   }
 
   function send(method, params = {}, sessionId, timeout = 15000) {
-    if (ws?.readyState !== WebSocket.OPEN) return Promise.reject(new Error("Chrome disconnected"));
+    if (ws?.readyState !== WebSocket.OPEN) return Promise.reject(new Error("Browser disconnected"));
     const id = ++sequence;
     const request = Promise.withResolvers();
     const timer = setTimeout(
-      () => request.reject(new Error(`Chrome timed out: ${method}`)),
+      () => request.reject(new Error(`Browser timed out: ${method}`)),
       timeout,
     );
     pending.set(id, request);
@@ -231,7 +510,7 @@ function backgroundChrome(userDataDir) {
 
   // Share one attachment across overlapping operations. A wait may depend on a
   // concurrent evaluation on this very page, so never queue it behind that wait.
-  async function withPage(targetId, run) {
+  async function withPage(targetId, run, action = false) {
     let entry = sessions.get(targetId);
     if (!entry) {
       entry = {
@@ -254,7 +533,11 @@ function backgroundChrome(userDataDir) {
     let sid;
     try {
       sid = await entry.ready;
-      return await run(sid);
+      if (!action) return await run(sid);
+      // Keep compound page interactions together, including against a bridge-issued navigation.
+      const running = (entry.action ?? Promise.resolve()).catch(() => {}).then(() => run(sid));
+      entry.action = running;
+      return await running;
     } finally {
       if (--entry.count === 0 && sessions.get(targetId) === entry) {
         sessions.delete(targetId);
@@ -266,35 +549,106 @@ function backgroundChrome(userDataDir) {
     }
   }
 
-  async function evaluate(sid, expression, timeout) {
-    // Bind execution to this document. A navigation between validation and
-    // evaluation must not run the expression in a privileged replacement page.
+  async function webDocument(sid, timeout, bind = false) {
+    const protocol = "/^https?:$/.test(location.protocol)";
     const { result: doc, exceptionDetails: failure } = await send(
       "Runtime.evaluate",
-      { expression: "/^https?:$/.test(location.protocol) ? document : null" },
-      sid,
-    );
-    if (failure || !doc.objectId) throw new Error("No page document");
-    const { result, exceptionDetails } = await send(
-      "Runtime.callFunctionOn",
-      {
-        objectId: doc.objectId,
-        functionDeclaration:
-          'function(){if(!/^https?:$/.test(this.location.protocol)) throw Error("Expected HTTP(S) page");return (0,eval)(' +
-          JSON.stringify(expression) +
-          ")}",
-        awaitPromise: true,
-        returnByValue: true,
-      },
+      { expression: bind ? `${protocol} ? document : null` : protocol, returnByValue: !bind },
       sid,
       timeout,
     );
-    if (exceptionDetails)
-      throw new Error(exceptionDetails.exception?.description ?? exceptionDetails.text);
-    return result.value ?? null;
+    if (failure || !(bind ? doc.objectId : doc.value === true)) throw new Error("No page document");
+    return doc.objectId;
   }
 
-  async function rpc(op, p) {
+  async function evaluate(sid, expression, timeout) {
+    // Bind execution to this document. A navigation between validation and
+    // evaluation must not run the expression in a privileged replacement page.
+    const objectId = await webDocument(sid, Math.min(timeout, 15000), true);
+    try {
+      const { result, exceptionDetails } = await send(
+        "Runtime.callFunctionOn",
+        {
+          objectId,
+          functionDeclaration:
+            'function(){if(!/^https?:$/.test(this.location.protocol)) throw Error("Expected HTTP(S) page");return (0,eval)(' +
+            JSON.stringify(expression) +
+            ")}",
+          awaitPromise: true,
+          returnByValue: true,
+        },
+        sid,
+        timeout,
+      );
+      if (exceptionDetails)
+        throw new Error(exceptionDetails.exception?.description ?? exceptionDetails.text);
+      return result.value ?? null;
+    } finally {
+      // A polling action can reuse this session for thousands of document checks.
+      void send("Runtime.releaseObject", { objectId }, sid).catch(() => {});
+    }
+  }
+
+  async function act(sid, op, p, checkConnection) {
+    const press = op === "press" ? keyParams(p.key) : undefined;
+    if (["fill", "type", "select"].includes(op) && typeof p.value !== "string")
+      throw new Error("Expected a string value");
+    if (press && p.selector === undefined) await webDocument(sid);
+    else {
+      const selector = selectorArg(p.selector);
+      const timeout = number(p.timeoutMs ?? 15000, 1, 300000);
+      const deadline = Date.now() + timeout;
+      const expression = pageCall(actOnElement, op, selector, p.value, deadline);
+      let ready;
+      do {
+        checkConnection();
+        try {
+          // Give the document check and reply time to arrive even at the selector deadline.
+          ready = await evaluate(sid, expression, Math.max(1000, deadline - Date.now()));
+        } catch (error) {
+          if (!error.message.startsWith("Browser timed out:")) throw error;
+          // A browser command may already have run when its reply times out.
+          throw new Error(`Action outcome unknown for ${selector}: ${error.message}`);
+        }
+        if (!ready) await sleep(Math.min(100, Math.max(0, deadline - Date.now())));
+      } while (!ready && Date.now() < deadline);
+      if (!ready) throw new Error(`Timed out waiting for actionable element: ${selector}`);
+    }
+    checkConnection();
+    if (op === "type") await send("Input.insertText", { text: p.value }, sid);
+    if (press) {
+      const { text, ...key } = press;
+      await send("Input.dispatchKeyEvent", { type: "keyDown", ...key, text }, sid);
+      await send("Input.dispatchKeyEvent", { type: "keyUp", ...key }, sid);
+    }
+    return { ok: true };
+  }
+
+  async function screenshot(sid, fullPage) {
+    await webDocument(sid);
+    let clip;
+    if (fullPage) {
+      const {
+        cssContentSize: { width, height },
+      } = await send("Page.getLayoutMetrics", {}, sid);
+      clip = { x: 0, y: 0, width, height, scale: 1 };
+      await webDocument(sid);
+    }
+    const { data: base64 } = await send(
+      "Page.captureScreenshot",
+      {
+        format: "png",
+        ...(clip && { clip, captureBeyondViewport: true }),
+      },
+      sid,
+      60000,
+    );
+    const bytes = Buffer.byteLength(base64, "base64");
+    if (bytes > 24 * 1024 * 1024) throw new Error("PNG exceeds 24 MiB; try a viewport screenshot");
+    return { base64, bytes, format: "png" };
+  }
+
+  async function rpc(op, p, disconnected) {
     if (
       ![
         "bg.targets",
@@ -305,6 +659,10 @@ function backgroundChrome(userDataDir) {
         "bg.scroll",
         "bg.text",
         "bg.eval",
+        "bg.snapshot",
+        "bg.screenshot",
+        "bg.activate",
+        ...actions,
       ].includes(op)
     )
       throw new Error("Unsupported operation");
@@ -336,71 +694,87 @@ function backgroundChrome(userDataDir) {
       }
     }
     if (typeof targetId !== "string" || !targetId) throw new Error("Missing targetId");
-    function requireOwned() {
-      if (!ownedTargets.has(targetId)) throw new Error("Target is not owned by this bridge");
-    }
+    const { targetInfo } = await send("Target.getTargetInfo", { targetId });
+    if (targetInfo.type !== "page") throw new Error("Expected page target");
+    // A newly opened target may not have advertised its first URL yet. Wait
+    // still binds to a committed HTTP(S) document before querying it.
+    if (op !== "bg.wait" || targetInfo.url) webUrl(targetInfo.url);
     if (op === "bg.close") {
-      requireOwned();
       const result = await send("Target.closeTarget", { targetId });
       if (result.success) ownedTargets.delete(targetId);
       return result;
     }
-    if (op === "bg.navigate") requireOwned();
-    const { targetInfo } = await send("Target.getTargetInfo", { targetId });
-    if (targetInfo.type !== "page") throw new Error("Expected page target");
-    if (!(op === "bg.wait" && ownedTargets.has(targetId) && !targetInfo.url))
-      webUrl(targetInfo.url);
-    return withPage(targetId, async (sid) => {
-      if (op === "bg.navigate") {
-        requireOwned();
-        const result = await send("Page.navigate", { url: webUrl(p.url) }, sid, 60000);
-        if (result.errorText) throw new Error(result.errorText);
-        return { targetId };
-      }
-      if (op === "bg.eval") {
-        if (typeof p.expression !== "string" || !p.expression.trim())
-          throw new Error("Missing expression");
-        return evaluate(sid, p.expression, 120000);
-      }
-      const call = (fn, ...args) => `(${fn})(...${JSON.stringify(args)})`;
-      if (op === "bg.wait") {
-        if (typeof p.selector !== "string" || !p.selector) throw new Error("Missing selector");
-        const timeout = number(p.timeoutMs ?? 15000, 1, 300000);
-        // createTarget can report the destination before the first document commits.
-        const deadline = Date.now() + timeout;
-        while (Date.now() < deadline) {
-          const remaining = Math.max(1, deadline - Date.now());
-          try {
-            return await evaluate(
-              sid,
-              call(waitForSelector, p.selector, remaining),
-              remaining + 5000,
-            );
-          } catch (error) {
-            if (
-              !/No page document|context was destroyed|Cannot find context|Cannot find object|Inspected target navigated/i.test(
-                error.message,
-              )
-            )
-              throw error;
-            await sleep(100);
-          }
+    if (op === "bg.activate") {
+      await send("Target.activateTarget", { targetId });
+      return { targetId };
+    }
+    const action = actions.includes(op);
+    function checkConnection() {
+      if (disconnected()) throw new Error("Browser request disconnected");
+    }
+    return withPage(
+      targetId,
+      async (sid) => {
+        checkConnection();
+        if (action) return act(sid, op.slice(3), p, checkConnection);
+        if (op === "bg.screenshot") return screenshot(sid, p.fullPage === true);
+        if (op === "bg.snapshot")
+          return evaluate(
+            sid,
+            pageCall(
+              snapshotPage,
+              p.selector === undefined ? null : selectorArg(p.selector),
+              number(p.maxElements ?? 100, 1, 1000),
+            ),
+            15000,
+          );
+        if (op === "bg.navigate") {
+          await webDocument(sid);
+          checkConnection();
+          const result = await send("Page.navigate", { url: webUrl(p.url) }, sid, 60000);
+          if (result.errorText) throw new Error(result.errorText);
+          return { targetId };
         }
-        return { found: false };
-      }
-      if (op === "bg.scroll") {
-        const times = number(p.times ?? 1, 1, 100),
-          delay = number(p.delay ?? 500, 0, 10000);
-        const duration = times * Math.max(delay, 1000);
-        if (duration > 285000) throw new Error("Scroll duration exceeds the five-minute budget");
-        return evaluate(sid, call(scrollPage, times, delay), 15000 + duration);
-      }
-      return evaluate(
-        sid,
-        call(pageText, number(p.maxChars ?? 20000, 1, 200000), p.links === true),
-        15000,
-      );
-    });
+        if (op === "bg.eval") {
+          if (typeof p.expression !== "string" || !p.expression.trim())
+            throw new Error("Missing expression");
+          return evaluate(sid, p.expression, 120000);
+        }
+        if (op === "bg.wait") {
+          const selector = selectorArg(p.selector);
+          const timeout = number(p.timeoutMs ?? 15000, 1, 300000);
+          // createTarget can report the destination before the first document commits.
+          const deadline = Date.now() + timeout;
+          while (Date.now() < deadline) {
+            const remaining = Math.max(1, deadline - Date.now());
+            try {
+              return await evaluate(
+                sid,
+                pageCall(waitForSelector, selector, remaining),
+                remaining + 5000,
+              );
+            } catch (error) {
+              if (!pageUnavailable.test(error.message)) throw error;
+              await sleep(100);
+            }
+          }
+          return { found: false };
+        }
+        if (op === "bg.scroll") {
+          const times = number(p.times ?? 1, 1, 100),
+            delay = number(p.delay ?? 500, 0, 10000);
+          const duration = times * Math.max(delay, 1000);
+          if (duration > 285000) throw new Error("Scroll duration exceeds the five-minute budget");
+          return evaluate(sid, pageCall(scrollPage, times, delay), 15000 + duration);
+        }
+        return evaluate(
+          sid,
+          pageCall(pageText, number(p.maxChars ?? 20000, 1, 200000), p.links === true),
+          15000,
+        );
+      },
+      action || op === "bg.navigate" || op === "bg.screenshot",
+    );
   }
   let timer;
   return {
@@ -413,7 +787,7 @@ function backgroundChrome(userDataDir) {
     async close() {
       stopped = true;
       clearInterval(timer);
-      // Stop accepting work first. Chrome can create a tab before reporting its ID.
+      // Stop accepting work first. The browser can create a tab before reporting its ID.
       if (opening.size) await Promise.race([Promise.allSettled(opening), sleep(500)]);
       await Promise.allSettled(
         [...ownedTargets].map((targetId) =>
@@ -425,7 +799,7 @@ function backgroundChrome(userDataDir) {
   };
 }
 
-const EXTENSION_VERSION = "1.0.1";
+const EXTENSION_VERSION = "1.0.2";
 const HOST_NAME = "dev.yaat.tab_bridge";
 const PUBLIC_KEY =
   "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEArHDq2KxRhGFOg2bnNOMY4XU6nkrYlnmj61R98GNAvci/hs+2Zp3zMLTO6bYezZGZ+JsYAU79psrlDzvW+mE0ATI0i3wnoXnyofL/29j3U9vNjE5gisGiHPalvFG1mRHWgcUP5mHtJd4w6XhvbfCp1vqzkaF256LZZ5XyfYJTxvYC4qCIfgE+KHbwiONWgr+DoP2O6WMk896IEgS2OmJ91P/F3BLpaue2iQUfXGlXIr4rBs5FTR4Zth16vMMEznTqFswp9hSiIfV+fO/FnAJCbGIe5SwZ6kcCpF3RXWxcDKcPsPmKYSAxc1MkxGu6KhdbxPmO3GNdYN8N8ys7PN7iCQIDAQAB";
@@ -438,14 +812,14 @@ const app = "yaat-browser-bridge";
 const installDir = path.join(os.homedir(), ".local", "share", app);
 const stateDir = path.join(os.homedir(), ".local", "state", app);
 const localSocket = path.join(stateDir, "local.sock");
-// One native socket can outlive an install or Chrome channel change. Bind
-// requests to the data directory selected when Chrome launched this host.
+// One native socket can outlive a browser change. Bind requests to the data
+// directory selected when the browser launched this host.
 function profileId(dir) {
   return createHash("sha256").update(path.resolve(dir)).digest("hex");
 }
 const tabOps = ["tabs.ping", "tabs.list", "tabs.groups", "tabs.open", "tabs.close"];
 
-// Serialized into the unpacked extension. Keep all Chrome permissions here.
+// Serialized into the unpacked extension. Keep extension permissions here.
 function background(host) {
   const fields =
     "id windowId index title url active pinned audible discarded groupId lastAccessed".split(" ");
@@ -471,10 +845,9 @@ function background(host) {
         if (
           !Array.isArray(tabIds) ||
           !tabIds.length ||
-          tabIds.length > 200 ||
           !tabIds.every((id) => Number.isInteger(id) && id > 0)
         )
-          throw new Error("Expected 1–200 tab IDs");
+          throw new Error("Expected at least one positive integer tab ID");
         if (olderThanDays !== undefined && (!Number.isFinite(olderThanDays) || olderThanDays <= 0))
           throw new Error("Expected positive olderThanDays");
         const tabs = new Map((await chrome.tabs.query({})).map((t) => [t.id, t]));
@@ -483,8 +856,6 @@ function background(host) {
         for (const id of new Set(tabIds)) {
           const tab = tabs.get(id);
           if (!tab) skipped.push({ id, reason: "missing" });
-          else if (tab.active || tab.pinned)
-            skipped.push({ id, reason: tab.active ? "active" : "pinned" });
           else if (
             olderThanDays &&
             !(
@@ -518,7 +889,7 @@ function background(host) {
       delay = Math.min(delay * 2, 15000);
     });
   }
-  // Register a startup event so Chrome wakes the worker on the next launch.
+  // Register a startup event so the browser wakes the worker on the next launch.
   chrome.runtime.onStartup.addListener(() => {});
   connect();
 }
@@ -543,7 +914,7 @@ function serve(handler, token, profile) {
     if (profile && req.headers["x-yaat-profile"] !== profile) {
       res
         .writeHead(409)
-        .end(JSON.stringify({ error: "Tab extension belongs to another Chrome profile" }));
+        .end(JSON.stringify({ error: "Tab extension belongs to another browser profile" }));
       return;
     }
     const status = handler.status && req.method === "GET" && req.url === "/yaat/status";
@@ -560,7 +931,7 @@ function serve(handler, token, profile) {
           return;
         }
         const { op, params = {} } = await body(req);
-        const data = await handler.rpc(op, params);
+        const data = await handler.rpc(op, params, () => res.destroyed);
         res.end(JSON.stringify({ data }));
       } catch (err) {
         res.writeHead(400).end(JSON.stringify({ error: err.message }));
@@ -577,7 +948,9 @@ function privateDirectory(dir) {
   if (!windows) fs.chmodSync(dir, 0o700);
 }
 
-async function nativeHost(profile = profileId(defaultChromeUserDataDir())) {
+async function nativeHost(profile) {
+  if (windows) throw new Error("Native tab management requires macOS or Linux");
+  if (!/^[0-9a-f]{64}$/.test(profile)) throw new Error("--native-host requires a profile ID");
   privateDirectory(stateDir);
   if (fs.existsSync(localSocket)) {
     const check = spawnSync(process.execPath, ["--input-type=module", "-", localSocket], {
@@ -662,12 +1035,8 @@ async function tabsRpc(socketPath, profile, op, params) {
   return data;
 }
 
-export function createBridgeServer({
-  userDataDir = defaultChromeUserDataDir(),
-  token = "",
-  socketPath = localSocket,
-} = {}) {
-  const chrome = backgroundChrome(userDataDir);
+export function createBridgeServer({ userDataDir, browser, token = "", socketPath = localSocket }) {
+  const cdp = backgroundBrowser(userDataDir);
   const profile = profileId(userDataDir);
   const server = serve(
     {
@@ -686,17 +1055,17 @@ export function createBridgeServer({
             expectedVersion: EXTENSION_VERSION,
           };
         }
-        return { state: chrome.state(), tabs };
+        return { state: cdp.state(), browser, tabs };
       },
-      rpc(op, params) {
+      rpc(op, params, disconnected) {
         return tabOps.includes(op)
           ? tabsRpc(socketPath, profile, op, params)
-          : chrome.rpc(op, params);
+          : cdp.rpc(op, params, disconnected);
       },
     },
     token,
   );
-  server.once("listening", () => chrome.start());
+  server.once("listening", () => cdp.start());
   return {
     server,
     async listen(port = 0) {
@@ -707,7 +1076,7 @@ export function createBridgeServer({
     async close() {
       server.close();
       server.closeAllConnections();
-      await chrome.close();
+      await cdp.close();
     },
   };
 }
@@ -769,13 +1138,13 @@ function installLauncher() {
 
 function install(opts) {
   privateDirectory(installDir);
-  const { sshHost, remoteSocket, remotePort, sshArgs, userDataDir, port } = opts;
-  const config = { sshHost, remoteSocket, remotePort, sshArgs, userDataDir, port };
+  const { sshHost, remoteSocket, remotePort, sshArgs, userDataDir, browser, port } = opts;
+  const config = { sshHost, remoteSocket, remotePort, sshArgs, userDataDir, browser, port };
   write(installedScript, fs.readFileSync(import.meta.filename, "utf8"), 0o700);
   if (windows) {
     write(configFile, config);
     console.log(`Start: node "${installedScript}" --installed
-Enable chrome://inspect/#remote-debugging. Optional tab management requires macOS or Linux.`);
+${enableDebugging(browser)} Optional tab management requires macOS or Linux.`);
     return;
   }
   const extension = path.join(installDir, "extension");
@@ -818,8 +1187,8 @@ exec "$NODE_BIN" ${quote(installedScript)} ${args}
     if (previous.userDataDir !== userDataDir) removeManifest(previous.userDataDir);
   }
   console.log(`Start: ${link ? app : quote(start)}
-Chrome: enable chrome://inspect/#remote-debugging and approve the prompt.
-Optional tabs: chrome://extensions → Developer mode → Load unpacked (${extension}) or Reload.`);
+${enableDebugging(browser)} Approve the browser prompt.
+Optional tabs: ${browser ? `${browser}://extensions` : "chrome://extensions or edge://extensions"} → Developer mode → Load unpacked (${extension}) or Reload.`);
 }
 
 function uninstall() {
@@ -839,14 +1208,14 @@ function removeManifest(userDataDir) {
     fs.unlinkSync(manifest);
 }
 
-function shellQuoteRemotePath(remotePath) {
-  if (!SAFE_REMOTE_PATH.test(remotePath) || remotePath.includes("..")) {
-    throw new Error(`Unsafe remote socket path: ${remotePath}`);
-  }
-  if (remotePath.startsWith("~/")) {
-    return `"$HOME/${remotePath.slice(2)}"`;
-  }
-  return `'${remotePath}'`;
+export function shellQuoteRemotePath(remotePath) {
+  if (
+    typeof remotePath !== "string" ||
+    !(remotePath.startsWith("/") || remotePath.startsWith("~/")) ||
+    /\p{Cc}/u.test(remotePath)
+  )
+    throw new Error("Expected an absolute or ~/ remote socket path without control characters");
+  return remotePath.startsWith("~/") ? '"$HOME/"' + quote(remotePath.slice(2)) : quote(remotePath);
 }
 
 // Run on the YAAT machine via SSH stdin. A refused connection to the same
@@ -885,13 +1254,14 @@ async function remoteCleanSocket(sshHost, sshArgs, remoteSocket, signal) {
 }
 
 async function resolveRemoteSocketPath(sshHost, sshArgs, remoteSocket, signal) {
-  const home = (await sshCommand([...sshArgs, sshHost, 'printf "%s" "$HOME"'], "", signal)).trim();
+  const home = await sshCommand([...sshArgs, sshHost, 'printf "%s" "$HOME"'], "", signal);
   if (!home.startsWith("/")) {
     throw new Error(
       `Could not resolve remote $HOME on ${sshHost}; pass an absolute --remote-socket path instead.`,
     );
   }
-  return path.posix.join(home, remoteSocket.slice(2));
+  // Preserve path components: normalizing .. can change a path through symlinks.
+  return `${home}/${remoteSocket.slice(2)}`;
 }
 
 function parsePort(raw, flag, min = 1) {
@@ -906,8 +1276,11 @@ function parseArgs(argv) {
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     const next = () => {
-      if (i + 1 >= argv.length) throw new Error(`Missing value for ${arg}`);
-      return argv[++i];
+      const value = argv[++i];
+      if (!value || (arg !== "--ssh-arg" && value.startsWith("-"))) {
+        throw new Error(`Missing value for ${arg}`);
+      }
+      return value;
     };
     switch (arg) {
       case "--install":
@@ -917,7 +1290,7 @@ function parseArgs(argv) {
         opts.noStart = true;
         break;
       case "--installed":
-        Object.assign(opts, JSON.parse(fs.readFileSync(configFile, "utf8")));
+        opts.installed = true;
         break;
       case "-h":
       case "--help":
@@ -926,8 +1299,16 @@ function parseArgs(argv) {
       case "--port":
         opts.port = parsePort(next(), "--port", 0);
         break;
+      case "--browser":
+        opts.browser = next();
+        if (!Object.hasOwn(browserNames, opts.browser)) {
+          throw new Error(`Unknown browser: ${opts.browser}. Choose chrome or edge.`);
+        }
+        break;
       case "--channel":
         opts.channel = next();
+        if (!channels.includes(opts.channel))
+          throw new Error(`Unknown channel: ${opts.channel}. Choose ${channels.join(" | ")}.`);
         break;
       case "--user-data-dir":
         opts.userDataDir = next();
@@ -954,7 +1335,8 @@ function parseArgs(argv) {
 function printHelp() {
   console.log(`Usage: node browser-bridge.mjs [options]
 
-Expose local Chrome (chrome://inspect/#remote-debugging) to a remote YAAT host.
+Expose local Google Chrome or Microsoft Edge to a remote YAAT host.
+${enableDebugging()}
 
 Options:
   --install [--no-start]   Install the foreground launcher and optional tab extension
@@ -963,8 +1345,10 @@ Options:
   --remote-socket <path>   Remote Unix socket path for ssh -R (recommended on multi-user Linux)
   --remote-port <port>     Remote loopback TCP port for ssh -R (set YAAT_BROWSER_TOKEN)
   --port <port>            Local bridge port on 127.0.0.1 (default: 0 with --ssh, 19222 standalone)
-  --channel <name>         Chrome channel: stable | beta | dev | canary (default: stable)
-  --user-data-dir <dir>    Override Chrome User Data directory
+  --browser <chrome|edge>  Select a browser (otherwise auto-detect a single active browser)
+  --channel <name>         stable | beta | dev | canary (stable with --browser; otherwise filter auto-detection)
+  --user-data-dir <dir>    Use this directory instead of the default or saved directory
+  --installed              Use saved settings; explicit --browser or --user-data-dir overrides the saved target
   --ssh-arg <arg>          Extra argument passed to ssh (repeatable, e.g. --ssh-arg -p --ssh-arg 2222)
   -h, --help               Show this help
 
@@ -982,11 +1366,13 @@ async function runCli() {
     (process.argv[2] === "--installed" && process.argv[3] === "--uninstall")
   )
     return uninstall();
-  const opts = parseArgs(process.argv.slice(2));
-  if (opts.help) {
+  const args = parseArgs(process.argv.slice(2));
+  if (args.help) {
     printHelp();
     return;
   }
+  const installed = args.installed ? JSON.parse(fs.readFileSync(configFile, "utf8")) : {};
+  const opts = { ...installed, ...args, sshArgs: [...(installed.sshArgs ?? []), ...args.sshArgs] };
   if (opts.remoteSocket && opts.remotePort) {
     throw new Error("--remote-socket and --remote-port are mutually exclusive");
   }
@@ -998,9 +1384,10 @@ async function runCli() {
   }
   if (opts.remoteSocket) shellQuoteRemotePath(opts.remoteSocket);
   if (opts.sshHost?.startsWith("-")) throw new Error("Invalid SSH host");
-  opts.userDataDir = path.resolve(opts.userDataDir ?? defaultChromeUserDataDir(opts.channel));
+  const target = await resolveBrowserTarget(args, installed);
+  const { userDataDir, browser } = target;
   if (opts.install) {
-    install(opts);
+    install({ ...opts, userDataDir, browser });
     if (opts.noStart) return;
   }
   const token = opts.remoteSocket ? "" : (process.env.YAAT_BROWSER_TOKEN ?? "");
@@ -1009,9 +1396,14 @@ async function runCli() {
     throw new Error("Set YAAT_BROWSER_TOKEN for TCP forwarding");
   }
 
-  const { userDataDir } = opts;
+  if (!target.port) {
+    const port = await activeDevToolsPort(userDataDir);
+    console.log(`[browser-bridge] ${targetLabel({ ...target, port })}`);
+    if (!port)
+      console.warn(`[browser-bridge] No active DevTools endpoint. ${enableDebugging(browser)}`);
+  }
   const localPort = opts.port ?? (opts.sshHost ? 0 : 19222);
-  const bridge = createBridgeServer({ userDataDir, token });
+  const bridge = createBridgeServer({ userDataDir, browser, token });
   let destination;
   if (opts.remoteSocket && process.platform !== "win32") {
     privateDirectory(stateDir);
@@ -1023,14 +1415,7 @@ async function runCli() {
     destination = "127.0.0.1:" + (await bridge.listen(localPort));
   }
   console.log(`[browser-bridge] Listening on ${destination}`);
-  console.log(`[browser-bridge] Chrome User Data: ${userDataDir}`);
   console.log("[browser-bridge] Running in foreground. Press Ctrl-C to stop.");
-  try {
-    const active = readDevToolsActivePort(userDataDir);
-    console.log(`[browser-bridge] Found active Chrome DevTools on 127.0.0.1:${active.port}`);
-  } catch (err) {
-    console.warn(`[browser-bridge] Warning: ${err instanceof Error ? err.message : String(err)}`);
-  }
 
   const preparation = new AbortController();
   let resolvedRemoteSocket = opts.remoteSocket;
@@ -1120,7 +1505,9 @@ async function runCli() {
         delayMs = Math.min(delayMs * 2, 30_000);
         return;
       }
-      forwardSpec = `${resolvedRemoteSocket}:${destination}`;
+      // ssh -R parses colon-separated fields even when exec passes one argument.
+      const escape = (file) => file.replace(/[\\:]/g, "\\$&");
+      forwardSpec = `${escape(resolvedRemoteSocket)}:${windows ? destination : escape(destination)}`;
     } else {
       forwardSpec = `127.0.0.1:${opts.remotePort}:${destination}`;
     }

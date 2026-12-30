@@ -23,13 +23,13 @@ export function SchedulePopover({
   const tr = useT();
   const root = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
-  const missed = schedules.some((schedule) => schedule.status === "missed");
+  const missedCount = schedules.filter((schedule) => schedule.status === "missed").length;
   const nextRunAt = schedules.reduce(
     (earliest, schedule) => Math.min(earliest, schedule.trigger.runAt),
     Infinity,
   );
   const hasNext = Number.isFinite(nextRunAt);
-  const triggerTitle = missed
+  const triggerTitle = missedCount
     ? tr("scheduleMissed")
     : hasNext
       ? schedules.length === 1
@@ -76,14 +76,15 @@ export function SchedulePopover({
       <button
         ref={trigger}
         type="button"
-        className={`composer-schedule-trigger${missed ? " has-missed" : ""}`}
+        className={`composer-schedule-trigger${missedCount ? " has-missed" : ""}`}
         title={triggerTitle}
+        aria-label={triggerTitle}
         aria-expanded={open}
         aria-controls={open ? id : undefined}
         onClick={() => setOpen(!open)}
       >
-        {missed ? (
-          tr("scheduleUnsent", { count: schedules.length })
+        {missedCount ? (
+          tr("scheduleUnsent", { count: missedCount })
         ) : (
           <>
             <Icon name="clock" />

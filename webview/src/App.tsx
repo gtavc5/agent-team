@@ -1,5 +1,8 @@
-import { t, useT } from "./ui/i18n/chat";
+import { useT } from "./ui/i18n/chat";
 import { archiveBlocker } from "../../shared/workspace-types";
+import type { SearchScope } from "./domain/client";
+import { uiUrl } from "./ui/builds";
+import { copyText } from "./ui/clipboard";
 import { Toast, type Notice } from "./ui/Toast";
 import { suppressMotionUntilPointerEnd } from "./ui/useExitMotion";
 import {
@@ -14,7 +17,7 @@ import {
 } from "react";
 import { flushSync } from "react-dom";
 import { SessionLinkContext } from "./chat/messages";
-import type { Peek } from "./sidebar/AgentStack";
+import { SessionPeek, type Peek } from "./sidebar/AgentStack";
 import { useAttention } from "./workspace/attention";
 import { MobileMenuButton } from "./sidebar/MobileMenuButton";
 import { SidebarPane, UsageOverlayHost } from "./shell/SidebarPane";
@@ -23,11 +26,7 @@ import { usePaletteActions } from "./palette/actions";
 import { PaletteHost } from "./palette/PaletteHost";
 import { useProjectFocus } from "./shell/useProjectFocus";
 import { readSetting, rememberSwitch, writeSetting } from "./workspace/viewSettings";
-import {
-  BoardFallback,
-  WorkspaceDialogAlertHost,
-  WorkspaceModalsHost,
-} from "./shell/WorkspaceModalsHost";
+import { WorkspaceDialogAlertHost, WorkspaceModalsHost } from "./shell/WorkspaceModalsHost";
 import {
   WorkspaceView,
   type SwitchAction,
@@ -43,14 +42,12 @@ import {
 } from "./state/serverContext";
 import { UiBuildProvider } from "./state/uiBuilds";
 import { selectUiDialogs } from "./state/uiDialogs";
-import { dismissManagedPopovers } from "./ui/selectionOverlay";
+import { dismissManagedPopovers, useOnSelectionTyping } from "./ui/selectionOverlay";
 import { recordTelemetry } from "./ui/telemetry";
 import { recordTelemetryEvent } from "./ui/telemetryEvents";
 import { useMedia } from "./ui/useMedia";
 import { PHONE } from "./ui/viewportFacts";
-import type { BaseModal } from "./workspace/WorkspaceModals";
-
-export { BoardFallback };
+import type { ArchiveDeletion, BaseModal } from "./workspace/WorkspaceModals";
 
 const SIDEBAR_DEFAULT = 256;
 const SIDEBAR_MIN = 200;
@@ -153,25 +150,28 @@ function AppShell() {
   }, [notice]);
 
   const snapshotInflight = useRef<Promise<string> | null>(null);
-  const takeSnapshot = useCallback(() => {
+  const takeSnapshot = useCallback((localFeedback?: () => boolean) => {
     if (snapshotInflight.current) return snapshotInflight.current;
     // Load the dev snapshot/audit bundle on demand so it stays out of the initial entry chunk.
     const pending = import("./dev/debugSnapshot")
       .then(({ collectSnapshot, uploadSnapshot }) => {
         const snapshot = collectSnapshot();
-        setNotice({ title: t("snapshotSaving") });
+        if (!localFeedback?.()) setNotice({ title: "Saving debug snapshot…" });
         return uploadSnapshot(snapshot);
       })
       .then(
         (p) => {
-          setNotice({ tone: "success", title: t("snapshotSaved", { path: p }) });
+          if (!localFeedback?.())
+            setNotice({ tone: "success", title: "Snapshot saved", detail: p });
           return p;
         },
         (e) => {
-          setNotice({
-            tone: "error",
-            title: t("snapshotFailed", { error: e instanceof Error ? e.message : String(e) }),
-          });
+          if (!localFeedback?.())
+            setNotice({
+              tone: "error",
+              title: "Snapshot failed",
+              detail: String(e instanceof Error ? e.message : e),
+            });
           throw e;
         },
       )
@@ -234,8 +234,8 @@ function AppShell() {
 
   const attention = useAttention(activeWsId);
   const { current, peekWsId, navigate, onSubmit, back } = useProjectFocus(activeWsId);
-  const [palette, setPalette] = useState(false);
-  const openPalette = useCallback(() => setPalette(true), []);
+  const [palette, setPalette] = useState<{ scope?: SearchScope } | null>(null);
+  const openPalette = useCallback(() => setPalette({}), []);
   const [desktopSidebar, setDesktopSidebar] = useState(() => ({
     width: Math.min(
       SIDEBAR_MAX,
@@ -291,19 +291,19 @@ function AppShell() {
     (projectId: string) => setBaseModal({ kind: "sealProject", projectId }),
     [],
   );
-  const onCreateWorkspace = useCallback((path?: string) => {
+  const onCreateIn = useCallback((path: string) => {
     recordTelemetry("dialog.add_session", "open");
     setSidebarOpen(false);
-    setBaseModal({ kind: "createSession", path: typeof path === "string" ? path : undefined });
+    setBaseModal({ kind: "createSession", path });
   }, []);
   const onCreateProject = useCallback(() => {
     recordTelemetry("dialog.add_project", "open");
     setSidebarOpen(false);
     setBaseModal({ kind: "createProject" });
   }, []);
-  const onPurgeArchived = useCallback((projectId: string | null) => {
+  const onPurgeArchived = useCallback((request: ArchiveDeletion) => {
     setSidebarOpen(false);
-    setBaseModal({ kind: "purge", projectId });
+    setBaseModal(request);
   }, []);
   const openAddAgent = useCallback((workspaceId: string) => {
     recordTelemetry("dialog.add_agent", "open");
@@ -329,6 +329,13 @@ function AppShell() {
     });
   }, []);
   const leaveBoard = useCallback(() => setBoardProjectId(null), []);
+  useOnSelectionTyping(
+    useCallback(() => {
+      setSidebarOpen(false);
+      setShowUsage(false);
+      setBoardProjectId(null);
+    }, []),
+  );
 
   // A replay can remove the selected workspace before recreating it. Only a
   // deliberate selection (even of the fallback itself) supersedes that request.
@@ -366,13 +373,44 @@ function AppShell() {
   );
   // Links to other sessions (message senders, the board, the lead) can
   // outlive the session they point at.
-  const openWorkspace = useCallback(
-    (id: string, action?: SwitchAction) => {
-      if (client.getState().workspaceIds.has(id)) return onSelectWorkspace(id, action);
-      setNotice({ tone: "warning", title: t("sessionGone") });
+  const hasWorkspace = useCallback(
+    (id: string) => {
+      if (client.getState().workspaceIds.has(id)) return true;
+      setNotice({ tone: "warning", title: "That session no longer exists." });
       return false;
     },
-    [client, onSelectWorkspace],
+    [client],
+  );
+  const openWorkspace = useCallback(
+    (id: string, action?: SwitchAction) => hasWorkspace(id) && onSelectWorkspace(id, action),
+    [hasWorkspace, onSelectWorkspace],
+  );
+  const onViewChanges = useCallback(
+    (id: string) => {
+      if (!hasWorkspace(id)) return;
+      leaveBoard();
+      onSelectSidebar(id);
+      shellActionsRef.current.showPanel("changes");
+    },
+    [hasWorkspace, leaveBoard, onSelectSidebar],
+  );
+  const onSearchSession = useCallback(
+    (id: string) => {
+      setSidebarOpen(false);
+      if (hasWorkspace(id)) setPalette({ scope: { workspaceId: id } });
+    },
+    [hasWorkspace],
+  );
+  const onCopySessionLink = useCallback(
+    async (id: string, signal: AbortSignal) => {
+      if (!hasWorkspace(id)) throw new Error("Session unavailable");
+      if (!(await copyText(uiUrl(location.href, "production", id)))) {
+        if (signal.aborted)
+          setNotice({ tone: "warning", title: "Could not copy the session link." });
+        throw new Error("Could not copy the session link.");
+      }
+    },
+    [hasWorkspace],
   );
 
   const onDeleteWorkspace = useCallback(
@@ -581,7 +619,7 @@ function AppShell() {
     takeSnapshot,
     onReplayDemo,
   ]);
-  const actions = usePaletteActions(palette, activeWsId, selectedWsId, paletteHandlers);
+  const actions = usePaletteActions(!!palette, activeWsId, selectedWsId, paletteHandlers);
 
   const toasts = (
     <>
@@ -602,19 +640,23 @@ function AppShell() {
         {!hasActiveWs && <div className="toasts">{toasts}</div>}
         {palette && (
           <PaletteHost
+            initialScope={palette.scope}
+            renderPreview={(ws, choose, hitIds) => (
+              <SessionPeek hitIds={hitIds} session={ws} activeWsId={activeWsId} onPeek={choose} />
+            )}
             actions={actions}
             focusSearch={!phone}
             needs={attention.items}
             onWorkspaces={
               phone
                 ? () => {
-                    setPalette(false);
+                    setPalette(null);
                     setSidebarOpen(true);
                   }
                 : undefined
             }
             activeWsId={activeWsId}
-            onClose={() => setPalette(false)}
+            onClose={() => setPalette(null)}
             onPeek={onPeek}
             onJump={jumpFromSearch}
             onFile={(id, path, line) => {
@@ -650,12 +692,15 @@ function AppShell() {
             peekWsId={peekWsId}
             onPeek={peekFromSidebar}
             onOpenPalette={openPalette}
+            onViewChanges={onViewChanges}
+            onSearchSession={onSearchSession}
+            onCopySessionLink={onCopySessionLink}
             onOpenUsage={onOpenUsage}
             onCreateChat={createChat}
             onSelect={onSelectSidebar}
             onDelete={onDeleteWorkspace}
             onDeleteProject={askDeleteProject}
-            onCreate={onCreateWorkspace}
+            onCreateIn={onCreateIn}
             onCreateProject={onCreateProject}
             onReplayDemo={onReplayDemo}
             onPurgeArchived={onPurgeArchived}
@@ -756,7 +801,6 @@ function AppShell() {
           selectWorkspace={selectWorkspace}
           openAddAgent={openAddAgent}
           openCodexSetup={openCodexSetup}
-          onCreateWorkspace={onCreateWorkspace}
           setNotice={setNotice}
           toasts={toasts}
           shellActionsRef={shellActionsRef}

@@ -1,5 +1,4 @@
-import { useT } from "../ui/i18n/chat";
-import { lazy, memo, Suspense, useMemo, useRef } from "react";
+import { lazy, memo, Suspense, useMemo } from "react";
 import type { IssueModules, UiDialogRequest } from "../domain/client";
 import type { BoardTarget } from "../project/board";
 import type { SessionInfo } from "../project/BoardPage";
@@ -12,14 +11,13 @@ import {
   useWorkspaces,
 } from "../state/serverContext";
 import { dialogSessionId, uiDialogKey } from "../state/uiDialogs";
-import { Icon } from "../ui/Icon";
 import { recordTelemetry } from "../ui/telemetry";
-import { useDialogKeys } from "../workspace/DialogFrame";
 import { LazyOverlay } from "../workspace/LazyOverlay";
 import { UiDialogModal } from "../workspace/UiDialogModal";
 import { WorkspaceDialogAlert } from "../workspace/WorkspaceDialogAlert";
 import type { ModalControls } from "../workspace/WorkspaceModals";
 import { isAgentActive } from "../workspace/agents";
+import { PageFallback } from "./PageFallback";
 
 const loadBoardPage = () =>
   import("../project/BoardPage").then((module) => ({ default: module.BoardPage }));
@@ -28,59 +26,6 @@ const LazyWorkspaceModals = lazy(() =>
 );
 
 const NO_ISSUES: IssueModules = [];
-
-export function BoardFallback({
-  projectName,
-  onClose,
-  failed = false,
-  retry,
-}: {
-  projectName: string;
-  onClose: () => void;
-  failed?: boolean;
-  retry?: () => void;
-}) {
-  const tr = useT();
-  const page = useRef<HTMLDivElement>(null);
-  useDialogKeys(page, { onEscape: onClose });
-  return (
-    <div className="board-overlay" onClick={onClose}>
-      <div
-        ref={page}
-        className="board-page"
-        role="dialog"
-        aria-modal="true"
-        aria-label={tr("objectivesAria", { name: projectName })}
-        tabIndex={-1}
-        onClick={(event) => event.stopPropagation()}
-      >
-        <header className="bp-head no-search">
-          <span className="bp-name">{projectName}</span>
-          <button
-            type="button"
-            className="side-panel-btn bp-close"
-            aria-label={tr("close")}
-            title={tr("close")}
-            data-dialog-focus
-            onClick={onClose}
-          >
-            <Icon name="close" />
-          </button>
-        </header>
-        <div className="bp-empty">
-          <p role={failed ? "alert" : "status"}>
-            {failed ? tr("objectivesLoadFailed") : tr("loadingObjectives")}
-          </p>
-          {failed && (
-            <button type="button" className="btn-secondary" onClick={retry}>
-              {tr("retry")}
-            </button>
-          )}
-        </div>
-      </div>
-    </div>
-  );
-}
 
 export const WorkspaceDialogAlertHost = memo(function WorkspaceDialogAlertHost({
   activeWsId,
@@ -141,6 +86,12 @@ function WorkspaceModalsOpen(
       recheckingCodexAuth: s.recheckingCodexAuth,
       hosts: s.hosts,
       dirSuggestions: s.dirSuggestions,
+      archiveDeletionUnavailable:
+        !s.connected || !s.snapshotReady
+          ? "Reconnect to delete matches."
+          : !s.deleteArchivedMatches
+            ? "Update the YAAT server to delete matches."
+            : undefined,
     }),
     shallowEqual,
   );
@@ -176,9 +127,16 @@ function WorkspaceModalsOpen(
   const board = boardProject ? (
     <LazyOverlay
       loader={loadBoardPage}
-      loading={<BoardFallback projectName={boardProject.name} onClose={closeBoard} />}
+      loading={
+        <PageFallback subject="objectives" projectName={boardProject.name} onClose={closeBoard} />
+      }
       error={(retry) => (
-        <BoardFallback projectName={boardProject.name} onClose={closeBoard} failed retry={retry} />
+        <PageFallback
+          subject="objectives"
+          projectName={boardProject.name}
+          onClose={closeBoard}
+          retry={retry}
+        />
       )}
       properties={{
         project: boardProject,
@@ -194,12 +152,9 @@ function WorkspaceModalsOpen(
           else openWorkspace(id);
         },
         onRename: (name) => client.renameProject(boardProject.id, name),
-        onArchive:
-          boardProject.status === "sealed"
-            ? undefined
-            : (archived) => client.archiveProject(boardProject.id, archived),
-        onSeal:
-          boardProject.status === "sealed" ? undefined : () => askSealProject(boardProject.id),
+        onArchive: (archived) => client.archiveProject(boardProject.id, archived),
+        onSeal: () => askSealProject(boardProject.id),
+        onUnseal: () => client.unsealProject(boardProject.id),
         onDelete: () => askDeleteProject(boardProject.id),
       }}
     />

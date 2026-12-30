@@ -87,6 +87,7 @@ export function AsideComposerBar({
   onTogglePicker: (open: boolean) => void;
   onExitAsideScope: () => void;
 }) {
+  const pickerLabel = asideScope.kind === "live" ? "Add advisors" : "Add or remove models";
   const chips =
     asideScope.kind === "draft"
       ? asideScope.picks.map((pick) => (
@@ -148,9 +149,9 @@ export function AsideComposerBar({
             <button
               type="button"
               className={`aside-scope-add${asideScope.pickerOpen ? " active" : ""}`}
-              aria-label="Add or remove models"
+              aria-label={pickerLabel}
               aria-expanded={asideScope.pickerOpen}
-              title="Add or remove models"
+              title={pickerLabel}
               disabled={inviting}
               onClick={() => onTogglePicker(!asideScope.pickerOpen)}
             >

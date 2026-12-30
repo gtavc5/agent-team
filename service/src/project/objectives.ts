@@ -462,37 +462,6 @@ export function tomlString(raw: string): string {
   return `"""\n${body}"""`;
 }
 
-// Dependency view over the whole set: what still blocks each objective,
-// what it unblocks, prerequisites given up (dropped: they never block), and
-// references to objectives that do not exist.
-export interface DependencyInfo {
-  blockedBy: string[];
-  unblocks: string[];
-  dropped: string[];
-  missing: string[];
-}
-
-export function dependencies(objectives: Objective[]): Map<string, DependencyInfo> {
-  const byId = new Map(objectives.map((o) => [o.id, o]));
-  const info = new Map<string, DependencyInfo>(
-    objectives.map((o) => [o.id, { blockedBy: [], unblocks: [], dropped: [], missing: [] }]),
-  );
-  for (const o of objectives) {
-    const own = info.get(o.id)!;
-    for (const dep of o.dependsOn) {
-      const target = byId.get(dep);
-      if (!target) {
-        own.missing.push(dep);
-        continue;
-      }
-      info.get(dep)!.unblocks.push(o.id);
-      if (target.status === "dropped") own.dropped.push(dep);
-      else if (target.status !== "done") own.blockedBy.push(dep);
-    }
-  }
-  return info;
-}
-
 // A chain of prerequisites leading from `start` back to itself, if any. A
 // cycle elsewhere that does not pass through `start` is not its concern.
 export function cycleThrough(objectives: Objective[], start: string): string[] | null {

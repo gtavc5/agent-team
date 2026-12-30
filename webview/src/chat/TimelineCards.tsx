@@ -1,5 +1,5 @@
 import { useT } from "../ui/i18n/chat";
-import { createContext, memo, useContext, useMemo } from "react";
+import { memo, useContext, useMemo } from "react";
 import { isOutstandingSubagentStatus, type SubagentStatus } from "../../../shared/subagent-status";
 import { traceBytes, type TraceRow, type TraceWindow } from "../../../shared/subagent-trace";
 import { type StreamEvent } from "../domain/client";
@@ -32,11 +32,7 @@ const SUBAGENT_STATUS_ICONS: Record<SubagentStatus, IconName> = {
   rejected: "rejected",
 };
 
-// Nested StepTimelines inside an expanded subagent omit the sticky skip control
-// so they do not compete with the outer step group's left rail.
-export const NestedTraceContext = createContext(false);
-
-export type TraceScope = {
+type TraceScope = {
   messageId: string;
   rootTaskId: string;
   path: readonly string[];
@@ -172,14 +168,12 @@ export const SubAgentItem = memo(function SubAgentItem({
           open={open}
           className="subagent-details subagent-body"
         >
-          <NestedTraceContext.Provider value={true}>
-            <SubagentDetails
-              status={status}
-              scope={scope}
-              active={open}
-              onCollapse={() => activate("bottom")}
-            />
-          </NestedTraceContext.Provider>
+          <SubagentDetails
+            status={status}
+            scope={scope}
+            active={open}
+            onCollapse={() => activate("bottom")}
+          />
         </ChatFoldBody>
       )}
     </div>
@@ -246,13 +240,11 @@ function SubagentDetails({
         ? tr("traceTimedOut")
         : !page || (isNavigating && page.unavailable)
           ? tr("loadingTrace")
-          : isNavigating
-            ? tr("loadingPage")
-            : page.unavailable
-              ? tr("traceUnavailable")
-              : null;
+          : page.unavailable
+            ? tr("traceUnavailable")
+            : null;
   const usage = page?.usage;
-  const reset = () => setCursor(LATEST_TRACE_PAGE);
+  const paging = isNavigating && !loading ? (cursor.direction ?? "latest") : null;
   return (
     <>
       {loading && (
@@ -292,39 +284,49 @@ function SubagentDetails({
                     })
                   : tr("traceSteps", { total: page.totalEvents })}
               </span>
-              <button
-                type="button"
-                className="btn-inline icon-btn"
-                aria-label={tr("earlier")}
-                title={tr("earlier")}
-                {...telemetryTarget("trace.subagent_page")}
-                disabled={!page.start || isNavigating || connection?.epoch == null}
-                onClick={() => setCursor({ direction: "before", cursor: page.start })}
-              >
-                <Icon name="previous" />
-              </button>
-              <button
-                type="button"
-                className="btn-inline icon-btn"
-                aria-label={tr("newer")}
-                title={tr("newer")}
-                {...telemetryTarget("trace.subagent_page")}
-                disabled={page.end >= page.totalEvents || isNavigating || connection?.epoch == null}
-                onClick={() => setCursor({ direction: "after", cursor: page.end })}
-              >
-                <Icon name="next" />
-              </button>
-              <button
-                type="button"
-                className="btn-inline icon-btn"
-                aria-label={tr("latest")}
-                title={tr("latest")}
-                {...telemetryTarget("trace.subagent_page")}
-                disabled={cursor.cursor == null || connection?.epoch == null}
-                onClick={reset}
-              >
-                <Icon name="last" />
-              </button>
+              {(
+                [
+                  {
+                    label: tr("earlier"),
+                    icon: "previous",
+                    direction: "before",
+                    disabled: !page.start || isNavigating,
+                    next: { direction: "before", cursor: page.start },
+                  },
+                  {
+                    label: tr("newer"),
+                    icon: "next",
+                    direction: "after",
+                    disabled: page.end >= page.totalEvents || isNavigating,
+                    next: { direction: "after", cursor: page.end },
+                  },
+                  {
+                    label: tr("latest"),
+                    icon: "last",
+                    direction: "latest",
+                    disabled: cursor.cursor == null,
+                    next: LATEST_TRACE_PAGE,
+                  },
+                ] as const
+              ).map(({ label, icon, direction, disabled, next }) => (
+                <button
+                  key={direction}
+                  type="button"
+                  className="btn-inline icon-btn"
+                  aria-label={label}
+                  title={label}
+                  aria-busy={paging === direction || undefined}
+                  {...telemetryTarget("trace.subagent_page")}
+                  disabled={disabled || connection?.epoch == null}
+                  onClick={() => setCursor(next)}
+                >
+                  {paging === direction ? (
+                    <Icon name="refresh" className="action-spinning" />
+                  ) : (
+                    <Icon name={icon} />
+                  )}
+                </button>
+              ))}
             </nav>
           )}
           {page.truncated && <div className="subagent-loading">{tr("traceShortened")}</div>}

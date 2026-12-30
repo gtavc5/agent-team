@@ -7,6 +7,16 @@ import { MAX_CONTEXT_WINDOW, MAX_OUTPUT_TOKENS } from "./models";
 export type PermissionMode = "default" | "auto_edit" | "yolo";
 export type ToolActivityMode = "off" | "compact" | "full";
 
+// Built-in agy skill directories excluded by default in YAAT's private ACP home.
+// Keeps `agy-customizations` available while dropping billing/swarm/native-session/workflow prompts.
+export const DEFAULT_EXCLUDED_BUILTIN_SKILLS = [
+  "antigravity_guide",
+  "conversations",
+  "run-workflow",
+  "swarm_monitor",
+  "swarm_pane",
+] as const;
+
 export interface AntigravityAcpConfig {
   permissions: PermissionMode;
   toolActivity: ToolActivityMode;
@@ -14,6 +24,7 @@ export interface AntigravityAcpConfig {
   nativeWorkflows: boolean;
   enabledTools?: string[];
   disabledTools: string[];
+  excludedBuiltinSkills: string[];
 }
 
 export function resolvePiAgentDir(env: NodeJS.ProcessEnv = process.env): string {
@@ -53,18 +64,53 @@ export function loadConfig(file = resolveConfigPath()): AntigravityAcpConfig {
       `Invalid contextWindow in ${file}: expected an integer from ${MAX_OUTPUT_TOKENS + 1} to ${MAX_CONTEXT_WINDOW}.`,
     );
   }
+  const nativeWorkflows = parsed.nativeWorkflows === true;
+  const disabledTools = parseToolNames(parsed.disabledTools);
   return {
     permissions: isPermissionMode(process.env.YAAT_ACP_PERMISSIONS)
       ? process.env.YAAT_ACP_PERMISSIONS
       : "yolo",
     toolActivity: isToolActivityMode(parsed.toolActivity) ? parsed.toolActivity : "compact",
     ...(contextWindow === undefined ? {} : { contextWindow }),
-    nativeWorkflows: parsed.nativeWorkflows === true,
+    nativeWorkflows,
     ...(parsed.enabledTools === undefined
       ? {}
       : { enabledTools: parseToolNames(parsed.enabledTools) }),
-    disabledTools: parseToolNames(parsed.disabledTools),
+    disabledTools,
+    excludedBuiltinSkills: resolveExcludedBuiltinSkills(
+      process.env.YAAT_ACP_EXCLUDE_BUILTIN_SKILLS,
+      nativeWorkflows,
+      disabledTools,
+    ),
   };
+}
+
+function resolveExcludedBuiltinSkills(
+  envValue: string | undefined,
+  nativeWorkflows: boolean,
+  disabledTools: readonly string[],
+): string[] {
+  if (envValue !== undefined) {
+    try {
+      const parsed: unknown = JSON.parse(envValue);
+      if (Array.isArray(parsed)) {
+        return [
+          ...new Set(
+            parsed
+              .filter((entry): entry is string => typeof entry === "string")
+              .map((name) => name.trim())
+              .filter((name) => name && name !== "." && name !== ".." && !/[/\\\r\n\0]/.test(name)),
+          ),
+        ];
+      }
+    } catch {
+      // Malformed env override falls back to YAAT defaults.
+    }
+  }
+  const allowWorkflowSkill = nativeWorkflows && !disabledTools.includes("run_workflow");
+  return allowWorkflowSkill
+    ? DEFAULT_EXCLUDED_BUILTIN_SKILLS.filter((name) => name !== "run-workflow")
+    : [...DEFAULT_EXCLUDED_BUILTIN_SKILLS];
 }
 
 function readConfig(file: string): Record<string, unknown> {

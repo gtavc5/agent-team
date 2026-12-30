@@ -84,6 +84,7 @@ export function ContextBrowserPane({
   onCloseRawViewer,
   onRetryRawItem,
 }: ContextBrowserPaneProps) {
+  if (snapshot.status === "fallback") return null;
   const scopeStep: SessionContextStep | null = activeBrowser
     ? (steps.find((step) => step.step === activeBrowser.step) ?? null)
     : selectedStepRow;
@@ -451,13 +452,6 @@ export function ContextBrowserPane({
             />
           )}
         </div>
-      ) : snapshot.status === "fallback" ? (
-        <>
-          <SectionHeader title="Context Browser" />
-          <BrowserNote>
-            Per-item transcript breakdown is unavailable in ledger fallback mode.
-          </BrowserNote>
-        </>
       ) : activeBrowser ? (
         <>
           <SectionHeader title="Context Browser" trailing={backToLiveButton} />

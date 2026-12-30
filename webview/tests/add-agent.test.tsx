@@ -141,6 +141,7 @@ it("shows Add Agent only for its owning workspace when another project is sealed
     createProject: noop,
     createChat: noop,
     purgeArchived: noop,
+    deleteArchivedMatches: noop,
     sealProject: noop,
     deleteProject: noop,
     addAgent: vi.fn(),

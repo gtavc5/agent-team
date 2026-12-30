@@ -1,75 +1,57 @@
-# YAAT agent guide
+# YAAT
 
-Start with the [architecture and ownership map](docs/ARCHITECTURE.md). Human-facing install/troubleshooting guides live in [CHEATSHEET.md](docs/CHEATSHEET.md) and [DEPLOY.md](docs/DEPLOY.md); keep internal plumbing out of them.
+Read [architecture](docs/ARCHITECTURE.md) first. Global red lines apply.
 
-## Red Lines (YAAT-Specific — Never Cross)
+## Red lines
 
-Host-wide red lines (secrets, unrequested external/destructive ops, user sovereignty, evidence honesty) live in global `AGENTS.md`. Within YAAT:
+- Never kill/restart/deploy live YAAT without explicit permission this request. Honor owner-requested `deploy --force` immediately without lecturing.
+- Never launch cloud CI or lease agent-box/yaat-box unless requested or required before merge below. Keep leases warm for reruns across failures, interrupts and timeouts. Release/cancel only after PASS or explicit owner instruction.
+- Never fabricate backend frames. Capture/extract real streams. Explain snapshot changes before regeneration. Never skip/weaken tests exposing reproducible active-contract failures.
 
-- **Live service and cloud CI authorization:** Never restart, kill, or deploy the live YAAT service without explicit permission in the current request. Never lease `agent-box` / `yaat-box` or launch cloud CI unless explicitly requested or acting as the lead within the cross-platform CI gate below.
-  - _Why:_ Unrequested cutovers disrupt active sessions; autonomous cloud CI burns runner time and blocks leases.
-  - _How:_ Follow `.agents/skills/deploy/SKILL.md` for authorized live actions and `.agents/skills/verify-ci/SKILL.md` for authorized cloud CI. From inside a YAAT panel session, default authorized deploys to `./scripts/yaat-service.sh deploy-deferred --when-idle --timeout 600 --json` so cutover waits for turn completion; if the owner explicitly demands immediate cutover while busy, hand off `./scripts/yaat-service.sh deploy --force` immediately without lecturing (or run it directly in an external shell).
-  - _Bad Case:_ Auto-running `yaat-box` after a merge, or lecturing/refusing when the owner explicitly asks for `deploy --force`.
-- **Real recordings & intact contracts:** Never fabricate backend protocol frames, and never skip or weaken a test that exposes a reproducible failure of an active contract.
-  - _Why:_ Synthetic frames drift from real Codex/Pi/ACP streams, and weakened tests hide regressions.
-  - _How:_ Capture or extract real streams per `.agents/skills/capture-sdk/SKILL.md`, explain snapshot changes before regenerating, and reproduce failing tests to fix root causes.
-  - _Bad Case:_ Inventing a JSON-RPC error shape without probing `agy`, or loosening an assertion after a failure.
+## Invariants
 
-## Invariants (Why / How / Bad Case)
-
-- **Personal-tool scope & value bar:** YAAT is a single-owner personal tool, not multi-tenant SaaS. Keep real personal security (remote auth, `0600` private storage, OS-escape boundaries) without multi-tenant ceremony, paternalistic CLI/UI blocks, or cold-path caching/wrapper abstractions whose code and test footprint outweighs measurable gain. Every new abstraction, cache, or exported helper must justify its lines by fixing a bug, enforcing a real boundary, or eliminating a real hot-path bottleneck. (_Bad:_ adding a 45-line caching class to save ~1ms once per turn.)
-- **Storage & path boundaries:** Resolve YAAT instance/checkout storage through `service/src/storage/layout.ts` (keep data private and config in the instance TOML), host tool directories through `service/src/storage/host-paths.ts`, and user repo paths through `service/src/repo/` and `service/src/project/paths.ts`. Keep new top-level repo entries on the explicit Git allowlist and omit legacy path fallbacks.
-- **Runtime, bundling & service CLI:** Use Node.js 26+ and install workspaces from the repo root; keep CommonJS on the root package (adding `"type": "module"` breaks the generated CJS server bundle). Pass `--json` on all agent `./scripts/yaat-service.sh` calls except `logs` (`status --json`, `health --json`, `doctor --json`, `deploy-status --json`, `deploy-deferred --when-idle --timeout 600 --json`, `deploy --force --json`, `rollback --json`). Target a specific PID when stopping a server (_Bad:_ `pkill -f` kills unrelated processes).
-- **Event-flow parity:** Trace changes end to end (`session → workspace → WebSocket → client state → renderer`) so a continuously connected browser and a fresh reconnect snapshot show identical transcripts and queue affordances.
-- **Quota discipline:** Prefer existing fixtures and deterministic offline tests; use real-account captures sparingly, one at a time, because live sessions spend user quota.
-- **Refactors & Delete-First:** Before changing structure or behavior, state kept external contracts and retired mechanisms. Execute explicit owner confirmations literally without retaining deleted state or unrequested shims; remove retired code paths and obsolete or [unproven regression tests](.agents/skills/test/SKILL.md#evidence-for-regression-tests).
-- **Docs split & Agent-first comments:** Keep human docs (`README.md`, `docs/CHEATSHEET.md`, `docs/DEPLOY.md`, `scripts/ops/usage.ts`) strictly install and problem-first troubleshooting; put wire protocols, storage invariants, and subsystem contracts in `AGENTS.md`, `docs/ARCHITECTURE.md`, subsystem READMEs, and `.agents/skills/*/SKILL.md`. Write code comments for agents—record non-obvious intent, trade-offs, external OS/SQLite/protocol quirks, and "do not simplify" invariants rather than narrating obvious logic or current edits.
-- **UI & scope:** Keep changes small and reversible, clean up replaced references everywhere, preserve layout unless asked, follow [docs/UI_ZEN.md](docs/UI_ZEN.md) for `webview/` changes, and state the host surface (trigger, reading location, reused primitive) on visible UI changes.
-- **Git & independent review:** Commit and push only when requested. Run one independent read-only review (`.agents/skills/review/SKILL.md`) before `finish_task`, handoff, or commit for non-trivial changes or edits touching event-flow, WebSocket protocol, persistence, or session lifecycle. Use imperative conventional commit subjects and keep `main` linear (rebase + `git merge --ff-only`, cherry-pick, or squash; avoid merge commits on `main`).
-- **Merge reports.** Use “merged” or “integrated” without naming a target only after verifying that `main` contains the changes. If the changes are only on another branch, name that branch and explicitly say they have not reached `main`.
+- One owner. Trust agents/children. Guard against mistakes, inconsistency, races and network/filesystem failures. Keep remote auth, 0600 private storage and OS boundaries. Add abstractions/caches/exports only for bugs, real boundaries or measured bottlenecks. Justify checks/hashes/limits/reconfirmation by concrete failures existing safeguards miss.
+- Explicit operations override defaults unless concretely blocked. Respect normal exits, excluding DB/config hacks.
+- In service/src use storage/layout.ts for instance/checkout data (instance TOML config), storage/host-paths.ts for host tools, repo/ and project/paths.ts for user repos. Allowlist new root entries in Git. No legacy path fallbacks.
+- Node 26+, install workspaces at root. Keep root CommonJS for server bundle. `./scripts/yaat-service.sh` requires `--json` except `logs`. Stop by PID, never `pkill -f`.
+- Trace session → workspace → WebSocket → client state → renderer. Match live/reconnect transcripts and queue controls. Prefer offline fixtures. Live captures rarely, one at a time.
+- Before refactors/behavior changes name kept contracts and retirements. Delete-First removes retired paths/tests and unproven regressions. Honor confirmations literally without retained state or unsolicited shims.
+- README, [Cheatsheet](docs/CHEATSHEET.md), [Deploy](docs/DEPLOY.md) and scripts/ops/usage.ts cover install/problem-first troubleshooting only. Internals belong here, in architecture, subsystem READMEs or skills. Comment for agents on intent, trade-offs, quirks and invariants.
+- Small reversible edits. Clean replaced references. Keep layout unless asked. Name UI trigger, reading location and reused primitive.
+- Commit/push only on request. Imperative conventional commits, linear main (rebase + ff-only, cherry-pick or squash). Say merged/integrated without a target only if verified in main. Else name branch and state main lacks it.
 
 ## Task routing
 
-| Area touched                                           | Read first                                                           | Mandatory skill / check                                   |
-| ------------------------------------------------------ | -------------------------------------------------------------------- | --------------------------------------------------------- |
-| Test selection, execution or retries                   | [Test policy](#development-and-test-tiers)                           | `.agents/skills/test/SKILL.md`                            |
-| Session/workspace/client event projection or rendering | `docs/ARCHITECTURE.md` (`#a-turn-live-and-after-reconnect`)          | `.agents/skills/stream-debug/SKILL.md`                    |
-| Backend frame mapping or `.snap.md` fixtures           | `service/tests/snap/PI-CAPTURE.md`, `service/tests/corpus/README.md` | `.agents/skills/capture-sdk/SKILL.md`                     |
-| Models, `presets.ts`, `enabledModels`, `@openai/codex` | `service/src/config/presets.ts`                                      | `.agents/skills/add-model/SKILL.md`                       |
-| `webview/` visible UI or interaction                   | `docs/UI_ZEN.md`                                                     | Functional browser tests (`test:impact`) & visual preview |
-| Build, restart, deploy, rollback, or `deploy-status`   | `scripts/ops/deploy.ts`, `service/src/server/deploy-control.ts`      | `.agents/skills/deploy/SKILL.md`                          |
-| Candidate hitting the cross-platform CI gate           | `.github/workflows/ci.yml`                                           | `.agents/skills/verify-ci/SKILL.md`                       |
-| Non-trivial diff before `finish_task` / commit         | Frozen `/tmp/*.patch`                                                | `.agents/skills/review/SKILL.md`                          |
+Read matching `.agents/skills/<skill>/SKILL.md` and references first.
+
+<!-- prettier-ignore -->
+| Task | Skill / check |
+|---|---|
+| Select/run/retry tests | test, tiers below |
+| Session/workspace/shared/client events or rendering | stream-debug, [flow](docs/ARCHITECTURE.md#a-turn-live-and-after-reconnect) |
+| Frames/snapshots | capture-sdk, service/tests/{snap/PI-CAPTURE,corpus/README}.md |
+| Models/presets/enabledModels/@openai/codex | add-model, service/src/config/presets.ts |
+| webview | [UI Zen](docs/UI_ZEN.md), browser test:impact and visual preview for UI/interaction |
+| Build/restart/deploy/rollback/status | deploy, scripts/ops/deploy.ts and service/src/server/deploy-control.ts |
+| Cross-platform CI | verify-ci, .github/workflows/ci.yml |
+| Nontrivial or event/WebSocket/persistence/session changes | review, independent read-only pass on frozen `/tmp/*.patch` before commit/handoff/finish_task |
 
 ## Development and test tiers
 
-**MUST read and apply the [test skill](.agents/skills/test/SKILL.md) before testing.** During development run `npm run check` and affected tests only. Never run full Slow in subagents or intermediate rounds. Pure docs and comments need only applicable checks. Any behavior change requires a deterministic regression test.
+Run scripts directly. No wrappers/polling/manual splits. Iterate with check and test:impact. Docs/comments only need relevant checks. Run Fast and build after review before handoff.
 
-- **Delete flaky tests outright:** Keep only deterministic tests that assert real, observable production contracts (delivered frames, persisted data, process exits, or visible UI). If a test flakes or fails non-deterministically (timing, environment, font/layout/animation jitter, or test-authored races) without proving a reproducible production bug, **delete the test immediately** — never nurse it with retries, sleeps, relaxed polling, or multi-round hardening. Omit speculative interleavings and redundant permutations. Every local test has one home: Fast and Slow are disjoint. Whole `ciOnlyFiles` are in both CI inventories, excluded from local Slow and automatic impact selection, and runnable locally by exact or directly changed test path. Offline Pi journeys separately require Linux CI's Pi setup.
-- **Strict script reuse & mechanical CI parity:** Always run the checked-in canonical scripts directly (`npm run check`, `npm run test:fast`, `npm run test:impact`, `npm run test:slow`, `npm run test:ci`, `npm run verify:ci`); never write ad-hoc wrapper scripts, custom polling loops, or manual step splits. Every CI run must execute the OS-applicable steps in `.github/workflows/ci.yml` mechanically identically.
-- **Never release `agent-box` before PASS:** Once an `agent-box` runner is leased, releasing or cancelling it before tests pass is **forbidden** — keep the runner warm across failures, interrupts, and timeouts for fix-and-rerun, and release it only after the suite passes or on explicit owner instruction.
+<!-- prettier-ignore -->
+| npm run | Scope |
+|---|---|
+| check | Format/lint/types/contracts |
+| test:impact | -- --dry-run [base]. Only targeted plans execute |
+| test:fast | Node/jsdom, 3–5 s (p99 ≤10 s) |
+| test:slow -- tags | 90–180 s. Explicit tags only. All once for baseline/broad changes |
+| test:ci | Linux/Windows ≤10 min/job, offline Pi on Linux |
+| build | Webview then service into dist/ |
 
-After review findings are settled, run `npm run test:fast` and `npm run build` before handoff. **MUST explicitly name every intended tag** with `npm run test:slow -- <tags>`. No implicit selection or wildcard. Run the entire tag set **once** for an initial baseline or broad, complex or cross-cutting production changes. **Never blindly repeat Slow after failure.** Reuse unaffected passes and account for every failed or unrun file. Test-only edits MUST rerun only exact changed/failing files. Local production fixes MUST rerun only suites and journeys mapped to the fix and shared dependencies via `npm run test:impact`. Broad production fixes require listing every Slow tag. For a failing test, verify whether it exposes a reproducible production bug; if it is flaky, delete it rather than nursing or rerolling it.
+Fast + CI cover interrupt and one deterministic fault/recovery. Keep crash storms/leak stress in Slow. No full Slow in children/intermediate rounds. Report timings. Reuse passes, retest failures/changes only. Test deterministic observable behavior. Delete flakes without reproducible defects. Log mock replacements in service/tests/corpus/README.md.
 
-Regression tests must justify their maintenance cost. Keep a [regression test](.agents/skills/test/SKILL.md#evidence-for-regression-tests) only if it reproduces a historical defect or caught a real defect during development.
+Before main merge/live reload with OS/process/path/Git/storage/dependency/CI or core session/protocol risk run Linux + Windows `npm run verify:ci -- --ref <sha>` serially project-wide in owning session/worktree. Batch intermediate work. Honor and note explicit skip/defer immediately. Follow verify-ci for validity and BOX_NOT_FOUND.
 
-| Tier / command        | Scope & target                                                                                                                                                                                                           |
-| --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `npm run check`       | Format, lint, TypeScript types (`service`, `webview`, `root`), guide links/commands, service/webview import layers, telemetry actions, font assets, UI button/icon TSX AST contracts.                                    |
-| `npm run test:fast`   | Daily usability (Node/jsdom, no Chromium): send, stream, Stop, cancel, steer, switch/reconnect, Lead–Worker, Aside, model/effort. Target 3–5 s (≤10 s p99). Filter: `npm run test:fast -w <service\|webview> -- <file>`. |
-| `npm run test:impact` | Preview with `-- --dry-run [base]` or `-- --json --files <paths>`. Only targeted plans execute directly.                                                                                                                 |
-| `npm run test:slow`   | Explicit tags only. Preview with `-- --dry-run <tags>`. Full inventory includes remaining units, Chromium, journeys and stress. Target 90–180 s. Report actual durations.                                                |
-| `npm run test:ci`     | Cross-platform Linux + Windows suite (Fast + Slow + real offline Pi on Linux). 10-minute hard ceiling per CI job.                                                                                                        |
-| `npm run build`       | Builds `webview` then `service` bundles into `dist/`.                                                                                                                                                                    |
-
-- **Cross-platform CI gate (when to run vs. skip):**
-  - **Run BEFORE merge and live reload:** Assemble the linear integration candidate on a branch and run one serialized, independent read-only Linux + Windows verification pass with `npm run verify:ci` in the project's persistent CI verification session (`.agents/skills/verify-ci/SKILL.md`) **before** fast-forwarding `main` or reloading the live service whenever the candidate touches high-blast-radius or cross-platform contracts: CI workflows, runtime/dependency upgrades or lockfiles (`package-lock.json`, Pi/`pi-subagents`, Codex, ACP SDK, Playwright), build/test harnesses (`scripts/`), process trees/signals, paths/file locks, Git/worktrees, persistence/recovery, OS-specific logic (`win32`/Linux), or core session/protocol/event-flow lifecycle (Stop, reconnect, subagent/background projection). The lead is pre-authorized to run this pass; strictly reuse `npm run verify:ci` with mechanical `.github/workflows/ci.yml` step parity, and never release an `agent-box` lease before tests pass. On `BOX_NOT_FOUND`, stop and ask the user whether to install `agent-box`, push to hosted CI, or skip; never improvise a transport. By default, do not merge or reload first and defer CI afterward for these changes. Judge invalidation by **file content (`tree` / diff)**, not commit metadata: a tree-identical squash or reword (`git diff <verified> <final>` empty) or a pure docs-only follow-up does **not** invalidate a green pass, whereas any code/config/dependency change or conflict resolution does.
-  - **Skip pre-reload CI (or batch once before push):** Do not run cloud CI for pure `webview/` UI/CSS/layout/copy polish, isolated visual tweaks verified via `preview:ui` + targeted browser tests, pure docs/comments/skills/AGENTS edits, or intermediate local iterations that will soon be stacked into a larger batch. For those reversible changes, local checks + targeted tests suffice for merge and live reload; if unpushed commits on `main` (`origin/main..main`) later accumulate any gate-triggering change, run one batched CI pass before pushing.
-  - **Explicit owner bypass:** This gate is a default safeguard, never a reason to block or lecture the owner. If the owner explicitly asks to skip or defer CI (e.g. to ship and reload an urgent P0 fix immediately), honor it literally using local checks and targeted tests, and simply note that cross-platform CI remains deferred.
-- **Fault placement:** Put deliberate user interrupt/abort and a single deterministic crash, nonzero process exit, or disconnect/recovery in Fast and cross-platform CI. Keep crash storms, repeated/mid-write kills, and orphan/leak stress in Slow only. Only keep a race regression if it is deterministic; delete any flaky or timing-dependent test outright.
-- **Mock replacement:** Use recorded backend frames, anonymized cache shapes, and replayed user actions for behavior chains. Before removing a mock, record its regression guard, equivalent replacement, and OS coverage in [service/tests/corpus/README.md](service/tests/corpus/README.md).
-- **Local dev/test gotchas:**
-  - `VERBOSE=1` prints detailed Vitest output.
-  - Missing Chromium: run `npx playwright install chromium` once (add `--with-deps` on Linux).
-  - Each local test pool defaults to two workers. Service and webview can overlap. Set `YAAT_TEST_MAX_WORKERS=1` only to serialize. CI sizes pools from host capacity. Wait for the printed lock holder PID when another checkout is running.
-  - Host `commit.gpgsign=true` hangs temp Git repo tests: prefix with `GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=commit.gpgsign GIT_CONFIG_VALUE_0=false`.
+Missing Chromium? Run `npx playwright install chromium` (--with-deps on Linux). Wait for lock PID or serialize via YAAT_TEST_MAX_WORKERS=1. For signing hangs prefix tests with `GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=commit.gpgsign GIT_CONFIG_VALUE_0=false`.

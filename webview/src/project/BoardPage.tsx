@@ -1,3 +1,4 @@
+import { ISSUE_STATES } from "../../../shared/workspace-types";
 import { WorkContext } from "./WorkHistory";
 import { exitPanel } from "../ui/useExitMotion";
 import type { ReactNode } from "react";
@@ -20,8 +21,8 @@ import { PHONE } from "../ui/viewportFacts";
 import type { BoardTarget, SessionInfo } from "./board";
 import "./BoardPage.css";
 import { STATUS_LABEL } from "./ObjectiveDetail";
-import { DEFAULT_ISSUE_FILTER, OPEN_STATES } from "./issues";
-import { IssueBoard, IssueNav, ISSUE_STATES, ISSUE_STATE_LABEL, useIssueBoard } from "./IssuesView";
+import { DEFAULT_ISSUE_FILTER } from "./issues";
+import { IssueBoard, IssueNav, ISSUE_STATE_LABEL, useIssueBoard } from "./IssuesView";
 import { NameInput } from "./NameInput";
 import { useDocumentNavigation } from "../documents/useDocumentNavigation";
 import { NotesView, reachable } from "./NotesView";
@@ -47,6 +48,7 @@ export const BoardPage = memo(function BoardPage({
   onRename,
   onArchive,
   onSeal,
+  onUnseal,
   onDelete,
 }: {
   project: Project;
@@ -61,6 +63,7 @@ export const BoardPage = memo(function BoardPage({
   // File the project away (true) or bring it back (false).
   onArchive?: (archived: boolean) => void;
   onSeal?: () => void;
+  onUnseal?: () => void;
   onDelete: () => void;
 }) {
   const tr = useProjectT();
@@ -139,10 +142,7 @@ export const BoardPage = memo(function BoardPage({
       (target.kind === "board" && objectives.some((o) => o.id === target.id))
     )
       openObjective(target.id);
-    else if (
-      target.kind === "issue" ||
-      (target.kind === "board" && issueBoard.entries.some((e) => e.issue.id === target.id))
-    )
+    else if (target.kind === "issue" || (target.kind === "board" && issueBoard.byId.has(target.id)))
       openIssue(target.id);
     else {
       const moduleTarget =
@@ -156,14 +156,14 @@ export const BoardPage = memo(function BoardPage({
       activate("issues");
       setSelectedIssue(null);
       revealGroup.current = moduleTarget ? undefined : target.id;
-      setIssueFilter({ ...DEFAULT_ISSUE_FILTER, module, states: ISSUE_STATES });
+      setIssueFilter({ ...DEFAULT_ISSUE_FILTER, module, states: [...ISSUE_STATES] });
     }
   }, [
     target,
     openRef,
     objectives,
     openObjective,
-    issueBoard.entries,
+    issueBoard.byId,
     issueBoard.modules,
     openIssue,
     activate,
@@ -269,7 +269,7 @@ export const BoardPage = memo(function BoardPage({
   const summaryParts = showIssues
     ? [
         issueFilter.module,
-        statusSummary(issueFilter.states, OPEN_STATES, ISSUE_STATE_LABEL),
+        statusSummary(issueFilter.states, DEFAULT_ISSUE_FILTER.states, ISSUE_STATE_LABEL),
         ...issueFilter.evidence,
         ...issueFilter.tags,
       ]
@@ -378,14 +378,13 @@ export const BoardPage = memo(function BoardPage({
               </span>
             )}
             <div className="bp-head-actions">
-              {!sealed && (
-                <ProjectActionsMenu
-                  archived={Boolean(project.archivedAt)}
-                  onArchive={onArchive}
-                  onSeal={onSeal}
-                  onDelete={onDelete}
-                />
-              )}
+              <ProjectActionsMenu
+                archived={Boolean(project.archivedAt)}
+                onArchive={sealed ? undefined : onArchive}
+                onSeal={sealed ? undefined : onSeal}
+                onUnseal={sealed ? onUnseal : undefined}
+                onDelete={onDelete}
+              />
               {canBoxCapture && (
                 <button
                   type="button"
@@ -428,7 +427,6 @@ export const BoardPage = memo(function BoardPage({
             )
           ) : showIssues ? (
             <IssueBoard
-              issues={issues}
               state={issueBoard}
               objectives={objectives}
               mainRef={mainRef}
@@ -503,11 +501,13 @@ function ProjectActionsMenu({
   archived,
   onArchive,
   onSeal,
+  onUnseal,
   onDelete,
 }: {
   archived: boolean;
   onArchive?: (archived: boolean) => void;
   onSeal?: () => void;
+  onUnseal?: () => void;
   onDelete: () => void;
 }) {
   const tr = useProjectT();
@@ -573,6 +573,12 @@ function ProjectActionsMenu({
           <button type="button" className="bp-action-seal" onClick={() => choose(onSeal)}>
             <Icon name="alert" />
             <span>{tr("sealProject")}</span>
+          </button>
+        )}
+        {onUnseal && (
+          <button type="button" onClick={() => choose(onUnseal)}>
+            <Icon name="undo" />
+            <span>Unseal project</span>
           </button>
         )}
         <button type="button" className="bp-action-delete" onClick={() => choose(onDelete)}>

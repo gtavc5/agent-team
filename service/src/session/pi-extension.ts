@@ -42,9 +42,21 @@ import * as recovery from "./pi-recovery";
 import { GOOGLE_AI_ULTRA, piUltraLimit } from "./pi-ultra-limit";
 import { buildSubagentDelegationPolicy } from "./pi-subagents-policy";
 import type { PiSubagentsDelegation } from "../config/config";
+import { hostPaths } from "../storage/host-paths";
+import {
+  buildPanelGatewayDescription,
+  detectPanelRole,
+  FOLDABLE_SUBAGENT_TOOLS,
+  PANEL_GATEWAY_PARAMETERS,
+  PANEL_GATEWAY_TOOL_NAME,
+  resolveFoldedToolCall,
+  type FoldedToolEntry,
+} from "./pi-panel-folding";
+import { filterRoleSkills } from "./pi-skill-filter";
 
 type QuotaContext = OAuthQuotaContext;
 type Tool = Parameters<ExtensionAPI["registerTool"]>[0];
+type ToolMode = "deferred_search" | "folded_gateway" | "acp_bridge";
 const bus = "subagents:rpc:v1";
 const resetLabel = ({ resetsAt }: QuotaWindow) =>
   resetsAt ? ` (resets ${new Date(resetsAt).toISOString()})` : "";
@@ -207,12 +219,14 @@ export default function piExtension(pi: ExtensionAPI) {
   const readOnlyTools = new Set<string>(READ_ONLY_PI_TOOLS);
   const readOnlyPanelTools = new Set<string>();
   let searchEnabled = false;
+  let foldEnabled = false;
   if (readOnly) {
     pi.on("tool_call", (event) => {
       if (
         !readOnlyTools.has(event.toolName) &&
         !readOnlyPanelTools.has(event.toolName) &&
-        !(searchEnabled && event.toolName === "tool_search")
+        !(searchEnabled && event.toolName === "tool_search") &&
+        !(foldEnabled && event.toolName === PANEL_GATEWAY_TOOL_NAME)
       ) {
         return {
           block: true,
@@ -287,33 +301,240 @@ export default function piExtension(pi: ExtensionAPI) {
   const canSearch = (model: ExtensionContext["model"]) =>
     supportsToolActivation(model) &&
     pi.getAllTools().some((t) => t.name === "tool_search" && t.reachesTools);
-  function select(active: string[], search: boolean) {
+  const toolModeFor = (model: ExtensionContext["model"]): ToolMode => {
+    if (model?.provider === bundledProvider.id) return "acp_bridge";
+    return canSearch(model) ? "deferred_search" : "folded_gateway";
+  };
+
+  let toolMode: ToolMode = "folded_gateway";
+  let gatewayRegistered = false;
+  let gatewayActive = false;
+  let gatewaySignature = "";
+  let gatewayDefinition: Tool | undefined;
+
+  function collectFoldedTools(activeNames: ReadonlySet<string>): Map<string, FoldedToolEntry> {
+    const folded = new Map<string, FoldedToolEntry>();
+    for (const tool of toolset?.tools ?? []) {
+      if (!owned.has(tool.name) || tool.tier !== "deferred") continue;
+      if (readOnly && tool.access !== "read") continue;
+      folded.set(tool.name, {
+        name: tool.name,
+        description: tool.description,
+        inputSchema: tool.schema,
+        source: "panel",
+        access: tool.access,
+      });
+    }
+    if (!readOnly) {
+      for (const info of pi.getAllTools()) {
+        if (
+          !activeNames.has(info.name) ||
+          !FOLDABLE_SUBAGENT_TOOLS.has(info.name) ||
+          owned.has(info.name) ||
+          info.exposure === "hidden" ||
+          info.exposure === "model-only"
+        ) {
+          continue;
+        }
+        folded.set(info.name, {
+          name: info.name,
+          description: info.description ?? "",
+          inputSchema: object(info.parameters),
+          source: "nested",
+          access: "write",
+        });
+      }
+    }
+    return folded;
+  }
+
+  function collectFoldedToolsFromLoadout(
+    declared: readonly { name: string; description?: string; parameters?: unknown }[],
+  ): Map<string, FoldedToolEntry> {
+    const folded = new Map<string, FoldedToolEntry>();
+    for (const tool of toolset?.tools ?? []) {
+      if (!owned.has(tool.name) || tool.tier !== "deferred") continue;
+      if (readOnly && tool.access !== "read") continue;
+      folded.set(tool.name, {
+        name: tool.name,
+        description: tool.description,
+        inputSchema: tool.schema,
+        source: "panel",
+        access: tool.access,
+      });
+    }
+    if (!readOnly) {
+      for (const info of declared) {
+        if (!FOLDABLE_SUBAGENT_TOOLS.has(info.name) || owned.has(info.name)) continue;
+        folded.set(info.name, {
+          name: info.name,
+          description: info.description ?? "",
+          inputSchema: object(info.parameters),
+          source: "nested",
+          access: "write",
+        });
+      }
+    }
+    return folded;
+  }
+
+  function hideGateway() {
+    if (gatewayRegistered && gatewayDefinition && gatewayDefinition.exposure !== "hidden") {
+      gatewayDefinition = { ...gatewayDefinition, exposure: "hidden" };
+      pi.registerTool(gatewayDefinition);
+    }
+    gatewayActive = false;
+  }
+
+  function syncGateway(mode: ToolMode, activeNames: ReadonlySet<string>): boolean {
+    if (!connected || mode !== "folded_gateway") {
+      hideGateway();
+      return false;
+    }
+    if (!gatewayRegistered && pi.getAllTools().some((t) => t.name === PANEL_GATEWAY_TOOL_NAME)) {
+      gatewayActive = false;
+      return false;
+    }
+    const folded = collectFoldedTools(activeNames);
+    if (folded.size === 0) {
+      hideGateway();
+      return false;
+    }
+    const description = buildPanelGatewayDescription([...folded.values()]);
+    const signature = JSON.stringify({ readOnly, description });
+    if (
+      !gatewayRegistered ||
+      gatewaySignature !== signature ||
+      gatewayDefinition?.exposure === "hidden"
+    ) {
+      const definition: Tool = {
+        name: PANEL_GATEWAY_TOOL_NAME,
+        label: PANEL_GATEWAY_TOOL_NAME,
+        description,
+        parameters: PANEL_GATEWAY_PARAMETERS,
+        exposure: "direct",
+        ...(readOnly ? { annotations: { readOnlyHint: true } } : {}),
+        prepareArguments(args) {
+          const [error] = Errors(PANEL_GATEWAY_PARAMETERS, args);
+          if (error)
+            throw new Error(`${PANEL_GATEWAY_TOOL_NAME}${error.instancePath} ${error.message}`);
+          return args;
+        },
+        prepareLoadout(loadout) {
+          if (!connected || toolMode !== "folded_gateway") return undefined;
+          const liveFolded = collectFoldedToolsFromLoadout(loadout.declared);
+          if (liveFolded.size === 0) return undefined;
+          const hiddenDeclarations = [...liveFolded.values()]
+            .filter((entry) => entry.source === "nested")
+            .map((entry) => entry.name);
+          return {
+            ...(hiddenDeclarations.length ? { hiddenDeclarations } : {}),
+            descriptions: {
+              [PANEL_GATEWAY_TOOL_NAME]: buildPanelGatewayDescription([...liveFolded.values()]),
+            },
+          };
+        },
+        directCallError(toolName, loadout) {
+          if (!connected || toolMode !== "folded_gateway") return undefined;
+          const liveFolded = collectFoldedToolsFromLoadout(loadout.declared);
+          if (!liveFolded.has(toolName)) return undefined;
+          return `Tool "${toolName}" is folded under ${PANEL_GATEWAY_TOOL_NAME}. Call ${PANEL_GATEWAY_TOOL_NAME} with {"action":"call","tool":${JSON.stringify(toolName)},"arguments":{...}} or {"action":"describe","tool":${JSON.stringify(toolName)}}.`;
+        },
+        async execute(callId, params: unknown, cancel = signal, onUpdate, execCtx) {
+          if (!connected || toolMode !== "folded_gateway") {
+            throw new Error("Panel tool gateway is not active");
+          }
+          const liveFolded = collectFoldedTools(new Set(pi.getActiveTools()));
+          const resolved = resolveFoldedToolCall(params, liveFolded, { readOnly });
+          if (resolved.kind === "error") throw new Error(resolved.message);
+          if (resolved.kind === "reply") {
+            return { content: [{ type: "text", text: resolved.text }], details: {} };
+          }
+          const { target, arguments: targetArgs } = resolved;
+          if (target.source === "panel") {
+            const [error] = Errors(target.inputSchema as Tool["parameters"], targetArgs);
+            if (error) throw new Error(`${target.name}${error.instancePath} ${error.message}`);
+            if (!connected || !peer) throw new Error("Panel connection unavailable");
+            const { text, isError } = (await peer.request(
+              { kind: "call" as const, name: target.name, params: targetArgs, callId },
+              cancel,
+            )) as { text: string; isError: boolean };
+            if (isError) throw new Error(text);
+            return { content: [{ type: "text", text }], details: {} };
+          }
+          if (readOnly) {
+            throw new Error("Read-only aside session cannot invoke subagent tools");
+          }
+          if (typeof execCtx?.executeTool !== "function") {
+            throw new Error(
+              `Cannot invoke folded tool "${target.name}": nested tool execution is unavailable`,
+            );
+          }
+          const outcome = await execCtx.executeTool(target.name, targetArgs, {
+            signal: cancel,
+            onUpdate,
+          });
+          if (outcome.isError) {
+            const errorText = outcome.result.content
+              .filter((part): part is { type: "text"; text: string } => part.type === "text")
+              .map((part) => part.text)
+              .join("\n");
+            throw new Error(errorText || `${target.name} failed`);
+          }
+          return {
+            content: outcome.result.content,
+            details: outcome.result.details ?? {},
+          };
+        },
+      };
+      pi.registerTool(definition);
+      gatewayDefinition = definition;
+      gatewayRegistered = true;
+      gatewaySignature = signature;
+    }
+    gatewayActive = true;
+    return true;
+  }
+
+  function select(active: string[], mode: ToolMode, gatewayNeeded: boolean) {
     const selected = new Set(
-      active.filter((name) => (readOnly ? readOnlyTools.has(name) : !owned.has(name))),
+      active.filter((name) =>
+        gatewayRegistered && name === PANEL_GATEWAY_TOOL_NAME
+          ? false
+          : readOnly
+            ? readOnlyTools.has(name)
+            : !owned.has(name),
+      ),
     );
     if (!connected) return [...selected];
     for (const tool of toolset?.tools ?? []) {
       if (!owned.has(tool.name)) continue;
       if (tool.tier === "deferred") {
+        if (mode === "folded_gateway" && gatewayNeeded) continue;
         const activated = active.includes(tool.name) && !eagerOnly.has(tool.name);
-        if (search) {
+        if (mode === "deferred_search") {
           selected.add("tool_search");
           eagerOnly.delete(tool.name);
           if (!activated) continue;
-        } else if (!activated) eagerOnly.add(tool.name);
+        } else if (!activated) {
+          eagerOnly.add(tool.name);
+        }
       }
       selected.add(tool.name);
     }
+    if (mode === "folded_gateway" && gatewayNeeded) selected.add(PANEL_GATEWAY_TOOL_NAME);
     return [...selected];
   }
 
   // Withdraw only the search activation that YAAT supplied. Pi and other extensions
   // may already have selected the same loader for their own tools.
   let addedSearch = false;
-  function syncSelection(active: string[], search: boolean) {
+  function syncSelection(active: string[], mode: ToolMode) {
     const base = addedSearch ? active.filter((name) => name !== "tool_search") : active;
-    const next = select(base, search);
+    const gatewayNeeded = syncGateway(mode, new Set(base));
+    const next = select(base, mode, gatewayNeeded);
     addedSearch = !base.includes("tool_search") && next.includes("tool_search");
+    foldEnabled = connected && mode === "folded_gateway" && gatewayNeeded;
     pi.setActiveTools(next);
     return next;
   }
@@ -446,6 +667,7 @@ export default function piExtension(pi: ExtensionAPI) {
           ctx.modelRegistry,
           f.target,
           live,
+          ctx.getSystemPrompt(),
         );
       }
       if (!socket.signal.aborted) socket.send({ ...reply, result });
@@ -527,8 +749,9 @@ export default function piExtension(pi: ExtensionAPI) {
           if (frame.kind === "toolset") {
             apply(frame, restore);
             connected = true;
-            searchEnabled = canSearch(ctx.model);
-            syncSelection([...pi.getActiveTools(), ...restore], searchEnabled);
+            toolMode = toolModeFor(ctx.model);
+            searchEnabled = toolMode === "deferred_search";
+            syncSelection([...pi.getActiveTools(), ...restore], toolMode);
             restore = [];
             report.ownerToolNames = names();
             socket.send({ kind: "ready", report });
@@ -545,9 +768,12 @@ export default function piExtension(pi: ExtensionAPI) {
       if (connected)
         restore = pi.getActiveTools().filter((name) => owned.has(name) && !eagerOnly.has(name));
       connected = false;
+      searchEnabled = false;
+      foldEnabled = false;
       if (readOnly) readOnlyPanelTools.clear();
+      hideGateway();
       for (const name of owned.keys()) hide(name);
-      syncSelection(pi.getActiveTools(), false);
+      syncSelection(pi.getActiveTools(), toolMode);
       await delay(250, undefined, { signal }).catch(() => undefined);
     }
   }
@@ -610,19 +836,42 @@ export default function piExtension(pi: ExtensionAPI) {
     }
 
     const options = event.systemPromptOptions;
-    const search = canSearch(ctx.model);
-    if (connected && search !== searchEnabled) {
-      // Pi starts each turn from its base loadout. Persist a model switch there as well.
-      searchEnabled = search;
-      const active = syncSelection(pi.getActiveTools(), search);
+    const nextMode = toolModeFor(ctx.model);
+    const modeChanged = connected && nextMode !== toolMode;
+    const gatewayBefore = gatewayActive;
+    if (connected) {
+      toolMode = nextMode;
+      searchEnabled = nextMode === "deferred_search";
+    }
+    const gatewayNeeded = connected ? syncGateway(nextMode, new Set(options.selectedTools)) : false;
+    foldEnabled = connected && nextMode === "folded_gateway" && gatewayNeeded;
+    if (connected && (modeChanged || gatewayNeeded !== gatewayBefore)) {
+      // Pi starts each turn from its base loadout. Persist a model switch or gateway activation there as well.
+      const active = syncSelection(pi.getActiveTools(), nextMode);
       options.selectedTools = [
         ...options.selectedTools.filter(
-          (name) => !owned.has(name) && (name !== "tool_search" || active.includes(name)),
+          (name) =>
+            !owned.has(name) &&
+            !(gatewayRegistered && name === PANEL_GATEWAY_TOOL_NAME) &&
+            (name !== "tool_search" || active.includes(name)),
         ),
-        ...active.filter((name) => owned.has(name)),
+        ...active.filter(
+          (name) => owned.has(name) || (gatewayRegistered && name === PANEL_GATEWAY_TOOL_NAME),
+        ),
       ];
     }
-    options.selectedTools = select(options.selectedTools, search);
+    options.selectedTools = select(options.selectedTools, nextMode, gatewayNeeded);
+    if (Array.isArray(options.skills)) {
+      // Classify from the full last-known panel toolset so transient disconnects and colliding
+      // third-party tool names never reopen personal host skills in project sessions.
+      const role = detectPanelRole(toolset?.tools.map((t) => t.name) ?? [], readOnly);
+      options.skills = filterRoleSkills(options.skills, {
+        role,
+        agentDir: env.PI_CODING_AGENT_DIR,
+        hostPiAgentDir: hostPaths(env).piAgent,
+        piSubagentsRoot: env.YAAT_PI_SUBAGENTS_ROOT,
+      });
+    }
     options.sections.agent_team_panel = connected ? (toolset?.instructions ?? "") : "";
     const instructions = providerCapabilities(ctx.model?.provider).instructions;
     if (instructions) options.sections.provider_panel = instructions;
@@ -722,7 +971,12 @@ export default function piExtension(pi: ExtensionAPI) {
       current.some((m) => m.role === "compactionSummary"),
       ctx.signal ?? signal,
     ).then((live) => ({
-      messages: projectStatelessContext(current, live),
+      messages: projectStatelessContext(
+        current,
+        live,
+        () => ctx.sessionManager.buildSessionProjection(),
+        (type, data) => pi.appendEntry(type, data),
+      ),
     }));
   });
 

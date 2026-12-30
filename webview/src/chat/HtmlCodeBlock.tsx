@@ -23,7 +23,11 @@ export function HtmlCodeBlock({
       {...props}
       label="HTML"
       notice={
-        streaming ? "Incomplete fence" : hasExternalRefs ? "External resources blocked" : undefined
+        streaming
+          ? "Incomplete HTML block"
+          : hasExternalRefs
+            ? "External resources blocked"
+            : undefined
       }
       panelAction={
         onOpenRaw && (

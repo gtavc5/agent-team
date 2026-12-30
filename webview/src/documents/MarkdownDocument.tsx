@@ -1,6 +1,6 @@
 import { Toast, type Notice } from "../ui/Toast";
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
-import { copySelectionAsMarkdown, copyText } from "../ui/clipboard";
+import { copySelectionAsMarkdown } from "../ui/clipboard";
 import { DocumentLinkContext, MdBlock, ImagePathContext } from "../chat/markdown";
 import { FileOpenContext, parseFileRef } from "../ui/fileRef";
 import { documentPlugins } from "./documentPlugins";
@@ -242,20 +242,7 @@ export function MarkdownDocument({
     },
     [onOpenLine, onOpenFile, scrollToFragment],
   );
-  const extensions = useMemo(
-    () =>
-      documentPlugins(prefix, (slug) => {
-        const ref = `./${encodeURIComponent(fileName)}#${slug}`;
-        void copyText(ref).then((ok) =>
-          showNotice(
-            ok
-              ? { title: `Copied ${ref}`, tone: "success" }
-              : { title: "Copy failed", tone: "error" },
-          ),
-        );
-      }),
-    [prefix, fileName, showNotice],
-  );
+  const extensions = useMemo(() => documentPlugins(prefix, fileName), [prefix, fileName]);
   const openInlineFileRef = useCallback(
     (ref: string) => {
       const parsed = parseFileRef(ref) ?? { path: ref };

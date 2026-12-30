@@ -93,10 +93,168 @@ export async function gitWorktrees(root: string): Promise<string[]> {
   return paths.length ? paths.map((p) => path.normalize(p)) : [root];
 }
 
+// Full HEAD SHA captured synchronously at code_blind dispatch; undefined outside git.
+export function gitHeadFullSync(cwd: string): string | undefined {
+  try {
+    const out = execFileSync("git", ["-C", cwd, "rev-parse", "--verify", "HEAD"], {
+      encoding: "utf-8",
+      timeout: 4000,
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    return out || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 // The commit a folder is at, abbreviated; undefined outside git.
 export async function gitHead(cwd: string): Promise<string | undefined> {
   const out = await run("git", ["rev-parse", "--short=9", "HEAD"], cwd, 4000);
   return out?.trim() || undefined;
+}
+
+const EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+const MAX_REVIEW_DIFF_CHARS = 10_000;
+const MAX_REVIEW_STAT_CHARS = 2_000;
+const MAX_RANGE_DIFF_CHARS = 4_000;
+
+function trimReviewOutput(text: string, limit: number): string {
+  const clean = text.trimEnd();
+  return clean.length <= limit ? clean : `${clean.slice(0, limit)}\n…[truncated]`;
+}
+
+export type GitReviewSnapshotResult =
+  | {
+      ok: true;
+      cwd: string;
+      baseSha: string;
+      headSha: string;
+      previousHeadSha?: string;
+      rebased?: boolean;
+      diffStat?: string;
+      diffExcerpt?: string;
+    }
+  | { ok: false; error: string };
+
+// Captures the committed Git candidate for a host-routed `code_blind` review.
+// Runs outside the project commit lock so slow git calls never stall other work.
+export async function gitReviewSnapshot(
+  cwd: string,
+  previousHeadSha?: string,
+  previousBaseSha?: string,
+): Promise<GitReviewSnapshotResult> {
+  const head = (await run("git", ["rev-parse", "--verify", "HEAD"], cwd, 5000))?.trim();
+  if (!head) {
+    return {
+      ok: false,
+      error: "code_blind review requires a Git repository with at least one commit.",
+    };
+  }
+  const porcelain = await run(
+    "git",
+    [
+      "--no-optional-locks",
+      "status",
+      "--porcelain",
+      "--untracked-files=no",
+      "--ignore-submodules=untracked",
+    ],
+    cwd,
+    5000,
+  );
+  if (porcelain === null) {
+    return { ok: false, error: "Could not inspect Git working tree status for code_blind review." };
+  }
+  if (porcelain.trim().length > 0) {
+    return {
+      ok: false,
+      error:
+        "Working tree has uncommitted changes to tracked files; commit or clean them before finish_task in code_blind review mode.",
+    };
+  }
+  let baseSha: string | undefined;
+  if (
+    previousBaseSha &&
+    previousBaseSha !== EMPTY_TREE &&
+    (await run("git", ["merge-base", "--is-ancestor", previousBaseSha, head], cwd, 4000)) !== null
+  ) {
+    // Preserve dispatchBase even when equal to HEAD so zero-commit deliveries
+    // produce an empty range instead of substituting an unrelated prior commit.
+    baseSha = previousBaseSha;
+  }
+  if (!baseSha) {
+    const remoteHead = (
+      await run(
+        "git",
+        ["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"],
+        cwd,
+        4000,
+      )
+    )?.trim();
+    const baseCandidates = [remoteHead, "origin/main", "origin/master", "main", "master"].filter(
+      (c): c is string => !!c,
+    );
+    for (const ref of baseCandidates) {
+      if (
+        (await run("git", ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`], cwd, 4000)) ===
+        null
+      )
+        continue;
+      const rawMergeBase = await run("git", ["merge-base", ref, head], cwd, 4000);
+      const mergeBase = rawMergeBase?.trim();
+      if (mergeBase && mergeBase !== head) {
+        baseSha = mergeBase;
+        break;
+      }
+    }
+  }
+  if (!baseSha) {
+    baseSha =
+      (await run("git", ["rev-parse", "--verify", "--quiet", "HEAD~1"], cwd, 4000))?.trim() ||
+      EMPTY_TREE;
+  }
+
+  let rebased = false;
+  let range = `${baseSha}..${head}`;
+  let rangeDiffText: string | undefined;
+  if (previousHeadSha) {
+    const ancestor =
+      (await run("git", ["merge-base", "--is-ancestor", previousHeadSha, head], cwd, 4000)) !==
+      null;
+    if (ancestor) {
+      range = `${previousHeadSha}..${head}`;
+    } else {
+      rebased = true;
+      range = `${baseSha}..${head}`;
+      if (previousBaseSha && previousBaseSha !== EMPTY_TREE) {
+        const rd = await run(
+          "git",
+          ["range-diff", `${previousBaseSha}..${previousHeadSha}`, `${baseSha}..${head}`],
+          cwd,
+          5000,
+        );
+        if (rd?.trim()) rangeDiffText = trimReviewOutput(rd, MAX_RANGE_DIFF_CHARS);
+      }
+    }
+  }
+
+  const stat = await run("git", ["diff", "--stat", range], cwd, 5000);
+  const diff = await run("git", ["diff", range], cwd, 5000);
+  const parts: string[] = [];
+  if (rangeDiffText) parts.push(`git range-diff:\n${rangeDiffText}`);
+  if (diff?.trim()) parts.push(trimReviewOutput(diff, MAX_REVIEW_DIFF_CHARS));
+  else parts.push("(no diff in commit range)");
+
+  return {
+    ok: true,
+    cwd,
+    baseSha,
+    headSha: head,
+    ...(previousHeadSha && { previousHeadSha }),
+    ...(rebased && { rebased: true }),
+    ...(stat?.trim() && { diffStat: trimReviewOutput(stat, MAX_REVIEW_STAT_CHARS) }),
+    diffExcerpt: parts.join("\n\n"),
+  };
 }
 
 // How many commits HEAD has that `commit` does not; undefined when the

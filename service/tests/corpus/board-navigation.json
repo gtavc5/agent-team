@@ -1,0 +1,78 @@
+{
+  "source": "Playwright Chromium, trusted DOM actions on the isolated YAAT Demo server",
+  "recordedAt": "2026-12-29T17:14:02.394Z",
+  "denied": {
+    "status": 403,
+    "error": "Permission denied"
+  },
+  "actions": {
+    "denied": ["button[aria-label=\"Objectives of agent-team\"]", ".board-page >> text=\"Notes\""],
+    "dropped": [
+      ".board-page >> text=\"Objectives\"",
+      ".bp-chip:has-text(\"Dropped\")",
+      "[data-objective=\"infra/windows\"]"
+    ],
+    "objective": ["[data-objective=\"infra/deploy-preview\"]"],
+    "source": [".board-page >> text=\"src/server/a.cpp:12\""],
+    "ambiguous": [
+      {
+        "key": "Escape"
+      },
+      ".board-page >> text=\"notes/release/docs-truth.md\"",
+      ".board-page >> text=\"cli/format.md\""
+    ],
+    "choice": [".board-page >> text=\"notes/rules/cli/format.md\""],
+    "relative": [
+      {
+        "key": "Escape"
+      },
+      ".board-page >> text=\"notes/release/docs-truth.md\"",
+      ".board-page >> text=\"the ideas\""
+    ],
+    "returnToDetail": [
+      {
+        "key": "Escape"
+      }
+    ],
+    "back": [
+      {
+        "key": "Escape"
+      }
+    ],
+    "suffix": [
+      ".board-page >> text=\"Notes\"",
+      "[title=\"notes/ideas.md\"]",
+      ".board-page >> text=\"rules/cli.md\""
+    ],
+    "engine": [".board-page >> text=\"the engine\""],
+    "issue": ["[title=\"notes/ideas.md\"]", ".issue-ref:text-is(\"04-12#1\")"],
+    "search": [
+      {
+        "search": "F7"
+      }
+    ],
+    "duplicate": ["[data-issue=\"F7\"] .bi-tag"],
+    "related": [".issue-ref:text-is(\"b#1\")"],
+    "filter": [
+      {
+        "search": "Related"
+      }
+    ],
+    "clear": [
+      {
+        "key": "Escape"
+      }
+    ],
+    "closeIssue": [
+      {
+        "key": "Escape"
+      }
+    ],
+    "closeBoard": [
+      {
+        "key": "Escape"
+      }
+    ],
+    "diff": ["button[aria-label=\"Changes\"]", "[title=\"webview/src/styles.css\"]"]
+  }
+}

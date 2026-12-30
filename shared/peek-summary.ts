@@ -1,7 +1,12 @@
 import { agentPreview, conclusionText, replyPreview, userPreview } from "./reply-preview";
 import { isOutstandingSubagentStatus } from "./subagent-status";
 import type { StreamEvent } from "./stream-events";
-import type { AgentTurnProgress, BackgroundTask, WireMessage } from "./workspace-types";
+import type {
+  AgentTurnProgress,
+  BackgroundTask,
+  SessionPreview,
+  WireMessage,
+} from "./workspace-types";
 
 const PEEK_PREVIEW_MAX = 240;
 const SUBAGENT_LABEL_MAX = 24;
@@ -67,18 +72,80 @@ export function summarizeLastPreview(
   return undefined;
 }
 
-function findTurnPromptPreview(
+// A session has one latest exchange, even if several agents share the room.
+// Empty streaming placeholders and system notices are not new speakers.
+export function summarizeSessionPreview(messages: readonly WireMessage[]): SessionPreview {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const last = messages[i];
+    const lastPreview = messagePreview(last);
+    if (!lastPreview) continue;
+    if (last.kind === "user") {
+      return { lastPreview, lastExchange: { kind: "user", id: last.id, from: last.from } };
+    }
+    const input = findTurnPrompt(messages, i);
+    const text = input && messagePreview(input);
+    return {
+      lastPreview,
+      lastExchange: {
+        kind: "agent",
+        id: last.id,
+        agentId: last.agentId,
+        ...(input && text && { prompt: { id: input.id, text, from: input.from } }),
+      },
+    };
+  }
+  return { lastExchange: null };
+}
+
+export function summarizeLastExchange(
   messages: readonly WireMessage[],
-  replyIndex: number,
-  replyTo?: string,
-): string | undefined {
-  if (replyTo) {
-    for (let i = replyIndex - 1; i >= 0; i--) {
-      if (messages[i].id === replyTo) return messagePreview(messages[i]);
+  agentId?: string | null,
+): { prompt?: string; reply?: string } {
+  let replyIndex = -1;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (m.kind === "agent" && (!agentId || m.agentId === agentId)) {
+      replyIndex = i;
+      break;
     }
   }
-  for (let i = replyIndex - 1; i >= 0; i--) {
-    if (messages[i].kind === "user") return messagePreview(messages[i]);
+  if (replyIndex >= 0) {
+    const reply = messagePreview(messages[replyIndex]);
+    const input = findTurnPrompt(messages, replyIndex);
+    const prompt = input && messagePreview(input);
+    // If a newer user turn sits after the last agent reply, prefer it as the latest prompt.
+    let newerPrompt: string | undefined;
+    for (let i = messages.length - 1; i > replyIndex; i--) {
+      if (messages[i].kind === "user") {
+        newerPrompt = messagePreview(messages[i]);
+        if (newerPrompt) break;
+      }
+    }
+    return {
+      ...(newerPrompt || prompt ? { prompt: newerPrompt ?? prompt } : {}),
+      ...(reply ? { reply } : {}),
+    };
+  }
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i].kind === "user") {
+      const prompt = messagePreview(messages[i]);
+      if (prompt) return { prompt };
+    }
+  }
+  return {};
+}
+
+function findTurnPrompt(messages: readonly WireMessage[], index: number): WireMessage | undefined {
+  const reply = messages[index];
+  for (let i = index - 1; i >= 0; i--) {
+    const input = messages[i];
+    if (input.kind !== "user") continue;
+    if (reply.replyTo) {
+      if (input.id === reply.replyTo) return input;
+      continue;
+    }
+    const to = input.to ?? input.queuedFor;
+    return !to || to === reply.agentId ? input : undefined;
   }
   return undefined;
 }
@@ -193,9 +260,9 @@ export function summarizeTurnProgress(
           : toolCount > 0
             ? "tool"
             : undefined;
-  const preview =
-    (conclusion ? clip(agentPreview(msg), PEEK_PREVIEW_MAX) : undefined) ||
-    findTurnPromptPreview(messages, streamingIndex, msg.replyTo);
+  const reply = conclusion ? clip(agentPreview(msg), PEEK_PREVIEW_MAX) : undefined;
+  const input = reply ? undefined : findTurnPrompt(messages, streamingIndex);
+  const preview = reply || (input && messagePreview(input));
 
   return {
     toolCount,
@@ -206,5 +273,6 @@ export function summarizeTurnProgress(
     ...(backgroundCount > 0 && { backgroundCount }),
     ...(backgroundLabel && { backgroundLabel }),
     ...(preview && { preview }),
+    ...(preview && input && { previewPrompt: { id: input.id, from: input.from } }),
   };
 }

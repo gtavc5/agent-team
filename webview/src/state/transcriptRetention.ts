@@ -106,7 +106,10 @@ export function retainInactiveTranscripts(
     const loaded = messages.length > 0 && workspace.messagesLoaded === true;
     retained[index] = {
       ...workspace,
-      lastPreview: workspace.lastPreview ?? summarizeLastPreview(workspace.messages),
+      lastPreview:
+        workspace.lastExchange === undefined
+          ? (workspace.lastPreview ?? summarizeLastPreview(workspace.messages))
+          : workspace.lastPreview,
       messages,
       messagesLoaded: loaded,
       hasMore: loaded,

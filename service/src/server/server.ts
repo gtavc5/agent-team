@@ -155,6 +155,13 @@ export class Server {
     this.telemetry = new TelemetryStore(baseDir, this.config.telemetry);
     applyRuntimeEnvironment(this.config.server.proxy);
     process.env.YAAT_ACP_PERMISSIONS = this.config.pi.acp?.permissions ?? "yolo";
+    if (this.config.pi.acp?.exclude_builtin_skills !== undefined) {
+      process.env.YAAT_ACP_EXCLUDE_BUILTIN_SKILLS = JSON.stringify(
+        this.config.pi.acp.exclude_builtin_skills,
+      );
+    } else {
+      delete process.env.YAAT_ACP_EXCLUDE_BUILTIN_SKILLS;
+    }
 
     this.push = new PushStore(baseDir);
     this.cues = new PushCues(

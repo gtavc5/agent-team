@@ -48,8 +48,8 @@ const SEALED_BLOCKED_WS_TYPES: ReadonlySet<ClientWsType> = new Set([
   "clear_context",
   "add_agent",
   "remove_agent",
+  "set_default_agent",
   "set_reporting",
-  "delete_workspace",
   "cancel_queued",
   "steer_queued",
   "archive_workspace",
@@ -65,6 +65,7 @@ export const ASIDE_BLOCKED_WS_TYPES: ReadonlySet<ClientWsType> = new Set([
   "send_message",
   "add_agent",
   "remove_agent",
+  "set_default_agent",
   "archive_workspace",
   "unarchive_workspace",
   "delete_workspace",
@@ -328,7 +329,9 @@ export class WsMessageRouter {
       case "rename_chat":
         return this.projectAction(ws, () => workspaceHub.renameChat(msg.workspaceId, msg.title));
       case "promote_chat":
-        return this.projectAction(ws, () => workspaceHub.promoteChat(msg.workspaceId));
+        return this.projectAction(ws, () =>
+          workspaceHub.promoteChat(msg.workspaceId, msg.primaryAgentId),
+        );
       case "attach_repo": {
         const root = resolveWorkspacePath(msg.root);
         if (!root) return reject(`Not a directory: ${msg.root}`);
@@ -390,6 +393,9 @@ export class WsMessageRouter {
           }
         });
       }
+
+      case "unseal_project":
+        return this.projectAction(ws, () => projects.unsealProject(msg.projectId));
 
       case "seal_project":
         return this.projectAction(ws, async () => {
@@ -456,7 +462,9 @@ export class WsMessageRouter {
         return transcript.search(ws, msg, (reply) => wsHub.sendJson(ws, reply));
 
       case "delete_workspace":
-        return workspaceHub.deleteWorkspace(msg.workspaceId);
+        if (msg.sessionOnly && workspace?.projectLink?.role === "lead")
+          return reject("This session now leads a project. Use Delete project instead.");
+        return this.projectAction(ws, () => workspaceHub.deleteWorkspace(msg.workspaceId));
 
       case "add_agent": {
         if (!workspace) return wsHub.sendError(ws, "Workspace not found");
@@ -501,17 +509,26 @@ export class WsMessageRouter {
         return;
       }
 
+      case "set_default_agent":
+        return this.projectAction(ws, () =>
+          workspaceHub.setDefaultAgent(msg.workspaceId, msg.agentId),
+        );
+
       case "remove_agent": {
         const { workspaceId, agentId } = msg;
         if (!workspace) return;
         if (workspace.agents.has(agentId))
           schedules.invalidate(workspaceId, workspace.agents.size === 1 ? undefined : agentId);
+        const wasDefault = workspace.agents.get(agentId)?.info.isDefault;
         const dropped = workspace.removeAgent(agentId);
         if (!dropped) return;
+        workspaceHub.applyPanelTools(workspace);
         residency.flush(workspaceId);
         for (const messageId of dropped)
-          wsHub.broadcastMessageRemoved(workspaceId, messageId, workspace.hasQueuedInput);
+          workspaceHub.broadcastMessageRemoved(workspaceId, messageId);
         wsHub.broadcastUI({ type: "agent_removed", workspaceId, agentId });
+        const promoted = wasDefault && workspace.resolveAgent();
+        if (promoted) wsHub.broadcastAgentUpdated(workspaceId, workspace.agentInfo(promoted));
         projects.leadAgentsChanged(workspace);
         workspaceHub.wakeDueSchedules(workspace);
         return;
@@ -576,6 +593,25 @@ export class WsMessageRouter {
         return;
       }
 
+      case "delete_archived_matches": {
+        // Validate the entire confirmation before removing any root. No await between
+        // the checks and deletion: a restore or a project change invalidates the set.
+        const valid = msg.targets.every(({ workspaceId, projectId, archivedAt }) => {
+          const w = registry.root(workspaceId);
+          if (!w || w.archivedAt !== archivedAt || w.sealed) return false;
+          const link = w.projectLink;
+          if (projectId === null) return !link;
+          if (link?.role !== "worker" || link.projectId !== projectId) return false;
+          const project = projects.get(projectId);
+          return project?.status === "active" && project.leadWorkspaceId !== workspaceId;
+        });
+        if (!valid)
+          return reject("Archive changed. Nothing was deleted. Review the matches and try again.");
+        return this.projectAction(ws, () => {
+          for (const { workspaceId } of msg.targets) void workspaceHub.deleteWorkspace(workspaceId);
+        });
+      }
+
       case "purge_archived": {
         // A project goes with its lead; only an explicit delete does that.
         const scope = msg.projectId;
@@ -584,7 +620,7 @@ export class WsMessageRouter {
           const link = w.projectLink;
           if ((link?.projectId ?? null) !== scope) continue;
           if (link?.role === "lead") continue;
-          workspaceHub.deleteWorkspace(w.id);
+          void workspaceHub.deleteWorkspace(w.id);
         }
         return;
       }
@@ -634,8 +670,7 @@ export class WsMessageRouter {
         const removed = cancelled && !anyWorkspace.findMessage(messageId);
         if (cancelled) {
           residency.flush(anyWorkspace.id);
-          if (removed)
-            wsHub.broadcastMessageRemoved(anyWorkspace.id, messageId, anyWorkspace.hasQueuedInput);
+          workspaceHub.broadcastMessageRemoved(anyWorkspace.id, messageId);
           if (anyWorkspace.aside) {
             wsHub.broadcastUI({
               type: "workspace_updated",

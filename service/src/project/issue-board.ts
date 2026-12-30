@@ -1,4 +1,11 @@
 import { randomUUID } from "node:crypto";
+import {
+  OPEN_ISSUE_STATES,
+  indexIssues,
+  issuesByObjective,
+  linkedObjectives,
+  type IssueEntry,
+} from "../../../shared/board";
 import { checkId, checkLength, type Objective, type Stamp } from "./objectives";
 import {
   EVIDENCE,
@@ -7,15 +14,12 @@ import {
   ISSUE_TEXT_LIMIT,
   checkModuleId,
   isIssueId,
-  linkedObjectives,
-  locate,
   type Evidence,
   type Issue,
   type IssueGroup,
   type IssueModule,
   type IssueState,
   type IssueStore,
-  type Located,
   type ModuleEntry,
 } from "./issues";
 
@@ -60,8 +64,6 @@ export interface GroupPatch {
 const LINE_TEXT = 140;
 const OUTPUT_CAP = 60_000;
 
-const OPEN: IssueState[] = ["open", "decision"];
-
 export class IssueBoard {
   constructor(
     private store: IssueStore,
@@ -72,9 +74,9 @@ export class IssueBoard {
     const entries = this.store.list();
     const modules = entries.filter((m): m is IssueModule => !("error" in m));
     if (f.module) this.module(entries, f.module);
-    const states = f.states?.length ? f.states : OPEN;
+    const states = f.states?.length ? f.states : OPEN_ISSUE_STATES;
     const q = f.query?.toLowerCase();
-    const keep = (at: Located) =>
+    const keep = (at: IssueEntry) =>
       states.includes(at.issue.state) &&
       (!f.evidence?.length || (!!at.issue.evidence && f.evidence.includes(at.issue.evidence))) &&
       (!f.tag || at.issue.tags.includes(f.tag)) &&
@@ -127,7 +129,7 @@ export class IssueBoard {
     const entries = this.store.list();
     if (id) {
       const at = requireIssue(
-        locate(entries),
+        indexIssues(entries),
         id,
         entries.filter((m) => "error" in m),
       );
@@ -202,7 +204,7 @@ export class IssueBoard {
           if (!known.has(o)) unknown.add(o);
         }
         const all = [...modules.values()];
-        const index = locate(all);
+        const index = indexIssues(all);
         const at = p.id === undefined ? undefined : findIssue(index, p.id);
         // Text sent back as it is is not new: neither refused nor dated anew.
         if (p.text !== at?.issue.text) {
@@ -224,7 +226,7 @@ export class IssueBoard {
         const issue: Issue = {
           ...at?.issue,
           ...(!at && { instanceId: randomUUID() }),
-          id: p.id ?? this.store.allocate([...index.byId.keys(), ...named]),
+          id: p.id ?? this.store.allocate([...index.keys(), ...named]),
           state: p.state ?? at?.issue.state ?? "open",
           text: p.text ?? at!.issue.text,
           tags: p.tags === undefined ? (at?.issue.tags ?? []) : unique(p.tags),
@@ -272,7 +274,7 @@ export class IssueBoard {
       throw new Error("Say what fixed them (a PR, a commit), or why they no longer hold");
     }
     const modules = structuredClone(this.modules());
-    const index = locate([...modules.values()]);
+    const index = indexIssues([...modules.values()]);
     const found = [...new Set(ids)].map((id) => requireIssue(index, id));
     const touched = new Set<string>();
     for (const at of found) {
@@ -361,18 +363,8 @@ export class IssueBoard {
     return gone;
   }
 
-  // The open issues linked to each objective, and how many are accepted.
-  linked(): Map<string, { open: Located[]; accepted: number }> {
-    const out = new Map<string, { open: Located[]; accepted: number }>();
-    for (const at of locate(this.store.list()).byId.values()) {
-      for (const o of linkedObjectives(at)) {
-        const entry = out.get(o) ?? { open: [], accepted: 0 };
-        if (at.issue.state === "accepted") entry.accepted++;
-        else entry.open.push(at);
-        out.set(o, entry);
-      }
-    }
-    return out;
+  linked() {
+    return issuesByObjective(indexIssues(this.store.list()).values());
   }
 
   private modules(): Map<string, IssueModule> {
@@ -436,16 +428,18 @@ export class IssueBoard {
   }
 }
 
-function findIssue({ byId, twice }: ReturnType<typeof locate>, id: string): Located | undefined {
-  if (twice.has(id)) throw new Error(`${id} is in more than one place; fix the files by hand`);
-  return byId.get(id);
+function findIssue(index: Map<string, IssueEntry>, id: string): IssueEntry | undefined {
+  const entry = index.get(id);
+  if (entry?.duplicateModules)
+    throw new Error(`${id} is in more than one place; fix the files by hand`);
+  return entry;
 }
 
 function requireIssue(
-  index: ReturnType<typeof locate>,
+  index: Map<string, IssueEntry>,
   id: string,
   broken: ModuleEntry[] = [],
-): Located {
+): IssueEntry {
   const at = findIssue(index, id);
   if (at) return at;
   const files = broken.map((b) => `${b.id}.toml`).join(", ");
@@ -498,7 +492,7 @@ export function issueSummary(entries: ModuleEntry[]): string {
 }
 
 function summary(entries: ModuleEntry[]): string {
-  const issues = [...locate(entries).byId.values()];
+  const issues = [...indexIssues(entries).values()];
   const n = (s: IssueState) => issues.filter(({ issue }) => issue.state === s).length;
   const modules = entries.filter((m) => !("error" in m)).length;
   const broken = entries.length - modules;

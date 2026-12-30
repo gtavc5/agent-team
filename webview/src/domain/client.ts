@@ -72,7 +72,11 @@ export type {
   ThinkingStats,
   ToolInput,
 } from "../../../shared/stream-events";
-export { isContextClearedMessage, originLabel } from "../../../shared/workspace-types";
+export {
+  isContextClearedMessage,
+  originLabel,
+  reviewTagLabel,
+} from "../../../shared/workspace-types";
 export type {
   AgentPreset,
   AsideResult,
@@ -183,6 +187,7 @@ export const DEFAULT_USER: UserIdentity = { name: "You", avatar: "avatars/header
 
 export interface DialogClientState {
   answeredEpoch?: number;
+  answeredOption?: number;
   cancelling?: boolean;
   draft?: string;
   rejection?: string;

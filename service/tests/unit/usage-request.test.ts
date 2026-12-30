@@ -47,6 +47,15 @@ describe("bounded usage requests", () => {
     expect(filters.until).toBe(now + day / 24);
     expect(filters.since).toBe(filters.until - days * day);
   });
+  it.each([
+    [7 * day, "hour"],
+    [7 * day + 1, "day"],
+    [8_640_000_000_000_000, "day"],
+  ])("keeps explicit UTC bounds at zero and %s without snapping", (until, granularity) => {
+    expect(parseUsageRequest(params(`since=0&until=${until}`), now)).toEqual({
+      filters: { since: 0, until, granularity },
+    });
+  });
   it("accepts multiple exact channels and preserves comma-containing single channel IDs", () => {
     expect(parseUsageRequest(params("channels=openai,openai-codex")).filters.channels).toEqual([
       "openai",
@@ -77,6 +86,15 @@ describe("bounded usage requests", () => {
     "channels=openai,%00openai-codex",
     "source=unknown",
     "since=0",
+    "since=-1&until=1",
+    "since=0.5&until=1",
+    "since=0&until=1e3",
+    "since=0&until=Infinity",
+    "since=0&until=8640000000000001",
+    "since=1&until=1",
+    "since=2&until=1",
+    "since=0&until=1&range=24h",
+    "since=0&until=604800001&granularity=hour",
     "until=abc",
     "model=" + "x".repeat(257),
   ])("rejects %s without querying history", (input) => {

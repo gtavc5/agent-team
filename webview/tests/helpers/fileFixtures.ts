@@ -1,8 +1,6 @@
 import type { Changes } from "../../src/panels/ChangesView";
 import type { FileView } from "../../src/panels/fileJson";
 
-export const jsonReply = (body: unknown) => Promise.resolve(Response.json(body));
-
 type Text = Extract<FileView, { kind: "text" }>;
 type Directory = Extract<FileView, { kind: "dir" }>;
 

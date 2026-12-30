@@ -1,4 +1,16 @@
 @layer primitives {
+  button:disabled:has(.action-spinning) {
+    opacity: 1;
+    cursor: progress;
+  }
+  .action-spinning {
+    animation: var(--motion-animation, spin) 900ms linear infinite;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .action-spinning {
+      opacity: 0.6;
+    }
+  }
   .goal-mark {
     border-inline-start: 2px solid var(--goal-accent);
     padding-inline-start: var(--space-2);

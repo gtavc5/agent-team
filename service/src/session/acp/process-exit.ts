@@ -25,6 +25,20 @@ export type AcpProcessTarget = {
   timeoutMs?: number;
 };
 
+export class AcpProcessStillRunningError extends Error {
+  constructor(
+    readonly checkExited: () => Promise<boolean>,
+    message = "ACP process tree still running",
+    /** True when only Pi was tracked because the ACP tree was never captured;
+     * once `checkExited` confirms Pi exited, callers must transition to an
+     * unverified hold rather than auto-clearing dispatch. */
+    readonly acpUnverified = false,
+  ) {
+    super(message);
+    this.name = "AcpProcessStillRunningError";
+  }
+}
+
 function resolvePackageRoot(entryPath: string): string {
   let dir = path.dirname(path.resolve(entryPath));
   for (let i = 0; i < 4; i++) {
@@ -327,15 +341,28 @@ export async function captureAcpExit(pi: number, target: AcpProcessTarget = {}) 
   const groups = new Set<number>(piRowGroup === pi ? [pi] : []);
   const acpGroups = new Set<number>();
   expandAcpTree(before, owned, groups, acpGroups, piRowGroup);
+  const checkExited = async (): Promise<boolean> => {
+    const live = await snapshot();
+    expandAcpTree(live, owned, groups, acpGroups, piRowGroup);
+    return !live.some((r) => !r.zombie && (owned.has(r.pid) || groups.has(r.group)));
+  };
   const timeoutMs = target.timeoutMs ?? 4000;
-  return async () => {
-    const deadline = Date.now() + timeoutMs;
-    for (;;) {
-      const live = await snapshot();
-      expandAcpTree(live, owned, groups, acpGroups, piRowGroup);
-      if (!live.some((r) => !r.zombie && (owned.has(r.pid) || groups.has(r.group)))) return;
-      if (Date.now() >= deadline) throw Error("ACP process tree still running");
-      await delay(100);
-    }
+  return {
+    checkExited,
+    confirm: async () => {
+      const deadline = Date.now() + timeoutMs;
+      for (;;) {
+        try {
+          if (await checkExited()) return;
+        } catch (error) {
+          throw new AcpProcessStillRunningError(
+            checkExited,
+            error instanceof Error ? error.message : String(error),
+          );
+        }
+        if (Date.now() >= deadline) throw new AcpProcessStillRunningError(checkExited);
+        await delay(100);
+      }
+    },
   };
 }

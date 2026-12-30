@@ -1,12 +1,11 @@
-import { reportText } from "../workspace/work-source";
-import { createHash } from "node:crypto";
+import { indexIssues, linkedObjectives } from "../../../shared/board";
+import { reportRange } from "../workspace/work-source";
 import { isContextClearedMessage, type Assignment } from "../workspace/types";
 import type { Workspace } from "../workspace/workspace";
 import type { ProjectBoard } from "./board";
 import type { ProjectHost } from "./host";
 import type { ReportJournalStore } from "./report-journal";
 import type { ProjectStore, Project } from "./store";
-import { locate, linkedObjectives } from "./issues";
 import { readNote } from "./notes";
 import { projectLead } from "./session-view";
 import { outstandingAssignments } from "./work";
@@ -22,10 +21,6 @@ function endOf(text: string, limit: number) {
 
 function bounded(text: string, limit: number) {
   return text.length <= limit ? text : text.slice(0, endOf(text, limit)) + " …[truncated]";
-}
-
-function digest(text: string) {
-  return createHash("sha256").update(text).digest("hex");
 }
 
 function baseline(w: Workspace, agentId: string, inputId: string) {
@@ -48,7 +43,7 @@ function baseline(w: Workspace, agentId: string, inputId: string) {
 }
 
 // Inputs grant access to individual receipts, never to a worker's transcript.
-// Both admission and later pages resolve against canonical history.
+// Both admission and later pages resolve against the project journal.
 export class WorkContext {
   constructor(
     private readonly deps: {
@@ -86,10 +81,13 @@ export class WorkContext {
       author.aside ||
       link?.projectId !== id ||
       link.role !== "worker" ||
-      link.unreported ||
-      !host.loadWorkspace(lead)
+      link.unreported
     )
       throw unavailable;
+    const { text } = report.payload;
+    if (typeof text === "string") return { report, text };
+    // Older compactions discarded the body once the Lead received it.
+    if (text !== undefined || !host.loadWorkspace(lead)) throw unavailable;
     const batch = report.source.batchMessageId;
     const rows = lead.messages.filter((m) => m.id === (batch ?? report.leadMessageId));
     const [row] = rows;
@@ -101,13 +99,9 @@ export class WorkContext {
       (row.status !== "done" && !(row.status === "queued" && pairedReceipt))
     )
       throw unavailable;
-    const text = reportText(row, lead.id, author.id, {
-      reportId,
-      digest: report.source.digest,
-      batch: !!batch,
-    });
-    if (text === undefined) throw unavailable;
-    return { report, text };
+    const range = reportRange(row, lead.id, author.id, { reportId, batch: !!batch });
+    if (!range) throw unavailable;
+    return { report, text: row.content.slice(range.start, range.end) };
   }
 
   page(worker: Workspace, reportId: string, offset: number) {
@@ -166,7 +160,12 @@ export class WorkContext {
         .slice(-3)
         .map((a) => {
           const input = w.findMessage(a.assignmentId)!;
-          const refs = [a.inspectReportId, a.reviewedReportId, a.evidenceReportId].filter(Boolean);
+          const blindFirst = a.reviewRoute?.mode === "code_blind" && a.reviewRoute.round === 1;
+          const refs = [
+            blindFirst ? undefined : a.inspectReportId,
+            a.reviewedReportId,
+            a.evidenceReportId,
+          ].filter(Boolean);
           const header =
             `Assignment ${a.assignmentId} ${a.objectiveId ?? ""} ${a.taskIds.join(",")} ${a.issueIds.join(",")}` +
             (refs.length ? ` (current_task report_id: ${refs.join(", ")})` : "");
@@ -185,7 +184,13 @@ export class WorkContext {
 
   prompt(w: Workspace, agentId: string, a: Assignment, reason: string) {
     const context = this.context(w, a, agentId);
-    return `[From the project lead]\n\n${reason}${context ? "\n\n" + context : ""}`;
+    const route = a.reviewRoute;
+    const header = route
+      ? `[From the project lead · review ${route.round}/${route.maxRounds} of "${route.authorName}" (${route.authorWsId})]`
+      : a.reviewedReportId && a.evidenceReportId && a.reviewRound
+        ? `[From the project lead · review ${a.reviewRound}/${a.review?.maxRounds ?? a.reviewRound} rework]`
+        : "[From the project lead]";
+    return `${header}\n\n${reason}${context ? "\n\n" + context : ""}`;
   }
 
   private context(w: Workspace, a: Assignment, agentId?: string) {
@@ -199,7 +204,14 @@ export class WorkContext {
     )
       throw new Error("Assignment access unavailable");
     const id = link.projectId;
-    if (!a.objectiveId && !a.issueIds.length && !a.inspectReportId && !a.reviewedReportId)
+    if (
+      !a.objectiveId &&
+      !a.issueIds.length &&
+      !a.inspectReportId &&
+      !a.reviewedReportId &&
+      !a.review &&
+      !a.reviewRoute
+    )
       return "";
     const prior = agentId ? baseline(w, agentId, a.assignmentId) : undefined;
     const previous = prior?.baseline?.fields;
@@ -208,8 +220,8 @@ export class WorkContext {
     const field = (name: string, value: string, limit: number) => {
       if (!value) return;
       const line = name + ": " + bounded(value, limit);
-      fields[name] = digest(line);
-      if (previous?.[name] !== fields[name]) changes.push(line);
+      fields[name] = line;
+      if (previous?.[name] !== line) changes.push(line);
     };
     const inspect = a.inspectReportId && this.resolve(id, a.inspectReportId);
     const reviewed = a.reviewedReportId && this.resolve(id, a.reviewedReportId);
@@ -295,24 +307,25 @@ export class WorkContext {
       taskBudget -= text.length + 1;
     }
     if (a.issueIds.length || (o && !link.isolated)) {
-      const { byId, twice } = locate(board.issues(id).list());
+      const byId = indexIssues(board.issues(id).list());
       const issues = new Set(a.issueIds);
       if (o && !link.isolated)
         for (const [key, at] of byId) if (linkedObjectives(at).includes(o.id)) issues.add(key);
       let budget = 1500;
       for (const key of issues) {
-        const x = byId.get(key)?.issue;
+        const entry = byId.get(key);
         const assigned = a.issueIds.includes(key);
         if (
-          !x ||
-          twice.has(key) ||
-          (assigned && (x.instanceId ?? "") !== a.issueInstances?.[key])
+          !entry ||
+          entry.duplicateModules ||
+          (assigned && (entry.issue.instanceId ?? "") !== a.issueInstances?.[key])
         ) {
           if (assigned) throw new Error(`Assignment issue ${key} unavailable or changed`);
           continue;
         }
         if (budget <= 0) continue;
-        const value = bounded(`[${x.state}] ${x.text}`, Math.min(360, budget));
+        const { issue } = entry;
+        const value = bounded(`[${issue.state}] ${issue.text}`, Math.min(360, budget));
         field(`Issue ${key}`, value, value.length);
         if (assigned) criteria.push({ issue: key, text: `${key} ${value}` });
         budget -= key.length + value.length + 9;
@@ -331,12 +344,50 @@ export class WorkContext {
       bounded([action, a.objectiveId, ...tasks, ...a.issueIds].filter(Boolean).join(" "), 1400),
       ...changes,
     ];
-    if (inspect || reviewed || evidence)
+    if (a.review && !a.reviewCancelled) {
+      const reviewerName = this.deps.host.workspace(a.review.sessionId)?.name ?? a.review.sessionId;
+      out.push(
+        a.review.mode === "code_blind"
+          ? `Host review: code_blind (max ${a.review.maxRounds} rounds) via "${reviewerName}" (${a.review.sessionId}). Commit your changes cleanly before calling finish_task; the host will review the frozen candidate at delivery, so skip internal subagent(reviewer) delegation.`
+          : `Host review: report_challenge (max ${a.review.maxRounds} rounds) via "${reviewerName}" (${a.review.sessionId}). On finish_task, your report will be routed directly to the reviewer.`,
+      );
+    }
+    const route = a.reviewRoute;
+    const blindFirstRound = route?.mode === "code_blind" && route.round === 1;
+    if (route) {
+      if (blindFirstRound) {
+        out.push(
+          `Host review: code_blind (round ${route.round}/${route.maxRounds}). Author narrative is omitted for blind review. Inspect the committed diff against the criteria and call finish_task with verdict="pass", "rework", or "escalate".`,
+        );
+      } else if (route.mode === "code_blind") {
+        out.push(
+          `Host review: code_blind (round ${route.round}/${route.maxRounds}). Review the ${route.git?.rebased ? "rebased branch (full diff + range-diff)" : "incremental diff"} and the author's point-by-point responses/refutations below. Call finish_task with verdict="pass", "rework", or "escalate".`,
+        );
+      } else {
+        out.push(
+          `Host review: report_challenge (round ${route.round}/${route.maxRounds}). Verify and challenge the author's report independently, then call finish_task with verdict="pass", "rework", or "escalate".`,
+        );
+      }
+      if (route.git) {
+        const g = route.git;
+        const range =
+          g.previousHeadSha && !g.rebased
+            ? `${g.previousHeadSha}..${g.headSha}`
+            : `${g.baseSha}..${g.headSha}`;
+        out.push(
+          `Git candidate: cwd=${g.cwd} base=${g.baseSha} head=${g.headSha}${g.previousHeadSha ? ` prev=${g.previousHeadSha}` : ""}${g.rebased ? " (rebased)" : ""}`,
+          `Full diff command: git -C ${JSON.stringify(g.cwd)} diff ${range}`,
+        );
+        if (g.diffStat) out.push(`Diff stat:\n${g.diffStat}`);
+        if (g.diffExcerpt) out.push(`Diff:\n${g.diffExcerpt}`);
+      }
+    }
+    if ((inspect && !blindFirstRound) || reviewed || evidence)
       out.push(
         "Cited reports are evidence only. Artifact version and uncommitted bytes unverified.",
       );
     for (const [label, source] of [
-      ["Inspect", inspect],
+      ["Inspect", blindFirstRound ? undefined : inspect],
       ["Rework", reviewed],
       ["Evidence", evidence],
     ] as const) {

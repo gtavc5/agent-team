@@ -191,6 +191,11 @@ test("Slow requires explicit tags and merges overlapping journeys once", () => {
   assert.equal(files.filter((file) => file.endsWith("voice-input.browser.test.tsx")).length, 1);
   assert.ok(files.includes("webview/tests/voice-input.test.tsx"));
   assert.ok(!files.includes("service/tests/unit/deploy.test.ts"));
+  assert.ok(
+    planSlow(["diff"]).selected.some(
+      ({ file }) => file === "webview/tests/browser/webshell.browser.test.tsx",
+    ),
+  );
   const complete = planSlow(slowTags).selected;
   for (const [tag, [, ...targets]] of Object.entries(domains))
     for (const test of complete.filter((test) => targets.includes(test.file)))
