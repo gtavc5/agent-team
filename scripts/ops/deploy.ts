@@ -633,6 +633,11 @@ export async function runDeploy(
     let prior = knownGood ?? "";
     let priorBoot: ServerIdentity | undefined;
     let sealedByUs = false;
+    let legacyIdentitySeal = false;
+    const sealPayload = (cmd: "seal" | "unseal") =>
+      legacyIdentitySeal
+        ? { cmd, ...priorBoot!, deployId: id }
+        : { cmd, bootId: priorBoot!.bootId, deployId: id };
     let committed = false;
     let canPrune = false;
 
@@ -660,7 +665,7 @@ export async function runDeploy(
     const unseal = async () => {
       if (!sealedByUs || !priorBoot) return;
       sealedByUs = false;
-      await rpc({ cmd: "unseal", bootId: priorBoot.bootId, deployId: id }).catch(() => {});
+      await rpc(sealPayload("unseal")).catch(() => {});
     };
     const boot = async (release: string): Promise<ServerIdentity | undefined> => {
       setPointer(root, "current", release);
@@ -708,14 +713,22 @@ export async function runDeploy(
         }
         if (!raw.sealed && !Object.values(blockers).some(Boolean)) {
           let sealed: unknown;
+          const sealTimeout = Math.max(1000, Math.min(10_000, deadline - now()));
           try {
-            sealed = await rpc(
-              { cmd: "seal", bootId: priorBoot!.bootId, deployId: id },
-              Math.max(1000, Math.min(10_000, deadline - now())),
-            );
+            sealed = await rpc(sealPayload("seal"), sealTimeout);
           } catch (err) {
-            appendLog(`seal error: ${errorMessage(err).replace(/[\r\n]+/g, " ")}`);
-            throw err;
+            if (!legacyIdentitySeal && errorMessage(err).includes("Target identity mismatch")) {
+              legacyIdentitySeal = true;
+              try {
+                sealed = await rpc(sealPayload("seal"), sealTimeout);
+              } catch (retryErr) {
+                appendLog(`seal error: ${errorMessage(retryErr).replace(/[\r\n]+/g, " ")}`);
+                throw retryErr;
+              }
+            } else {
+              appendLog(`seal error: ${errorMessage(err).replace(/[\r\n]+/g, " ")}`);
+              throw err;
+            }
           }
           if (isRecord(sealed) && sealed.deployId === id && sealed.commitReady && !stopReason()) {
             sealedByUs = true;
@@ -731,7 +744,7 @@ export async function runDeploy(
               lastWaiting = "";
             }
           }
-          await rpc({ cmd: "unseal", bootId: priorBoot!.bootId, deployId: id }).catch(() => {});
+          await rpc(sealPayload("unseal")).catch(() => {});
         }
         if (!stopReason()) await pause(Math.min(500, Math.max(1, deadline - now())));
       }
