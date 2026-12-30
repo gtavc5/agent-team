@@ -1,9 +1,6 @@
 ---
 name: review
-description: >-
-  Use before finish_task, handoff, or commit for non-trivial changes and changes to event flow,
-  wire protocol, persistence, or session lifecycle. Use for explicit user or lead review and
-  audit requests. Pure docs, comments, and obvious single-line fixes otherwise need no pass.
+description: For audits/reviews and before commit, handoff or finish_task on nontrivial, event, wire, storage or session changes.
 ---
 
 # Review

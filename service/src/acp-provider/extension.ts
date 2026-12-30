@@ -23,6 +23,7 @@ import {
 import { acquireSharedRuntime, releaseSharedRuntime } from "./shared-runtime";
 import { completeAntigravityArguments } from "./command-completions";
 import { readContinuity, verifiedProjection } from "./primitives/continuity";
+import { omitNativeWorkspacePrompt } from "./workspace-prompt";
 import { registerCompaction } from "./compaction";
 
 export default function antigravityAcpExtension(pi: ExtensionAPI): void {
@@ -218,6 +219,7 @@ export function registerAntigravityAcp(
   pi.on("before_agent_start", (event, ctx) => {
     bindSession(ctx);
     const options = event.systemPromptOptions;
+    if (ctx.model?.provider === provider.id) omitNativeWorkspacePrompt(ctx.cwd, options);
     if (options?.selectedTools) {
       options.selectedTools = helperLoadout(options.selectedTools, ctx.model?.provider);
     }

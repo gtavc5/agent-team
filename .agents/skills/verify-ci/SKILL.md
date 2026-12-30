@@ -1,6 +1,6 @@
 ---
 name: verify-ci
-description: Run pushless pre-merge Linux and Windows CI verification on a fixed linear candidate SHA via agent-box. Read before running cross-platform CI when a candidate carries cross-platform or high-blast-radius risk in AGENTS.md.
+description: Before pushless Linux + Windows agent-box CI on a fixed linear SHA for risky pre-merge or reload changes.
 ---
 
 # Verify CI via `agent-box`

@@ -1,6 +1,6 @@
 ---
 name: deploy
-description: Build and verify YAAT safely; use the staged controller only for an authorized production restart. Read before any build, restart, deployment, rollback, or restart status check.
+description: Before YAAT builds, restart, deploy, rollback or deploy-status. Stage authorized live restarts.
 ---
 
 # Deploy safely

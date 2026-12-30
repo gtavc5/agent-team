@@ -1,6 +1,6 @@
 ---
 name: test
-description: Required before selecting, running or retrying YAAT tests.
+description: Before selecting, running or retrying YAAT tests. Choose tiers and verify regression evidence.
 ---
 
 # Selective verification

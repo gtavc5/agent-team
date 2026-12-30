@@ -1,6 +1,6 @@
 ---
 name: stream-debug
-description: Debug Pi and Codex event projection, transcript rendering, compaction, usage-limit recovery, queue transitions, and live-vs-reconnect equivalence. Read before editing service/src/session/{pi,codex}.ts, service/src/workspace/, shared/, or webview/src/{state,chat}/, or when investigating streaming or rendering bugs.
+description: Before Pi/Codex, workspace, shared or webview state/chat edits. Debug streams, UI, limits, compaction, queues, reconnect.
 ---
 
 # Stream debugging

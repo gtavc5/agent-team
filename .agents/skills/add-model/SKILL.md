@@ -1,6 +1,6 @@
 ---
 name: add-model
-description: Add, rename, or retire a native Codex model in service/src/config/presets.ts, or diagnose why a Pi or Antigravity ACP model is missing or rejected at runtime. Read before editing presets.ts, changing enabledModels, or bumping @openai/codex.
+description: Before presets.ts, enabledModels, @openai/codex or Codex catalog edits. Diagnose missing/rejected Pi or ACP models.
 ---
 
 # Add or diagnose a model

@@ -1,5 +1,6 @@
 import {
   createAgentSession,
+  loadSkillsFromDir,
   convertToLlm,
   DefaultResourceLoader,
   SessionManager,
@@ -28,7 +29,8 @@ import { proxyFixture, postOp } from "./helpers/ccpa-proxy";
 import { registerAntigravityAcp } from "../../src/acp-provider/extension";
 import { buildPromptParts, MAX_PROMPT_BYTES } from "../../src/acp-provider/stream/context";
 import snap from "../snap/agy-fork.json";
-import { AgyReplay, model, REPLAY_TIMEOUT_MS } from "./helpers/agy-replay";
+import { createPiBranchedSession } from "../../src/session/pi-storage";
+import { AgyReplay, forkDatabase, model, REPLAY_TIMEOUT_MS } from "./helpers/agy-replay";
 import { recordedBranch, recordedMessages } from "./helpers/pi-recordings";
 
 vi.setConfig({ testTimeout: REPLAY_TIMEOUT_MS });
@@ -41,10 +43,16 @@ async function openSession(
   history: Input[] | ReturnType<typeof recordedBranch> = [],
   panel: boolean | PanelSessionRegistration = false,
   forcePrompt = true,
-  opts?: { tape?: AgyReplay; sessionFile?: string; leafId?: string; persistentStore?: boolean },
+  opts?: {
+    cwd?: string;
+    tape?: AgyReplay;
+    sessionFile?: string;
+    leafId?: string;
+    persistentStore?: boolean;
+  },
 ) {
   const tape = opts?.tape ?? new AgyReplay();
-  const cwd = tape.root;
+  const cwd = opts?.cwd ?? tape.root;
   const instructions = join(cwd, "AGENTS.md");
   if (!opts?.sessionFile) writeFileSync(instructions, "initial instructions");
   const dir = join(cwd, "sessions");
@@ -527,4 +535,119 @@ it("retrieves a superseded HTML reply from the same branch and never substitutes
     .join("\n");
   expect(restored).toBe(replies[0]);
   expect(run.checkpoints()).toHaveLength(1);
+});
+
+it("omits walked workspace resources only for ACP across fresh, reopened and branched sessions", async () => {
+  const tape = new AgyReplay();
+  const root = join(tape.root, "worktree");
+  const cwd = join(root, "child");
+  mkdirSync(cwd, { recursive: true });
+  writeFileSync(join(root, ".git"), "gitdir: ../.git/worktrees/worktree");
+  const piHome = tape.layout.piHomeDir;
+  const config = join(tape.layout.acpGeminiDir, "config");
+  mkdirSync(config, { recursive: true });
+  const skills = [
+    [root, ".agents/skills", "workspace"],
+    [cwd, ".agents/skills", "nested"],
+    [cwd, ".agents/skills", "excluded"],
+    [root, ".agents/skills", "suffix"],
+    [piHome, "skills", "personal"],
+    [piHome, "managed-skills", "managed"],
+    [piHome, "pi-subagents/skills", "delegation"],
+    [tape.root, ".agents/skills", "outside"],
+  ].flatMap(([parent, sub, name]) => {
+    const dir = join(parent, sub, name);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "SKILL.md"), `---\nname: ${name}\ndescription: Use ${name}\n---\n`);
+    return loadSkillsFromDir({ dir, source: "test" }).skills;
+  });
+  expect(skills).toHaveLength(8);
+  writeFileSync(
+    join(root, ".agents", "skills.json"),
+    JSON.stringify({ exclude: ["excluded", "/skills/suffix"] }),
+  );
+  writeFileSync(
+    join(config, "skills.json"),
+    JSON.stringify({ exclude: ["/builtin/skills/workspace"] }),
+  );
+  const files = [
+    join(piHome, "AGENTS.md"),
+    join(tape.root, "AGENTS.md"),
+    join(root, "project", "AGENTS.md"),
+    join(root, "AGENTS.md"),
+    join(cwd, "AGENTS.md"),
+    join(cwd, "GEMINI.md"),
+  ];
+  mkdirSync(join(root, "project"));
+  files.forEach((file, i) => writeFileSync(file, "rule " + i));
+  const options = () => ({
+    cwd,
+    skills,
+    contextFiles: files.map((path) => ({ path, content: readFileSync(path, "utf8") })),
+  });
+  const prepare = async (run: Awaited<ReturnType<typeof openSession>>) =>
+    (
+      await run.session.extensionRunner.emitBeforeAgentStart(
+        { messageType: "user", prompt: "test" },
+        options(),
+      )
+    ).systemPromptOptions;
+  const check = async (run: Awaited<ReturnType<typeof openSession>>) => {
+    const prompt = await prepare(run);
+    expect(prompt.contextFiles.map((f) => f.path)).toEqual(files.slice(0, 3));
+    expect(prompt.skills.map((s) => s.name)).toEqual([
+      "excluded",
+      "suffix",
+      "personal",
+      "managed",
+      "delegation",
+      "outside",
+    ]);
+  };
+  using _db = forkDatabase(tape.layout);
+  const opts = { tape, cwd, persistentStore: true };
+  const first = await openSession([], false, false, opts);
+  await check(first);
+  await first.session.prompt("fresh");
+  expect(tape.sessions).toHaveLength(1);
+  expect(tape.prompts[0]).toContain("fresh");
+  expect(tape.prompts[0]).not.toContain("initial instructions");
+  const { sessionFile } = first;
+  const manager = first.session.sessionManager;
+  const fork = createPiBranchedSession({
+    source: { id: manager.getSessionId(), entries: manager.getBranch(), allowWarmFork: true },
+    cwd,
+    leafId: manager.getLeafId()!,
+    targetDir: join(cwd, "sessions"),
+  });
+  await first.shutdown();
+  tape.replies["session/resume"] = ["missingSession"];
+  const loaded = await openSession([], false, false, { ...opts, sessionFile });
+  await check(loaded);
+  await loaded.session.prompt("reloaded");
+  expect(tape.requests.some((r) => r.method === "session/load")).toBe(true);
+  await loaded.shutdown();
+  vi.stubEnv("YAAT_READ_ONLY", "1");
+  const child = await openSession([], false, false, { ...opts, sessionFile: fork.file });
+  await check(child);
+  await child.session.prompt("branched");
+  expect(tape.requests.some((r) => r.method === "session/fork")).toBe(true);
+  for (const provider of ["openai-codex", "deepseek"]) {
+    // Use Pi’s real model catalog without invoking account authentication.
+    child.session.agent.state.model = child.session.modelRuntime.getModels(provider)[0];
+    expect(child.session.model?.provider).toBe(provider);
+    expect(await prepare(child)).toMatchObject(options());
+    child.session.agent.state.model = model;
+    await check(child);
+  }
+  const globalRule = join(config, "GEMINI.md");
+  writeFileSync(globalRule, "a".repeat(24000));
+  writeFileSync(files[3], "界".repeat(8000));
+  expect((await prepare(child)).contextFiles).toEqual(options().contextFiles);
+  writeFileSync(globalRule, "");
+  await check(child);
+  writeFileSync(files[3], "界".repeat(8001));
+  expect((await prepare(child)).contextFiles).toEqual(options().contextFiles);
+  writeFileSync(files[3], "@[more](extra.md)");
+  expect((await prepare(child)).contextFiles).toEqual(options().contextFiles);
 });
