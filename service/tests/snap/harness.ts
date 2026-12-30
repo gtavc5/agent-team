@@ -15,6 +15,8 @@ import type { SessionConfig, StreamEvent } from "../../src/session/types";
 import { PiSession } from "../../src/session/pi";
 import { PiProviderAdapter, type ProviderProxy } from "../../src/session/acp/adapter";
 import { PanelBridge, type PanelSessionRegistration } from "../../src/session/panel-bridge";
+import { questionOnlyToolset } from "../../src/project/tools";
+import type { ExtensionUiNotification } from "../../src/workspace/events";
 import { ProjectManager, type ProjectHost } from "../../src/project/manager";
 import { ObjectiveStore } from "../../src/project/objectives";
 import { ProjectStore } from "../../src/project/store";
@@ -217,11 +219,15 @@ function restart(ws: Workspace, host: SnapHost, tools: PanelToolset | null): voi
   }
 }
 
+export type ReplayCallbacks = WorkspaceCallbacks & {
+  onDialog?: (event: Exclude<ExtensionUiNotification, { type: "extension_ui" }>) => void;
+};
+
 export async function replay(
   backend: Backend,
   rec: Recording,
   fixture: Fixture,
-  cb?: WorkspaceCallbacks,
+  cb?: ReplayCallbacks,
   usageRecorder?: UsageRecorder,
   lifecycleDir?: string,
   onCheck?: (name: string, ws: Workspace) => void,
@@ -352,7 +358,7 @@ export async function replay(
 async function replayPi(
   rec: Recording,
   fixture: Fixture,
-  cb?: WorkspaceCallbacks,
+  cb?: ReplayCallbacks,
   usageRecorder?: UsageRecorder,
   lifecycleDir?: string,
   onCheck?: (name: string, ws: Workspace) => void,
@@ -442,8 +448,11 @@ async function replayPi(
   if (fixture.piLead) ws.projectLink = { projectId: "proj-repro", role: "lead" };
   ws.on((event) => {
     if (event.type === "ui_dialog_request") {
+      cb?.onDialog?.(event);
+      handled.emit("question");
       pi.dialogs.push({ kind: "request", id: event.dialog.requestId });
     } else if (event.type === "ui_dialog_resolved") {
+      cb?.onDialog?.(event);
       pi.dialogs.push({ kind: "resolved", id: event.dialog.requestId });
     }
   });
@@ -458,6 +467,9 @@ async function replayPi(
   const running: Promise<unknown>[] = [];
   let project: ReturnType<typeof makePiProject> | undefined;
   try {
+    const questions = fixture.steps.some((step) => step.op === "answerQuestions");
+    if (questions) session.setPanelTools(questionOnlyToolset());
+    let questionCall: { id: string; reply: Promise<string> } | undefined;
     if (fixture.piProject) project = makePiProject(dir, registry, ws, session);
     const steps = rec.entries.flatMap((e) => ("step" in e ? [e.step] : []));
     expect(steps).toEqual(fixture.steps.map((step, i) => ({ ...step, i })));
@@ -501,8 +513,25 @@ async function replayPi(
           }
           case "panelCall":
             expect(project, "real project toolset").toBeDefined();
-            await player.panelCall(step.callId);
+            await player.projectCall(step.callId);
             break;
+          case "answerQuestions": {
+            const [dialog] = ws.getPendingDialogs();
+            expect(dialog).toMatchObject({
+              workspaceId: ws.id,
+              agentId: agent.id,
+              method: "questions",
+            });
+            const { requestId, processGeneration } = dialog;
+            expect(
+              await ws.respondToUiDialog(agent.id, processGeneration, requestId, {
+                requestId,
+                answers: step.answers,
+              }),
+            ).toBe("accepted");
+            expect(ws.getPendingDialogs()).toEqual([]);
+            break;
+          }
           case "check": {
             const checkpoint: PiCheckpoint = {
               steerTurnId: session.steerTurnId,
@@ -547,7 +576,26 @@ async function replayPi(
         const warning = isolationArmed
           ? once(handled, "isolation_warning", { signal: AbortSignal.timeout(1500) })
           : undefined;
-        player.play(entry.frame as PiFrame);
+        const frame = entry.frame as PiFrame;
+        if (questions && type === "tool_execution_end") {
+          expect(questionCall?.id).toBe(frame.toolCallId);
+          // Only the recorded end frame may enter Pi. Check its contents against
+          // the real handler response before allowing the model continuation.
+          expect(frame).toMatchObject({
+            isError: false,
+            result: { content: [{ type: "text", text: await questionCall!.reply }] },
+          });
+          questionCall = undefined;
+        }
+        player.play(frame);
+        if (questions && type === "tool_execution_start") {
+          expect(frame.toolName).toBe("ask_questions");
+          const opened = once(handled, "question", { signal: AbortSignal.timeout(1500) });
+          const id = String(frame.toolCallId);
+          questionCall = { id, reply: player.panelCall(id).then((result) => result.text) };
+          await Promise.race([opened, questionCall.reply]);
+          expect(ws.getPendingDialogs()).toHaveLength(1);
+        }
         if (warning) await warning;
         isolationArmed = false;
       } else if ("panel" in entry) {
@@ -559,6 +607,7 @@ async function replayPi(
       await flush();
       if (beforeRetry) expect(clocks()).toEqual(beforeRetry);
     }
+    expect(questionCall).toBeUndefined();
     expect(isolationArmed, "acpFault must precede agent_settled").toBe(false);
     player.finish();
     await Promise.all(running);

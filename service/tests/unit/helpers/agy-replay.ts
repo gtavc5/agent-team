@@ -70,19 +70,7 @@ interface Request {
   params: { sessionId: string; prompt?: { text?: string; resource?: { text: string } }[] };
 }
 
-type ReplayAction =
-  | "error"
-  | "auth"
-  | "exit"
-  | "stall"
-  | "withoutFork"
-  | "withoutLoad"
-  | "turn"
-  | "missingSession"
-  | "missingSessionOtherApp"
-  | "thirdPartyQuotaNotice"
-  | "thirdPartyQuotaRpc"
-  | "usageSetup";
+type ReplayAction = "error" | "auth" | "exit" | "stall" | "withoutFork" | "turn" | "missingSession";
 
 export class AgyReplay {
   readonly root = testDirectory("agy-replay-");

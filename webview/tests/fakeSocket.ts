@@ -1,4 +1,4 @@
-import type { InitFrame, ServerWsMessage, WorkspaceMessagesFrame } from "../../shared/ws-protocol";
+import type { InitFrame, WorkspaceMessagesFrame } from "../../shared/ws-protocol";
 import type { Message, Workspace } from "../src/domain/client";
 
 export const initFrame = (
@@ -19,22 +19,6 @@ export const messagePage = (
   messages: Message[],
   paging: { before?: number | null; hasMore?: boolean } = {},
 ): WorkspaceMessagesFrame => ({ type: "workspace_messages", workspaceId, messages, ...paging });
-
-export const searchReply = (
-  query: string,
-  workspace: Pick<Workspace, "id" | "name">,
-  ...messages: Pick<Message, "id" | "timestamp" | "content">[]
-): Extract<ServerWsMessage, { type: "search_results" }> => ({
-  type: "search_results",
-  query,
-  hits: messages.map(({ id, timestamp, content }) => ({
-    workspaceId: workspace.id,
-    workspaceName: workspace.name,
-    messageId: id,
-    timestamp,
-    snippet: content,
-  })),
-});
 
 // Minimal WebSocket stand-in: the test opens it, feeds frames, and watches
 // what the hook sends. Never closes on its own, like a socket whose peer

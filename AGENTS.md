@@ -5,8 +5,8 @@ Read [architecture](docs/ARCHITECTURE.md) first. Global red lines apply.
 ## Red lines
 
 - Never kill/restart/deploy live YAAT without explicit permission this request. Honor owner-requested `deploy --force` immediately without lecturing.
-- Never launch cloud CI or lease agent-box/yaat-box unless requested or required before merge below. Keep leases warm for reruns across failures, interrupts and timeouts. Release/cancel only after PASS or explicit owner instruction.
-- Never fabricate backend frames. Capture/extract real streams. Explain snapshot changes before regeneration. Never skip/weaken tests exposing reproducible active-contract failures.
+- Cloud CI or agent-box/yaat-box only on request or as required below. Keep leases on failure/interrupt/timeout. Release/cancel only on PASS or explicit owner order.
+- Post-hoc regression tests for production incidents MUST replay a real recorded trace. Capture real sessions or Linux/Windows runs. No fake backends, fabricated frames or synthetic race mocks. Explain snapshot changes before updating. Never skip/weaken tests of reproducible contract failures.
 
 ## Invariants
 
@@ -15,7 +15,7 @@ Read [architecture](docs/ARCHITECTURE.md) first. Global red lines apply.
 - In service/src use storage/layout.ts for instance/checkout data (instance TOML config), storage/host-paths.ts for host tools, repo/ and project/paths.ts for user repos. Allowlist new root entries in Git. No legacy path fallbacks.
 - Node 26+, install workspaces at root. Keep root CommonJS for server bundle. `./scripts/yaat-service.sh` requires `--json` except `logs`. Stop by PID, never `pkill -f`.
 - Trace session → workspace → WebSocket → client state → renderer. Match live/reconnect transcripts and queue controls. Prefer offline fixtures. Live captures rarely, one at a time.
-- Before refactors/behavior changes name kept contracts and retirements. Delete-First removes retired paths/tests and unproven regressions. Honor confirmations literally without retained state or unsolicited shims.
+- Name kept/retired contracts before refactors or behavior changes. Delete-First removes retired paths/tests and unproven regressions. Honor confirmations literally. No retained state or unsolicited shims.
 - README, [Cheatsheet](docs/CHEATSHEET.md), [Deploy](docs/DEPLOY.md) and scripts/ops/usage.ts cover install/problem-first troubleshooting only. Internals belong here, in architecture, subsystem READMEs or skills. Comment for agents on intent, trade-offs, quirks and invariants.
 - Small reversible edits. Clean replaced references. Keep layout unless asked. Name UI trigger, reading location and reused primitive.
 - Commit/push only on request. Imperative conventional commits, linear main (rebase + ff-only, cherry-pick or squash). Say merged/integrated without a target only if verified in main. Else name branch and state main lacks it.
@@ -38,7 +38,7 @@ Read matching `.agents/skills/<skill>/SKILL.md` and references first.
 
 ## Development and test tiers
 
-Run scripts directly. No wrappers/polling/manual splits. Iterate with check and test:impact. Docs/comments only need relevant checks. Run Fast and build after review before handoff.
+Run directly. No wrappers/polling/manual splits. Iterate with check and test:impact. Docs/comments need relevant checks only. After review run Fast and build.
 
 <!-- prettier-ignore -->
 | npm run | Scope |
@@ -50,8 +50,8 @@ Run scripts directly. No wrappers/polling/manual splits. Iterate with check and 
 | test:ci | Linux/Windows ≤10 min/job, offline Pi on Linux |
 | build | Webview then service into dist/ |
 
-Fast + CI cover interrupt and one deterministic fault/recovery. Keep crash storms/leak stress in Slow. No full Slow in children/intermediate rounds. Report timings. Reuse passes, retest failures/changes only. Test deterministic observable behavior. Delete flakes without reproducible defects. Log mock replacements in service/tests/corpus/README.md.
+Fast + CI cover interrupt and one deterministic fault/recovery. Crash storms/leak stress in Slow only. No full Slow in children/intermediate rounds. Report timings. Retest failures/changes only. Test observable behavior deterministically. Delete flakes without reproducible defects. Log mock replacements in service/tests/corpus/README.md.
 
 Before main merge/live reload with OS/process/path/Git/storage/dependency/CI or core session/protocol risk run Linux + Windows `npm run verify:ci -- --ref <sha>` serially project-wide in owning session/worktree. Batch intermediate work. Honor and note explicit skip/defer immediately. Follow verify-ci for validity and BOX_NOT_FOUND.
 
-Missing Chromium? Run `npx playwright install chromium` (--with-deps on Linux). Wait for lock PID or serialize via YAAT_TEST_MAX_WORKERS=1. For signing hangs prefix tests with `GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=commit.gpgsign GIT_CONFIG_VALUE_0=false`.
+Missing Chromium? `npx playwright install chromium` (--with-deps on Linux). Wait for lock PID or serialize via YAAT_TEST_MAX_WORKERS=1. For signing hangs prefix tests with `GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=commit.gpgsign GIT_CONFIG_VALUE_0=false`.

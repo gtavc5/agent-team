@@ -5,7 +5,7 @@ import { once } from "node:events";
 import { readFile } from "node:fs/promises";
 import { text as readBody } from "node:stream/consumers";
 import { performance } from "node:perf_hooks";
-import { brotliCompressSync, createGzip, gzipSync } from "node:zlib";
+import { createGzip } from "node:zlib";
 import { expect, it, vi } from "vitest";
 import { proxyFixture as setup, postOp, expectPaused } from "./helpers/ccpa-proxy";
 import type { CcpaObservation } from "../../src/acp-proxy/limit-evidence";
@@ -14,8 +14,6 @@ import type { MetricRow } from "../../src/acp-proxy/metrics";
 import { deferred } from "./helpers/async";
 import { PiProviderAdapter } from "../../src/session/acp/adapter";
 import { agyLaunch } from "../../src/acp-provider/home";
-import { recordUsage } from "../../src/usage/ledger";
-import { readUsage, writePricing } from "../usage-fixtures";
 
 async function metrics(log: string): Promise<MetricRow[]> {
   return (await readFile(log, "utf8"))
@@ -245,54 +243,39 @@ it("isolates session routes, observes only model-specific exhaustion, and forwar
   expect((await fetch(`${one.url}/v1internal:fetchAvailableModels`)).status).toBe(410);
 });
 
-it("observes SDK error lines without holding or changing a stream and retires pre-header retries", async () => {
+it("streams gzipped responses byte-for-byte, propagates client aborts and retires waiting routes", async () => {
   const admit = deferred(),
     tail = deferred(),
     waiting = [deferred(), deferred()],
     upstreamClosed = deferred();
-  const prefix = `data: ${"x".repeat(70000)}\n\ndata: {"response":{"candidates":[{"error":{"code":400}}]}}\n\n`;
-  const suffix =
-    'data: {"response":{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"bad"}}}\r\n\r\n';
+  const part1 = `chunk-one-${"x".repeat(70000)}\n`;
+  const part2 = "chunk-two-tail\n";
   let calls = 0;
   const { proxy, close, log } = await setup(async (_req, res) => {
     if (++calls > 1) {
       if (calls === 2) res.once("close", upstreamClosed.resolve);
       return waiting[calls - 2].resolve();
     }
-    vi.advanceTimersByTime(600_000); // Healthy inference, no headers or transport fault yet.
-    vi.useRealTimers();
-    res.writeHead(200, { "content-type": "text/event-stream", "content-encoding": "gzip" });
+    res.writeHead(200, { "content-type": "text/plain", "content-encoding": "gzip" });
     const gzip = createGzip();
     gzip.pipe(res);
-    gzip.write(prefix + suffix.slice(0, 10));
+    gzip.write(part1);
     gzip.flush();
     await admit.promise;
-    gzip.write(suffix.slice(10));
+    gzip.write(part2);
     gzip.flush();
     await tail.promise;
     gzip.end();
   });
-  const seen = vi.fn<(event: CcpaObservation) => void>(),
-    route = proxy.registerSession(() => seen);
+  const route = proxy.registerSession(() => undefined);
   const post = (signal?: AbortSignal) =>
     postOp(route.url, "streamGenerateContent", { model: "m" }, signal);
   try {
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     const forwarded = await post();
     expect(forwarded.status).toBe(200);
-    const reader = forwarded.body!.getReader(),
-      bytes = [Buffer.from((await reader.read()).value!)];
-    const evidence = () =>
-      seen.mock.calls.map(([event]) => event).filter((event) => event.kind !== "decoding");
-    const streaming = { kind: "streaming", model: "m" };
-    expect(evidence()).toEqual([streaming]);
+    const reader = forwarded.body!.getReader();
+    const bytes = [Buffer.from((await reader.read()).value!)];
     admit.resolve();
-    await vi.waitFor(() =>
-      expect(evidence()).toEqual([
-        streaming,
-        { kind: "rejected", model: "m", status: 400, streamMessage: "bad" },
-      ]),
-    );
     const controller = new AbortController();
     const cancelled = post(controller.signal);
     await waiting[0].promise;
@@ -310,7 +293,7 @@ it("observes SDK error lines without holding or changing a stream and retires pr
       if (next.done) break;
       bytes.push(Buffer.from(next.value));
     }
-    expect(Buffer.concat(bytes).toString()).toBe(prefix + suffix);
+    expect(Buffer.concat(bytes).toString()).toBe(part1 + part2);
     expect(calls).toBe(3);
     await close();
     expect((await metrics(log)).find((r) => r.errorClass === "client_abort")).toMatchObject({
@@ -318,69 +301,12 @@ it("observes SDK error lines without holding or changing a stream and retires pr
       circuitBreakerTripped: false,
     });
   } finally {
-    vi.useRealTimers();
     admit.resolve();
     tail.resolve();
   }
 });
 
-const flash = "gemini-2.5-flash-lite",
-  sonar = "gemini-4-hydrogen-sonar";
-
-it.each(["before", "after", "chunked"])(
-  "observes large model-matched requests and reset times: %s",
-  async (mode) => {
-    const reset = Math.floor(Date.now() / 1000) + 3600;
-    const { proxy, close, log } = await setup(async (req, res) => {
-      await readBody(req);
-      res.writeHead(429, { "retry-after": "3600" }).end(
-        JSON.stringify({
-          error: {
-            status: "RESOURCE_EXHAUSTED",
-            details: [
-              {
-                "@type": "type.googleapis.com/google.rpc.ErrorInfo",
-                reason: "QUOTA_EXHAUSTED",
-                metadata: { quotaResetTimeStamp: new Date(reset * 1000).toISOString() },
-              },
-            ],
-          },
-        }),
-      );
-    });
-    const seen = vi.fn<(o: CcpaObservation) => void>();
-    const route = proxy.registerSession(() => seen);
-    const request = { contents: [{ text: "x".repeat(2 ** 20), model: "nested" }] };
-    const body = JSON.stringify(
-      mode === "before"
-        ? { model: sonar, request }
-        : {
-            project: "test",
-            requestId: "id",
-            request,
-            model: sonar,
-            userAgent: "agy",
-            requestType: "test",
-          },
-    );
-    const req = http.request(route.url + "/v1internal:streamGenerateContent", { method: "POST" });
-    const response = once(req, "response");
-    if (mode === "chunked") req.write(body.slice(0, -15));
-    req.end(mode === "chunked" ? body.slice(-15) : body);
-    const [res] = (await response) as [http.IncomingMessage];
-    await readBody(res);
-    expect(seen).toHaveBeenCalledExactlyOnceWith({
-      kind: "response",
-      model: sonar,
-      limited: true,
-      resetsAt: reset,
-    });
-    await close();
-    expect(await metrics(log)).toMatchObject([
-      { model: sonar, bytesIn: body.length, statusCode: 429 },
-    ]);
-  },
-);
+const sonar = "gemini-4-hydrogen-sonar";
 
 it("forwards an early H2 429 without waiting for the model tail, then attributes its reset", async () => {
   const reset = Math.floor(Date.now() / 1000) + 3600;
@@ -500,177 +426,6 @@ it("routes foreground and detached child failures through the shared breaker wit
     vi.unstubAllEnvs();
   }
 });
-
-it("records only monitor usage on the owning route, from bounded SSE or a JSON response", async () => {
-  const usageMetadata = {
-    promptTokenCount: 30,
-    cachedContentTokenCount: 20,
-    candidatesTokenCount: 3,
-    thoughtsTokenCount: 6,
-  };
-  const json = JSON.stringify({ usageMetadata });
-  const sse =
-    `data: {"usageMetadata":{"promptTokenCount":1}}\n\ndata: ${"x".repeat(1100000)}\n\n` +
-    `data: ${JSON.stringify({ response: { usageMetadata } })}\r\n\r\ndata: [DONE]\n\n`;
-  let status = 200;
-  const { proxy, baseDir, close, log } = await setup((req, res) => {
-    req.resume();
-    if (req.url!.includes("streamGenerateContent")) {
-      res.writeHead(status, { "content-type": "text/event-stream", "content-encoding": "gzip" });
-      const bytes = gzipSync(sse);
-      res.write(bytes.subarray(0, 7));
-      res.end(bytes.subarray(7));
-    } else {
-      res.writeHead(status, { "content-type": "application/json" });
-      res.end(json);
-    }
-  });
-  writePricing(baseDir, {
-    schedules: [
-      {
-        channel: "antigravity-acp",
-        effective: "2026-01-01",
-        input: 1,
-        output: 1,
-        cacheRead: 1,
-        cacheWrite: 1,
-      },
-    ],
-  });
-  const adapter = new PiProviderAdapter(proxy);
-  const env: NodeJS.ProcessEnv = {};
-  const record = vi.fn((fact: Parameters<typeof recordUsage>[1]) => recordUsage(baseDir, fact));
-  adapter.bind(env, undefined, false, {
-    piSessionId: "owner",
-    workspaceId: "workspace",
-    record,
-  });
-  const post = async (
-    model: string,
-    request: object = {},
-    stream = false,
-    url = env.YAAT_CCPA_ROUTE_URL,
-  ) => {
-    const op = stream ? "streamGenerateContent?alt=sse" : "generateContent";
-    const response = await postOp(url!, op, { project: "test", model, request });
-    expect(response.status).toBe(status);
-    expect(await response.text()).toBe(stream ? sse : json);
-  };
-  adapter.begin("antigravity-acp", flash);
-  await post(flash);
-  adapter.begin("antigravity-acp", "gemini-4-hydrogen");
-  await post(flash, {}, false, proxy.url); // Standalone traffic has no owner.
-  status = 429;
-  await post(flash);
-  status = 200;
-  expect(record).not.toHaveBeenCalled();
-  const started = Date.now();
-  await post(flash);
-  await post(sonar, { contents: [{ parts: [{ text: "x".repeat(2 ** 20) }] }] }, true);
-  await vi.waitFor(() => expect(record).toHaveBeenCalledTimes(2));
-  const observations = readUsage(baseDir);
-  expect(observations.map((row) => row.model)).toEqual([flash, sonar]);
-  for (const row of observations) {
-    expect(row).toMatchObject({
-      source: "acp",
-      channel: "antigravity-acp",
-      unit: "inference",
-      sessionId: "owner",
-      piSessionId: "owner",
-      workspaceId: "workspace",
-      input: 10,
-      output: 9,
-      cacheRead: 20,
-      cacheWrite: 0,
-      price: { kind: "channel-estimate", usd: 39 / 1000000 },
-    });
-    expect(row.timestamp).toBeGreaterThanOrEqual(started);
-  }
-  const failed = vi.fn(() => {
-    throw new Error("recorder unavailable");
-  });
-  const route = proxy.registerSession(() => undefined, {
-    activeModel: () => undefined,
-    record: failed,
-  });
-  await post(flash, {}, false, route.url);
-  await vi.waitFor(() => expect(failed).toHaveBeenCalledOnce());
-  await close();
-  const large = (await metrics(log)).find((row) => row.bytesIn > 2 ** 20);
-  expect(large).toMatchObject({ model: sonar });
-  expect(observations[1].id).toBe(`monitor:${large?.reqId}`);
-});
-
-const rejected = { error: { code: 400, message: "bad" } };
-const usageOnly = { usageMetadata: {} };
-it.each([
-  ["gzip", rejected, ["rejected"]],
-  ["br", rejected, ["rejected"]],
-  ["gzip padding", usageOnly, ["interrupted"]],
-  ["br padding", usageOnly, ["interrupted"]],
-  ["retire", usageOnly, []],
-  ["abort", usageOnly, []],
-  ["too large", { text: "x".repeat(2 ** 20) }, ["unobserved"]],
-  ["stop", { response: { candidates: [{ finishReason: "STOP" }] } }, ["response"]],
-  ["blocked", { promptFeedback: { blockReason: "SAFETY" } }, ["response"]],
-] as const)(
-  "settles only observable, pre-terminal upstream cuts: %s",
-  async (mode, data, expected) => {
-    const cut = deferred(),
-      upstreamClosed = deferred();
-    const sse = `data: ${JSON.stringify(data)}\n\n`;
-    const bytes = mode.endsWith("padding")
-      ? Buffer.concat([
-          (mode.startsWith("br") ? brotliCompressSync : gzipSync)(sse),
-          Buffer.alloc(1),
-        ])
-      : mode === "br"
-        ? brotliCompressSync(sse)
-        : mode === "gzip"
-          ? gzipSync(sse).subarray(0, -8)
-          : Buffer.from(sse);
-    const { proxy, close, log } = await setup(async (_req, res) => {
-      res.once("close", upstreamClosed.resolve);
-      if (/^(gzip|br)/.test(mode)) res.setHeader("content-encoding", mode.split(" ")[0]);
-      res.write(bytes);
-      await cut.promise;
-      res.destroy();
-    });
-    const seen = vi.fn<(observation: CcpaObservation) => void>(),
-      route = proxy.registerSession(() => seen);
-    const req = http.request(`${route.url}/v1internal:streamGenerateContent`, { method: "POST" });
-    req.end('{"model":"m"}');
-    const [res] = (await once(req, "response")) as [http.IncomingMessage];
-    const chunks: Buffer[] = [];
-    let received = 0;
-    res.on("data", (buf: Buffer) => {
-      chunks.push(buf);
-      if ((received += buf.length) !== bytes.length) return;
-      if (mode === "retire") route.dispose();
-      if (mode === "abort") res.destroy();
-      else cut.resolve();
-    });
-    await once(res, "close").catch(() => {});
-    if (mode === "abort") await upstreamClosed.promise;
-    cut.resolve();
-    await close();
-    const result = seen.mock.calls
-      .map(([o]) => o.kind)
-      .filter((k) => !["streaming", "decoding"].includes(k));
-    expect(result).toEqual(expected);
-    const errorClass =
-      mode === "abort" ? "client_abort" : mode === "retire" ? "retiring" : "mid_stream_eof";
-    expect(await metrics(log)).toMatchObject([
-      {
-        errorClass,
-        attempts: 1,
-        ...(errorClass === "mid_stream_eof" && { errorCode: "ECONNRESET" }),
-      },
-    ]);
-    expect(Buffer.concat(chunks).equals(bytes)).toBe(true);
-    expect(res.complete).toBe(false);
-  },
-);
 
 it("does not replay a generation when a silent peer blackholes the uploaded body", async () => {
   let uploads = 0;

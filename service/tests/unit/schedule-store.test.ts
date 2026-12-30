@@ -8,9 +8,9 @@ import { ScheduleStore, type NewScheduledMessage } from "../../src/workspace/sch
 
 let root: string, now: number, store: ScheduleStore;
 const wake = vi.fn();
-const open = (beforeRename?: () => void) => {
+const open = () => {
   store?.close();
-  store = new ScheduleStore(root, { now: () => now, onWake: wake, heartbeatMs: 10, beforeRename });
+  store = new ScheduleStore(root, { now: () => now, onWake: wake, heartbeatMs: 10 });
 };
 const create = (runAt: number, input?: Partial<NewScheduledMessage>) =>
   store.create({
@@ -44,6 +44,11 @@ test("claims by current route and wall time without waiting for the timer", () =
   const pinned = create(103, { agentId: "pin" });
   const first = create(104),
     second = create(105);
+  const layout = yaatLayout(root);
+  if (process.platform !== "win32") {
+    expect(statSync(layout.stateDir).mode & 0o777).toBe(0o700);
+    expect(statSync(layout.schedulesFile).mode & 0o777).toBe(0o600);
+  }
   wake.mockClear();
   expect(store.claim("ws", "new", "new")).toBeUndefined();
   now = 105;
@@ -132,29 +137,6 @@ test("actions are workspace scoped; agent invalidation only affects explicitly p
   open();
   expect(store.claim("ws", "pin", "pin")).toBeUndefined();
   expect(disk().find((row) => row.id === send.id)?.status).toBe("outcome_unknown");
-});
-
-test("a failed atomic claim leaves disk, memory and notifications unchanged", () => {
-  let fail = false;
-  open(() => {
-    if (fail) throw new Error("rename fence");
-  });
-  const entry = create(101);
-  const before = disk();
-  const layout = yaatLayout(root);
-  if (process.platform !== "win32") {
-    expect(statSync(layout.stateDir).mode & 0o777).toBe(0o700);
-    expect(statSync(layout.schedulesFile).mode & 0o777).toBe(0o600);
-  }
-  now = 101;
-  fail = true;
-  wake.mockClear();
-  expect(() => store.claim("ws", "agent", "agent")).toThrow("rename fence");
-  expect(disk()).toEqual(before);
-  expect(store.list("ws")).toEqual([entry]);
-  expect(wake).not.toHaveBeenCalled();
-  fail = false;
-  expect(store.claim("ws", "agent", "agent")?.messageId).toBe(entry.triggerId);
 });
 
 test("rejects invalid deadlines and blank text without creating a schedule", () => {

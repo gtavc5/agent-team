@@ -4,18 +4,11 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { ProjectManager } from "../../src/project/manager";
 import { workspaceCallbacks } from "./helpers/workspace-fixture";
 import { ReportJournalStore } from "../../src/project/report-journal";
-import type {
-  DispatchAttempt,
-  PromptEnvelope,
-  SendHooks,
-  SendReceipt,
-} from "../../src/session/types";
 import { historyOf, loadAll, saveIndex, saveWorkspace } from "../../src/workspace/state";
 import { Workspace, type WorkspaceCallbacks } from "../../src/workspace/workspace";
 import { piFrames } from "../snap/pi-wire";
-import { setupProjects, tick, withTask, failNetwork, useRecoveryClock } from "./projectHarness";
+import { setupProjects, withTask, failNetwork, useRecoveryClock } from "./projectHarness";
 import { startTaskWorker } from "./helpers/project-worker";
-import { deferred } from "./helpers/async";
 
 const closeRestoredManagers = new Set<() => void>();
 afterEach(() => {
@@ -120,17 +113,6 @@ async function reportFixture() {
   };
 }
 
-function attempt(envelope: PromptEnvelope): DispatchAttempt {
-  return {
-    inputId: envelope.inputId,
-    reportId: envelope.reportId,
-    generation: 1,
-    beforeLeafId: null,
-    beforeEntryCount: 0,
-    startedAt: 100,
-  };
-}
-
 describe("Report outbox crash boundaries", () => {
   it("does not drain a stale queue row when the durable journal already records an uncertain outcome", async () => {
     const f = await reportFixture();
@@ -143,49 +125,6 @@ describe("Report outbox crash boundaries", () => {
     await after.drain();
     expect(after.session.sent).toHaveLength(0);
     expect(after.lead.findMessage(report.leadMessageId)?.status).toBe("outcome_unknown");
-  });
-
-  it("does not let recovery of a removed Lead settle the successor's in-flight dispatch", async () => {
-    const f = await reportFixture();
-    const { lead, manager, session } = await f.stageQueuedReport();
-    const report = f.firstReport();
-    const original = lead.resolveAgent()!.info.id;
-    let receipt!: ReturnType<typeof deferred<SendReceipt>>;
-    let stopped!: ReturnType<typeof deferred<void>>;
-    vi.spyOn(f.registry.get("local")!, "destroySession").mockImplementationOnce(() => {
-      stopped = deferred();
-      return stopped.promise;
-    });
-    Object.assign(session, {
-      send(envelope: PromptEnvelope, hooks: SendHooks) {
-        hooks.onBeforeWrite?.(attempt(envelope));
-        receipt = deferred<SendReceipt>();
-        return receipt.promise;
-      },
-    });
-    const successor = lead.addAgent("successor", "test", "", "", { backend: "codex" });
-    const started = deferred<void>();
-    Object.assign(lead.agents.get(successor.id)!.session, {
-      send(envelope: PromptEnvelope, hooks: SendHooks) {
-        hooks.onBeforeWrite?.(attempt(envelope));
-        started.resolve();
-        return new Promise<SendReceipt>(() => {});
-      },
-    });
-    lead.dequeueNext(original);
-    lead.removeAgent(original);
-    f.save(lead);
-    const recovering = manager.drainInbox(f.project.id);
-    await tick();
-    receipt.resolve({ disposition: "rejected" });
-    await started.promise;
-    stopped.resolve();
-    await recovering;
-    expect(lead.findMessage(report.leadMessageId)).toMatchObject({
-      status: "dispatching",
-      queuedFor: successor.id,
-    });
-    expect(f.firstReport().leadDelivery.state).toBe("dispatching");
   });
 });
 

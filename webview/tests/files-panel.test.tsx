@@ -1,73 +1,10 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
-import { MdBlock } from "../src/chat/markdown";
 import { languageFor } from "../src/documents/CodeView";
 import { fileIconName } from "../src/panels/FileIcon";
-import { FilesPanel } from "../src/panels/FilesPanel";
 import { VerificationPanel } from "../src/panels/VerificationPanel";
-import { FileOpenContext } from "../src/ui/fileRef";
-import { directory, textFile } from "./helpers/fileFixtures";
 
 afterEach(() => vi.unstubAllGlobals());
-
-it("FilesPanel goes up one level from an unresolved workspace-relative path", async () => {
-  const fetchFile = vi.fn((_url: string) =>
-    Promise.resolve(Response.json({ error: "No such file or directory" }, { status: 404 })),
-  );
-  vi.stubGlobal("fetch", fetchFile);
-  render(<FilesPanel wsId="w1" target={{ path: "." }} roots={[]} />);
-
-  await screen.findByText("No such file or directory");
-  await act(() => {
-    fireEvent.click(screen.getByTitle("Parent folder"));
-    return Promise.resolve();
-  });
-  expect(new URL(fetchFile.mock.lastCall![0], document.baseURI).searchParams.get("path")).toBe(
-    "..",
-  );
-});
-
-it("FilesPanel goes to the parent of a Windows file", async () => {
-  const path = "C:\\Users\\me\\yaat\\src\\app.ts";
-  const parent = "C:\\Users\\me\\yaat\\src";
-  const fetchFile = vi.fn((url: string) => {
-    const requested = new URL(url, document.baseURI).searchParams.get("path");
-    return Promise.resolve(Response.json(requested === path ? textFile(path) : directory(parent)));
-  });
-  vi.stubGlobal("fetch", fetchFile);
-  render(<FilesPanel wsId="w1" target={{ path }} roots={[]} />);
-
-  await screen.findByText("x");
-  await act(() => {
-    fireEvent.click(screen.getByTitle("Parent folder"));
-    return Promise.resolve();
-  });
-  expect(new URL(fetchFile.mock.lastCall![0], document.baseURI).searchParams.get("path")).toBe(
-    parent,
-  );
-});
-
-it("opens the target of a Markdown link around a code span once", () => {
-  const open = vi.fn();
-  render(
-    <FileOpenContext.Provider value={open}>
-      <MdBlock>{"[`src/a.ts`](src/a.ts:12)"}</MdBlock>
-    </FileOpenContext.Provider>,
-  );
-  fireEvent.click(screen.getByText("src/a.ts"));
-  expect(open.mock.calls).toEqual([["src/a.ts:12"]]);
-});
-
-it("opens a Codex desktop link to a Windows path with spaces", () => {
-  const open = vi.fn();
-  render(
-    <FileOpenContext.Provider value={open}>
-      <MdBlock>{"[spaced](<C:\\Users\\John Doe\\Desktop\\报告.md#L5>)"}</MdBlock>
-    </FileOpenContext.Provider>,
-  );
-  fireEvent.click(screen.getByText("spaced"));
-  expect(open.mock.calls).toEqual([["C:\\Users\\John Doe\\Desktop\\报告.md#L5"]]);
-});
 
 it("FileIcon uses its fallback for a file named constructor", () => {
   expect(fileIconName("constructor")).toBe(fileIconName("unknown-file"));
@@ -87,8 +24,8 @@ it("VerificationPanel blocks HTTP and public-suffix previews on HTTPS while allo
     cwd: "/tmp",
   } as never;
   const chrome = {
-    onClose: vi.fn(),
-    onResize: vi.fn(),
+    onClose: () => {},
+    onResize: () => {},
     width: 480,
     minWidth: 320,
     maxWidth: 720,

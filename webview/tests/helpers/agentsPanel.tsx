@@ -1,12 +1,13 @@
 import { render } from "@testing-library/react";
 import type { ComponentProps } from "react";
-import { vi } from "vitest";
 import { AgentsPanel, type AgentsPanelActions } from "../../src/panels/AgentsPanel";
 import type { Workspace } from "../../src/domain/client";
 
+const noop = () => {};
+
 export function agentsActions(
   fields: Partial<AgentsPanelActions> = {},
-  action: () => () => void = () => vi.fn(),
+  action: () => () => void = () => noop,
 ): AgentsPanelActions {
   return {
     onOpen: action(),

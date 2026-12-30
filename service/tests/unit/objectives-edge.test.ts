@@ -6,10 +6,10 @@ import * as path from "path";
 import { syncBuiltinESMExports } from "module";
 import { dispatchPanelTool } from "../../src/session/panel-dispatch";
 import { ObjectiveStore } from "../../src/project/objectives";
-import { setupLeadProject } from "./helpers/project-scenarios";
+import { startSeededProject } from "./helpers/seeded-server";
 
 async function withObjective() {
-  const harness = setupLeadProject("p");
+  const harness = await startSeededProject("p");
   await harness.leadTool("write_objective", { objective_id: "a/x", title: "x", goal: "g" });
   const dir = path.join(harness.projectDir, "objectives", "a");
   return { ...harness, dir, file: path.join(dir, "x.toml") };
@@ -27,7 +27,7 @@ describe("serializer round-trip", () => {
 
 describe("hand edits", () => {
   it("accepts unchanged oversized hand-edited fields through panel dispatch and rejects new oversized values", async () => {
-    const { lead, leadTool, session, workers, projectDir } = await withObjective();
+    const { lead, leadTool, manager, workers, projectDir } = await withObjective();
     await leadTool("write_item", {
       objective_id: "a/x",
       action: "add",
@@ -54,7 +54,7 @@ describe("hand edits", () => {
     });
     const call = (name: string, params: object, w = lead) =>
       dispatchPanelTool(
-        session(w).panelTools,
+        manager.toolsFor(w),
         { kind: "call", name, params, callId: "one" },
         new AbortController().signal,
       );
@@ -76,21 +76,23 @@ describe("hand edits", () => {
     expect(
       (await call("write_objective", { objective_id: "a/x", notes: notes + "x" }))?.isError,
     ).toBe(true);
-    expect((await call("finish_task", { summary: "done", progress }, workers()[0]))?.isError).toBe(
-      false,
-    );
+    const worker = workers()[0];
+    worker.messages.find((m) => m.assignment)!.status = "done";
+    lead.pauseAgent(lead.resolveAgent()!.info.id, Date.now() + 60_000);
+    expect((await call("finish_task", { summary: "done", progress }, worker))?.isError).toBe(false);
     expect(store.get("a/x")).toMatchObject({
       context: progress,
       notes,
       title: "renamed",
+      tasks: [{ id: "t1", state: "review" }],
       decisions: [{ question: "clarified", outcome }],
     });
   });
+
   it("tasks added by hand without an id get ids that do not collide", async () => {
     const { leadTool, file, objectives } = await withObjective();
     await leadTool("write_item", { action: "add", objective_id: "a/x", tasks: ["one", "two"] });
     // The user deletes t1 and appends a task without an id.
-
     const text = fs.readFileSync(file, "utf-8");
     fs.writeFileSync(
       file,
@@ -101,21 +103,34 @@ describe("hand edits", () => {
   });
 
   it("an Emacs lock file (dangling .#x.toml symlink) does not break the board or throw from the watcher", async () => {
-    vi.useFakeTimers({
-      toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"],
-    });
     const errors: unknown[] = [];
     const listeners = process.listeners("uncaughtException");
     process.removeAllListeners("uncaughtException");
     process.on("uncaughtException", (e) => errors.push(e));
     try {
-      const { dir, manager } = await withObjective();
-      await vi.advanceTimersByTimeAsync(250);
+      const { dir, manager, frames } = await withObjective();
+      const before = frames.length;
       fs.symlinkSync("editor@host.example:456", path.join(dir, ".#x.toml"));
-      await vi.advanceTimersByTimeAsync(250);
+      // Trigger the live watcher after creating the dangling symlink so a poll tick runs cleanly.
+      fs.writeFileSync(path.join(dir, "y.toml"), 'title = "y"\ngoal = "g"\n');
+      await vi.waitFor(
+        () => {
+          expect(
+            frames
+              .slice(before)
+              .some(
+                (f) =>
+                  f.type === "project_updated" &&
+                  (f.project as { objectives: Array<{ id: string }> }).objectives.some(
+                    (o) => o.id === "a/y",
+                  ),
+              ),
+          ).toBe(true);
+        },
+        { timeout: 3000 },
+      );
       expect(() => manager.list()).not.toThrow();
     } finally {
-      vi.useRealTimers();
       process.removeAllListeners("uncaughtException");
       for (const l of listeners) process.on("uncaughtException", l);
     }
@@ -138,7 +153,7 @@ describe("hand edits", () => {
 // after the first. Forced here: every rename lands on the same mtime.
 describe("the list cache", () => {
   it("finish_task does not revert an update the lead made just before", async () => {
-    const { call, leadTool, workers, objectives } = await withObjective();
+    const { call, lead, leadTool, workers, objectives } = await withObjective();
     await leadTool("write_item", { action: "add", objective_id: "a/x", tasks: ["one", "two"] });
     const cjs = fsModule;
     const rename = cjs.renameSync;
@@ -162,7 +177,10 @@ describe("the list cache", () => {
         item_id: "t2",
         task_state: "done",
       });
-      await call(workers()[0], "finish_task", { summary: "done" });
+      const worker = workers()[0];
+      worker.messages.find((m) => m.assignment)!.status = "done";
+      lead.pauseAgent(lead.resolveAgent()!.info.id, Date.now() + 60_000);
+      await call(worker, "finish_task", { summary: "done" });
     } finally {
       cjs.renameSync = rename;
       syncBuiltinESMExports();

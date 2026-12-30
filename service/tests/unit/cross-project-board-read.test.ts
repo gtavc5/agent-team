@@ -1,11 +1,13 @@
 import { execFileSync } from "node:child_process";
+import * as fs from "node:fs";
+import * as path from "node:path";
 import { expect, it } from "vitest";
 import { dispatchPanelTool, panelToolset } from "../../src/session/panel-dispatch";
 import type { PanelToolset } from "../../src/session/panel-tools";
 import { ToolSchema } from "@modelcontextprotocol/sdk/types.js";
 import { transformToolsList } from "../../src/acp-provider/mcp/gateway";
 import { Workspace } from "../../src/workspace/workspace";
-import { setupProjects } from "./projectHarness";
+import { startSeededProject } from "./helpers/seeded-server";
 
 const objectiveId = "board/read";
 const issueId = "read#1";
@@ -24,15 +26,15 @@ function dispatch(set: PanelToolset, name: string, params: object) {
   );
 }
 
-type Harness = ReturnType<typeof setupProjects>;
+type Seeded = Awaited<ReturnType<typeof startSeededProject>>;
 
-async function writeBoard(h: Harness, { lead, project }: ReturnType<Harness["create"]>) {
+async function writeBoard(h: Seeded, lead: Workspace, projectName: string) {
   await h.call(lead, "write_objective", {
     objective_id: objectiveId,
-    title: `${project.name} objective`,
+    title: `${projectName} objective`,
     goal: "Read the right board",
     status: "active",
-    progress: `${project.name} context`,
+    progress: `${projectName} context`,
   });
   await h.call(lead, "write_issue_group", { module: "board", title: "Board" });
   await h.call(lead, "write_issues", {
@@ -40,26 +42,38 @@ async function writeBoard(h: Harness, { lead, project }: ReturnType<Harness["cre
       {
         id: issueId,
         module: "board",
-        text: `${project.name} issue`,
+        text: `${projectName} issue`,
         objective_ids: [objectiveId],
       },
     ],
   });
 }
 
-async function withBoards() {
-  const h = setupProjects();
-  const own = h.create("Alpha");
-  const other = h.create("Beta");
-  await writeBoard(h, own);
-  await writeBoard(h, other);
+async function withBoards(opts?: { initOtherGit?: boolean }) {
+  const h = await startSeededProject("Alpha");
+  const own = { project: h.project, lead: h.lead };
+  const betaRoot = path.join(h.base, "repo-beta");
+  fs.mkdirSync(betaRoot, { recursive: true });
+  if (opts?.initOtherGit) {
+    const git = (...args: string[]) =>
+      execFileSync("git", ["-C", betaRoot, "-c", "user.email=a@b", "-c", "user.name=a", ...args], {
+        stdio: "ignore",
+      });
+    git("init", "-q");
+    git("commit", "-q", "--allow-empty", "-m", "before writes");
+  }
+  const otherProject = h.manager.create("Beta", betaRoot);
+  const otherLead = h.registry.root(otherProject.leadWorkspaceId!)!;
+  const other = { project: otherProject, lead: otherLead };
+  if (!opts?.initOtherGit) await writeBoard(h, own.lead, own.project.name);
+  await writeBoard(h, other.lead, other.project.name);
   return { ...h, own, other, set: h.manager.toolsFor(own.lead) };
 }
 
 it("gives Chats deferred project reads with an explicit target and folds them on ACP", async () => {
   const h = await withBoards();
-  const chat = new Workspace("solo", "Solo", "repo", "local", h.root, h.registry);
-  h.workspaces.set(chat.id, chat);
+  const chat = new Workspace("solo", "Solo", "repo", "local", h.root, h.server["hostRegistry"]);
+  h.registry.add(chat);
   const set = h.manager.toolsFor(chat);
   const projects = await dispatch(set, "list_projects", {});
   expect(projects?.text).toContain(h.own.project.id);
@@ -97,21 +111,25 @@ it("gives Chats deferred project reads with an explicit target and folds them on
 });
 
 it("reads the target board and linked issues by name and id, including an archived project", async () => {
-  const h = setupProjects();
-  const own = h.create("Alpha");
-  const other = h.create("Beta");
-  const git = (...args: string[]) =>
-    execFileSync(
-      "git",
-      ["-C", other.lead.cwd, "-c", "user.email=a@b", "-c", "user.name=a", ...args],
-      {
-        stdio: "ignore",
-      },
-    );
-  git("init", "-q");
-  git("commit", "-q", "--allow-empty", "-m", "before writes");
-  await writeBoard(h, other);
-  git("commit", "-q", "--allow-empty", "-m", "after writes");
+  const h = await withBoards({ initOtherGit: true });
+  const { own, other } = h;
+  execFileSync(
+    "git",
+    [
+      "-C",
+      other.lead.cwd,
+      "-c",
+      "user.email=a@b",
+      "-c",
+      "user.name=a",
+      "commit",
+      "-q",
+      "--allow-empty",
+      "-m",
+      "after writes",
+    ],
+    { stdio: "ignore" },
+  );
   h.manager.setArchived(other.project.id, true);
   expect(h.manager.get(other.project.id)?.archivedAt).toBeGreaterThan(0);
 
@@ -155,8 +173,10 @@ it("lists valid projects for wildcard, unknown, and ambiguous selectors without 
 });
 
 it("keeps Aside board and issue reads on its parent project at declaration, dispatch and handler boundaries", async () => {
-  const { base, host, manager, own, other } = await withBoards();
-  const aside = host.createWorkspace("Aside", base, { projectId: own.project.id, role: "worker" });
+  const { base, server, manager, own, other } = await withBoards();
+  const aside = server["workspaceHub"]
+    .projectHost()
+    .createWorkspace("Aside", base, { projectId: own.project.id, role: "worker" });
   const anchor = { messageId: "m1", author: "You", content: "Check the board" };
   aside.aside = {
     parentWorkspaceId: own.lead.id,

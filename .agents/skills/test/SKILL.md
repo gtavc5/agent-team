@@ -16,7 +16,9 @@ description: Before selecting, running or retrying YAAT tests. Choose tiers and 
 
 ## Evidence for regression tests
 
-Extend an existing test if it can observe the first wrong result. Keep regressions only when they catch a real defect:
+**Post-hoc regression tests for production incidents MUST replay a real recorded trace.** The trace must contain the disputed event or ordering. If it is missing, reproduce and capture it in a real session or on the affected Linux or Windows environment before adding the test. Never add speculative backend scripts, fabricated frames or synthetic race mocks. An unrelated recorded envelope cannot establish the incident.
+
+Keep regressions only when they catch a real defect.
 
 - **Historical defect.** Run the same input and assertion against the faulty revision and its fix. Verify the old failure matches the reported behavior and the fixed version passes. A missing dependency, incompatible harness or unrelated timeout leaves the comparison inconclusive.
 - **Development defect.** An existing test exposed a real mistake during implementation, or a focused reproducer failed on the actual in-progress defect before the fix. Verify the fix with the same assertion. A broken test, incidental wording drift or an invented fault alone does not establish this.
@@ -25,9 +27,9 @@ Extend an existing test if it can observe the first wrong result. Keep regressio
 ### Choose the smallest faithful replay
 
 1. Start with the user action and the first observable wrong result. Look for an existing test that already exercises that path. Extend it when a better assertion is sufficient.
-2. Prefer recorded actions, telemetry and [captured backend events](../capture-sdk/SKILL.md). Keep only the sequence, state and data properties needed to reproduce the failure. For a size limit, measure the encoded request after masking. For a race, preserve ordering and the relevant time gaps. A local review reproducer can use real files or pure input data. Do not invent protocol frames or claim a recording exists.
+2. Use recorded actions, telemetry or [captured backend events](../capture-sdk/SKILL.md). Keep only the sequence, state and data properties needed to reproduce the failure. For a size limit, measure the encoded request after masking. For a race, preserve ordering and the relevant time gaps. Independent pure logic and local file contracts can use direct inputs.
 3. Use the cheapest boundary that still exposes the defect. Check what was delivered, persisted, reopened or displayed. For a race, keep one demonstrated interleaving. Avoid exporting private helpers just to assert call counts or cache hits.
-4. Keep input and expected outcome fixed across revisions. Verify mock replacements cover the same outcomes and platforms. Report evidence and gaps in the session, not private timelines in docs or test names.
+4. Keep input and expected outcome fixed across revisions. Check which outcomes and platforms the replay covers. Report evidence and gaps in the session. Keep private timelines out of docs and test names.
 
 ## Commands
 

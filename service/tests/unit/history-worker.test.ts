@@ -125,12 +125,13 @@ describe("the history index in its worker thread", () => {
   }, 30_000);
 
   it("fails what a worker that stopped was asked, and starts a new one for the next question", async () => {
-    const { threaded, worker } = await withStartedWorker();
-    const first = worker()!;
+    const { threaded, worker } = setup();
     const pending = threaded.search({ terms: ["zebra"], limit: 1 });
-    first.emit("exit", 1);
-    await expect(pending).rejects.toThrow("The history index stopped; ask again");
+    const first = worker()!;
+    expect(first).not.toBeNull();
+    const failed = expect(pending).rejects.toThrow("The history index stopped; ask again");
     await first.terminate();
+    await failed;
     expect((await threaded.search({ terms: ["zebra"], limit: 5 })).hits).toHaveLength(2);
     expect(worker()).not.toBe(first);
   });

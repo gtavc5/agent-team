@@ -171,7 +171,7 @@ export class PiRpcPlayer {
     this.stdout!.write(JSON.stringify(frame) + "\n");
   }
 
-  async panelCall(callId: string): Promise<void> {
+  async panelCall(callId: string) {
     const call = this.anchors.get(callId);
     expect(call, "open Pi tool call before Panel RPC dispatch").toBeDefined();
     const { text, isError } = (await this.peer!.request({
@@ -181,9 +181,15 @@ export class PiRpcPlayer {
       callId,
     })) as { text: string; isError: boolean };
     expect(isError, `Panel tool ${JSON.stringify(call!.toolName)} failed`).toBe(false);
+    return { text, isError, toolName: call!.toolName };
+  }
+
+  // Archived project excerpts have only tool anchors and use the current handler output.
+  async projectCall(callId: string): Promise<void> {
+    const { text, isError, toolName } = await this.panelCall(callId);
     this.play({
       type: "tool_execution_end",
-      toolName: call!.toolName,
+      toolName,
       toolCallId: callId,
       result: { content: [{ type: "text", text }] },
       isError,

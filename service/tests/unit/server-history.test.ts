@@ -29,13 +29,16 @@ import { initialWorkspace, workspaceFrame, type Frame } from "./helpers/workspac
 beforeEach(() => {
   for (const key of ["https_proxy", "HTTPS_PROXY", "http_proxy", "HTTP_PROXY"])
     vi.stubEnv(key, undefined);
+});
+
+function useFakeSessions() {
   vi.spyOn(LocalHost.prototype, "createSession").mockImplementation(
     (_id, config) => new FakeSession(config),
   );
   vi.spyOn(LocalHost.prototype, "restoreSession").mockImplementation(
     (_id, state) => new FakeSession(state.config),
   );
-});
+}
 
 afterEach(() => {
   vi.unstubAllEnvs();
@@ -298,6 +301,7 @@ it("extracts only delivered composer prose and advances a per-session cursor on 
 });
 
 it("keeps archived cross-session provenance and display author across queued dispatch and reload", async () => {
+  useFakeSessions();
   const quoted = msg(messageId, sourceReply, 1000);
   const source = ws("ws-b", [quoted], 5);
   source.state.name = 'Source\r\n"session"';
@@ -336,6 +340,7 @@ it("keeps archived cross-session provenance and display author across queued dis
 });
 
 it("separates quote provenance from the author for standalone, missing and local sources", async () => {
+  useFakeSessions();
   const source = ws("ws-b", []);
   source.state.agents[0].name = "B";
   const quoted = msg(messageId, sourceReply, 1000);
@@ -365,6 +370,7 @@ it("separates quote provenance from the author for standalone, missing and local
 
 describe("a real server saving histories", () => {
   it("persists a cleared failure after external resumption", async () => {
+    useFakeSessions();
     const w = ws("ws-a", [userMsg("u1", "previous turn", 1000)]);
     w.state.attention = { unread: 1, lastResult: "failed", awaitsUser: false };
     const fixture = seed([w]);
@@ -384,6 +390,7 @@ describe("a real server saving histories", () => {
   });
 
   it("routes late enrichment to an unloaded owner and restores the authoritative trace", async () => {
+    useFakeSessions();
     const owner = { workspaceId: "ws-a", messageId: "owner", taskId: "child" };
     const { workspaceId, messageId, taskId } = owner;
     const toolUseId = "tool";
@@ -498,6 +505,7 @@ describe("a real server saving histories", () => {
   });
 
   it("refuses to clear while working; clearing while waiting converges with a fresh client", async () => {
+    useFakeSessions();
     await using server = await start(seed([ws("ws-a", firstTurn)]));
     const { port, frames, send, live, wait } = server;
     const workspace = live();
@@ -562,7 +570,7 @@ describe("a real server saving histories", () => {
     expect((toTail.messages as Message[]).at(-1)?.id).toBe("a59");
   });
 
-  it("includes lastPreview across restart and separates local_bash from subagents in init turnProgress", async () => {
+  it("includes lastPreview across restart", async () => {
     const fixture = seed([
       ws("ws-a", [
         userMsg("u1", "Check memory usage", 1000),
@@ -589,7 +597,17 @@ describe("a real server saving histories", () => {
       lastPreview: "One more question",
       lastExchange: { kind: "user", id: "latest" },
     });
+  });
 
+  it("separates local_bash from subagents in init turnProgress", async () => {
+    useFakeSessions();
+    const fixture = seed([
+      ws("ws-a", [
+        userMsg("u1", "Check memory usage", 1000),
+        msg("a1", "Memory looks clean.", 1001),
+      ]),
+    ]);
+    await using server = await start(fixture);
     const session = server.session("ws-a");
     Object.assign(session, {
       backgroundTaskList: [
@@ -968,6 +986,7 @@ describe("a real server saving histories", () => {
   });
 
   it("pins full events across async contextPending and hydrates before late tool_result mutations", async () => {
+    useFakeSessions();
     const initialOut = "original-tool-output-".repeat(20);
     const lateOut = "updated-late-tool-output-".repeat(20);
     const fixture = seed([

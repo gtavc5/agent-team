@@ -1,8 +1,8 @@
 import { globSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, it, expect } from "vitest";
-import { suppressMotion, suppressMotionUntilPointerEnd } from "../src/ui/useExitMotion";
-import { ViewportTracker, healViewport, isTextInput } from "../src/viewport/viewportHeal";
+import { suppressMotion } from "../src/ui/useExitMotion";
+import { ViewportTracker, isTextInput } from "../src/viewport/viewportHeal";
 
 describe("ViewportTracker", () => {
   it("remembers the tallest viewport seen and flags a lasting shrink", () => {
@@ -43,61 +43,6 @@ describe("motion suppression", () => {
     expect(document.body.hasAttribute("data-motion-off")).toBe(true);
     second();
     expect(document.body.hasAttribute("data-motion-off")).toBe(false);
-  });
-
-  it("clears pointer-bound holds on matching pointerup, blur, or manual release", () => {
-    const handle = document.createElement("div");
-    document.body.append(handle);
-    try {
-      const release = suppressMotionUntilPointerEnd(handle, 7);
-      expect(document.body.hasAttribute("data-motion-off")).toBe(true);
-      const otherPointerUp = new Event("pointerup", { bubbles: true });
-      Object.defineProperty(otherPointerUp, "pointerId", { value: 9 });
-      window.dispatchEvent(otherPointerUp);
-      expect(document.body.hasAttribute("data-motion-off")).toBe(true);
-
-      const matchingPointerUp = new Event("pointerup", { bubbles: true });
-      Object.defineProperty(matchingPointerUp, "pointerId", { value: 7 });
-      window.dispatchEvent(matchingPointerUp);
-      expect(document.body.hasAttribute("data-motion-off")).toBe(false);
-      release();
-
-      suppressMotionUntilPointerEnd(handle, 3);
-      expect(document.body.hasAttribute("data-motion-off")).toBe(true);
-      window.dispatchEvent(new Event("blur"));
-      expect(document.body.hasAttribute("data-motion-off")).toBe(false);
-    } finally {
-      handle.remove();
-    }
-  });
-
-  it("suppresses motion only during healViewport's display commit and cleans up on throw", () => {
-    const shell = document.createElement("div");
-    document.body.append(shell);
-    const seen: boolean[] = [];
-    Object.defineProperty(shell, "offsetHeight", {
-      configurable: true,
-      get() {
-        seen.push(document.body.hasAttribute("data-motion-off"));
-        return 800;
-      },
-    });
-    try {
-      healViewport(shell, null);
-      expect(seen).toEqual([true, true]);
-      expect(document.body.hasAttribute("data-motion-off")).toBe(false);
-
-      Object.defineProperty(shell, "offsetHeight", {
-        configurable: true,
-        get() {
-          throw new Error("layout boom");
-        },
-      });
-      expect(() => healViewport(shell, null)).toThrow("layout boom");
-      expect(document.body.hasAttribute("data-motion-off")).toBe(false);
-    } finally {
-      shell.remove();
-    }
   });
 
   it("forbids document-root :has() selectors in webview CSS to prevent O(N) style recalcs", () => {

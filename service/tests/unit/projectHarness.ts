@@ -16,7 +16,7 @@ import { workspaceCallbacks } from "./helpers/workspace-fixture";
 
 const managers: ProjectManager[] = [];
 const closers: Array<() => Promise<void> | void> = [];
-export const tmpDir = () => testDirectory("agent-team-projects-");
+const tmpDir = () => testDirectory("agent-team-projects-");
 afterEach(async () => {
   for (const m of managers.splice(0)) m.close();
   for (const c of closers.splice(0)) await c();

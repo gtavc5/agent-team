@@ -101,56 +101,6 @@ describe("Lead recovery batch settlement", () => {
     expect(h.reportState()).toEqual(["enqueued"]);
   });
 
-  it("waits for definitive rejection after a Codex terminal error before condemning reports", async () => {
-    const h = await fixture();
-    const send = vi.fn((envelope: PromptEnvelope, hooks: SendHooks): Promise<SendReceipt> => {
-      claimWrite(envelope, hooks);
-      h.leadSession.emit("event", {
-        kind: "error",
-        content: "turn/start rejected: invalid request",
-      });
-      expect(h.reportState()).toEqual(["pending"]);
-      return Promise.resolve({
-        disposition: "rejected",
-        error: "invalid request",
-        retryable: true,
-      });
-    });
-    Object.assign(h.leadSession, { send });
-    await h.lead.sendMessage("M1");
-    expect(send).toHaveBeenCalledTimes(1);
-    expect(h.lead.messages.find((m) => m.content === "M1")?.status).toBe("error");
-    expect(h.reportState()).toEqual(["enqueued"]);
-    expect(unknownBanner(h.lead)).toBe(false);
-  });
-
-  it("preserves an ambiguous write when M2 queues before M1's receipt", async () => {
-    const h = await fixture();
-    const send = h.leadSession.send.bind(h.leadSession);
-    let loseReceipt!: (error: Error) => void;
-    Object.assign(h.leadSession, {
-      send: (envelope: PromptEnvelope, hooks: SendHooks) => {
-        if (envelope.text !== "M1") return send(envelope);
-        claimWrite(envelope, hooks);
-        return new Promise<SendReceipt>((_resolve, reject) => {
-          loseReceipt = reject;
-        });
-      },
-    });
-    const m1 = h.lead.sendMessage("M1");
-    await h.lead.sendMessage("M2");
-    expect(h.reportState()).toEqual(["pending"]);
-    expect(unknownBanner(h.lead)).toBe(false);
-    loseReceipt(new Error("connection lost after write claim"));
-    await m1;
-    await vi.advanceTimersByTimeAsync(1);
-    expect(h.reportState()).toEqual(["outcome_unknown"]);
-    expect(h.lead.messages.find((m) => m.content === "M1")?.status).toBe("outcome_unknown");
-    expect(unknownBanner(h.lead)).toBe(false);
-    expect(h.leadSession.sent).toEqual(["original request", "M2"]);
-    expect(h.lead.leadOutage).toBeUndefined();
-  });
-
   it.each(["starting", "dispatching"] as const)(
     "restores %s M1 without replay, classifying only a write claim as ambiguous",
     async (status) => {

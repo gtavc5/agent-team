@@ -253,7 +253,7 @@ export async function captureForegroundTimeout(snap) {
     const runId = lastUpdate.partialResult?.details?.runId;
     const slots = new Map(SLOTS.map((v) => [v, v]));
     if (typeof runId === "string" && runId) slots.set(runId, "run-1");
-    const clean = sanitizer(slots, { subagentScenario: true });
+    const clean = sanitizer(slots, { foregroundTimeout: true });
 
     const entries = [];
     for (const row of raw) {

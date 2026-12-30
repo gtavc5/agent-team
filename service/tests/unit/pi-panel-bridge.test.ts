@@ -1,6 +1,34 @@
 import { expect, it } from "vitest";
+import { questionOnlyToolset } from "../../src/project/tools";
 import { PanelBridge } from "../../src/session/panel-bridge";
+import { dispatchPanelTool } from "../../src/session/panel-dispatch";
 import { PanelSocket, type ToPi } from "../../src/session/panel-socket";
+import { QuestionDialogs } from "../../src/session/questions";
+import question from "./fixtures/acp-panel-question.json";
+
+it("opens the recorded ACP question and settles it once on a local answer", async () => {
+  const owner = { workspaceId: "chat", agentId: "pi", processGeneration: 1 };
+  const dialogs = new QuestionDialogs(
+    () => owner,
+    () => {},
+  );
+  const pending = dispatchPanelTool(
+    questionOnlyToolset(),
+    { kind: "call", name: question.name, params: question.arguments, callId: "question" },
+    new AbortController().signal,
+    dialogs,
+  );
+  const [dialog] = dialogs.requests;
+  expect(dialog).toMatchObject({ ...owner, method: "questions", ...question.arguments });
+  const { requestId } = dialog;
+  const answers = [{ id: "q", selected: ["A"] }];
+  expect(dialogs.respond(requestId, { requestId, answers })).toBe("accepted");
+  expect(dialogs.respond(requestId, { requestId, answers })).toBe("not_found");
+  expect(await pending).toEqual({
+    isError: false,
+    text: JSON.stringify({ status: "answered", answers }),
+  });
+});
 
 it("routes the exact panel token and denies malformed or revoked credentials", async () => {
   const bridge = new PanelBridge();

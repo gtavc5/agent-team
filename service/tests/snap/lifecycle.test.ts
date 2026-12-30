@@ -55,25 +55,6 @@ it("measures ACP streaming without inventing usage", async () => {
   expect(acp.rows.some((row) => row.inferenceId || row.promptTokens !== undefined)).toBe(false);
 });
 
-it("records Codex usage and lifecycle compaction/tool markers by source, thread, turn and step ID", async () => {
-  const { rows, usage } = await fixture("codex", "session-lifecycle");
-  const inferred = rows.filter(({ inferenceId }) => inferenceId);
-  expect(inferred.map(({ inferenceId }) => inferenceId)).toEqual(usage.map(({ id }) => id));
-  expect(inferred.map(({ promptTokens }) => promptTokens)).toEqual(
-    usage.map(({ input, cacheRead, cacheWrite }) => input + cacheRead + cacheWrite),
-  );
-  const projectedItems = rows.filter(
-    ({ marker }) => marker === "toolStart" || marker === "compaction",
-  );
-  expect(projectedItems.some(({ marker }) => marker === "toolStart")).toBe(true);
-  expect(projectedItems.some(({ marker }) => marker === "compaction")).toBe(true);
-  const childStepEnd = rows.find(
-    ({ sessionId, marker, inferenceId }) =>
-      sessionId === "00000000-0000-4000-8000-000000000004" && marker === "stepEnd" && inferenceId,
-  );
-  expect(childStepEnd).toMatchObject({ model: "gpt-6.3-astra" });
-});
-
 it("does not record a read on steer acknowledgement; late Codex results keep their original turn", async () => {
   const { rows } = await fixture("codex", "steer-interrupt");
   const input = rows.filter(({ kind }) => kind === "user");

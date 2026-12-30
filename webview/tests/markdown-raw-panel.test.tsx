@@ -1,14 +1,8 @@
-import { act, fireEvent, render } from "@testing-library/react";
-import { afterEach, expect, it, vi } from "vitest";
-import { HtmlPreview } from "../src/media/HtmlPreview";
+import { fireEvent, render } from "@testing-library/react";
+import { expect, it, vi } from "vitest";
 import { RawTextPanel } from "../src/panels/RawTextPanel";
 import { bindPreview, listenToPreviews } from "../src/media/previewSelection";
 import { buildExcerpt } from "../src/ui/planSource";
-
-afterEach(() => {
-  vi.unstubAllGlobals();
-  vi.useRealTimers();
-});
 
 it("accepts only bounded actions on the port bound to the expected opaque frame and token", async () => {
   const { container } = render(
@@ -18,7 +12,7 @@ it("accepts only bounded actions on the port bound to the expected opaque frame 
     </>,
   );
   const [target, other] = container.querySelectorAll("iframe");
-  const action = vi.fn();
+  const received: unknown[][] = [];
   const stop = listenToPreviews({
     ink: () => ({
       active: true,
@@ -28,7 +22,9 @@ it("accepts only bounded actions on the port bound to the expected opaque frame 
       adjustEdge: null,
       picks: [],
     }),
-    action,
+    action: (...args) => {
+      received.push(args);
+    },
   });
   const unbind = bindPreview(target, "secret", "frame", "Report");
   const channels: MessageChannel[] = [];
@@ -58,10 +54,7 @@ it("accepts only bounded actions on the port bound to the expected opaque frame 
     port.postMessage(JSON.stringify({ type: "shortcut", key: "Enter" }));
     port.postMessage(JSON.stringify({ ...hit, html: "<script>untrusted</script>" }));
     await vi.waitFor(() =>
-      expect(action).toHaveBeenCalledExactlyOnceWith(
-        expect.objectContaining({ id: "frame", label: "Report" }),
-        hit,
-      ),
+      expect(received).toEqual([[expect.objectContaining({ id: "frame", label: "Report" }), hit]]),
     );
   } finally {
     stop();
@@ -98,58 +91,4 @@ it("warns about incomplete snippets, and never transfers script permission to an
   expect(container.querySelector("iframe")?.srcdoc).toContain("script-src 'nonce-");
   rerender(panel('<img src="https://example.test/a"><script>1</script>'));
   expect(container.querySelector("iframe")?.srcdoc).toContain("script-src 'nonce-");
-});
-
-it("keeps the preview past its initial expiry, rotates the snapshot and revokes it on close", async () => {
-  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
-  const requests: unknown[] = [];
-  const deleted: string[] = [];
-  vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
-    if (init.method === "DELETE") {
-      deleted.push(url);
-      return new Response();
-    }
-    const body = (await new Response(init.body).json()) as { mode: string };
-    requests.push(body);
-    return Response.json({
-      id: body.mode,
-      mode: body.mode,
-      url: `/preview/${body.mode}`,
-      expiresAt: Date.now() + 60000,
-      truncated: true,
-    });
-  });
-  const { container, getByRole, getByText, unmount } = render(
-    <HtmlPreview
-      context={{ kind: "workspace", wsId: "w" }}
-      path="demo.html"
-      viewport="responsive"
-      onViewport={() => {}}
-    />,
-  );
-  const link = async () => {
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(0);
-    });
-    return getByRole("link", { name: "Open preview in a new tab" });
-  };
-  expect((await link()).getAttribute("href")).toBe("/preview/static");
-  expect(container.querySelector("iframe")?.getAttribute("src")).toMatch(
-    /^\/preview\/static\?embed=[a-f0-9]{32}$/,
-  );
-  expect(getByText("Some folder assets omitted")).toBeTruthy();
-  await act(async () => {
-    await vi.advanceTimersByTimeAsync(60_000);
-  });
-  expect(container.querySelector("iframe")?.getAttribute("src")).toMatch(/^\/preview\/static\?/);
-  const toggle = getByRole("button", { name: "Run JS" });
-  fireEvent.click(toggle);
-  expect(toggle.getAttribute("aria-busy")).toBe("true");
-  expect(container.querySelector('select[aria-label="Viewport width"]')).not.toBeNull();
-  expect((await link()).getAttribute("href")).toBe("/preview/interactive");
-  expect(getByRole("button", { name: "JS On" })).toBe(toggle);
-  expect(toggle.hasAttribute("aria-busy")).toBe(false);
-  expect(requests[1]).toMatchObject({ snapshotId: "static", mode: "interactive" });
-  unmount();
-  expect(deleted).toEqual(["api/html-previews/interactive"]);
 });

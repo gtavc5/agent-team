@@ -16,21 +16,24 @@ void test("a private JSONL capture is owner-only and cannot overwrite an existin
   assert.equal(readFileSync(file, "utf8"), '{"private":true}\n');
 });
 
-void test("offline subagent redaction preserves observed counters only at reviewed paths", () => {
-  const clean = sanitizer(undefined, { subagentScenario: true });
+void test("foreground timeout redaction preserves observed counters only at reviewed paths", () => {
+  const clean = sanitizer(undefined, { foregroundTimeout: true });
   const record = {
-    completion: { results: [{ index: 1, finalOutput: "private" }] },
-    result: { details: { results: [{ exitCode: 7, toolCalls: [{ expandedText: "$ private" }] }] } },
-    args: { activity: { lastActivityAt: 987654321 }, futureField: "/private/path" },
+    partialResult: {
+      details: {
+        results: [{ exitCode: 7, toolCalls: [{ expandedText: "hold_fixture private" }] }],
+      },
+    },
+    args: { progress: { lastActivityAt: 987654321 }, futureField: "/private/path" },
   };
   assert.deepEqual(clean(record), {
-    completion: { results: [{ index: 1, finalOutput: "xxxxxxx" }] },
-    result: { details: { results: [{ exitCode: 7, toolCalls: [{ expandedText: "$" }] }] } },
-    args: { activity: { lastActivityAt: 0 }, field1: "sample" },
+    partialResult: {
+      details: { results: [{ exitCode: 7, toolCalls: [{ expandedText: "hold_fixture" }] }] },
+    },
+    args: { progress: { lastActivityAt: 0 }, field1: "sample" },
   });
   assert.deepEqual(sanitizer()(record), {
-    field0: { results: [{ index: 0, finalOutput: "sample" }] },
-    result: { details: { results: [{ exitCode: 0, toolCalls: [{ field0: "sample" }] }] } },
+    partialResult: { details: { results: [{ exitCode: 0, toolCalls: [{ field0: "sample" }] }] } },
     args: { field0: { field0: 0 }, field1: "sample" },
   });
 });

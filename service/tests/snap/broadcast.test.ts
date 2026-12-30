@@ -3,7 +3,7 @@
 import { describe, it, expect, beforeEach, afterEach, onTestFinished, vi } from "vitest";
 import type { StreamEvent } from "../../src/session/types";
 import { LocalHost, HostRegistry } from "../../src/session/host";
-import { Workspace, type WorkspaceCallbacks } from "../../src/workspace/workspace";
+import { Workspace } from "../../src/workspace/workspace";
 import { type AgentRuntimeInfo } from "../../src/workspace/types";
 import { summarizeMessages, toWireEvent } from "../../src/workspace/summary";
 import {
@@ -25,6 +25,7 @@ import {
   type Backend,
   type Fixture,
   type Recording,
+  type ReplayCallbacks,
   readRecording,
   recordingPath,
   replay as replaySnap,
@@ -60,9 +61,16 @@ async function captureBroadcast(backend: Backend, rec: Recording, fixture: Fixtu
   const at = () => Date.now();
   let heldParity: { live: Frame[]; reopened: Frame[] } | undefined;
   const captured: { id: string; frameCount: number }[] = [];
-  const cb: WorkspaceCallbacks = {
+  const cb: ReplayCallbacks = {
     onUserSubmission: ({ messageId }) =>
       captured.push({ id: messageId, frameCount: frames.length }),
+    onDialog(event) {
+      frames.push(
+        event.type === "ui_dialog_request"
+          ? { ...clone(event), t: at() }
+          : { type: event.type, ...event.dialog, reason: event.reason, t: at() },
+      );
+    },
     onAgentUpdated: (_ws, agent) => {
       liveAgents.set(agent.id, clone(agent));
       frames.push({ type: "agent_updated", t: at(), agent: clone(agent) });
@@ -99,7 +107,7 @@ async function captureBroadcast(backend: Backend, rec: Recording, fixture: Fixtu
       frames.push({ ...clone(messageDoneFrame(args, () => undefined)), t: at() }),
   };
   const replayed = await replaySnap(backend, rec, fixture, cb, undefined, undefined, (name, ws) => {
-    if (name !== "afterStop") return;
+    if (name !== "afterStop" && name !== "questionOpen") return;
     heldParity = { live: clone(frames), reopened: reconnectFrames(ws) };
   });
   return {
@@ -178,8 +186,9 @@ function clientFold(frames: Frame[], mode: "each" | "hidden") {
   }
   store.flushStreamEvents();
   observe(Infinity, "end");
+  const dialogs = store.getState().pendingDialogs;
   store.dispose();
-  return { msgs: currentMsgs(), spans };
+  return { msgs: currentMsgs(), spans, dialogs };
 }
 
 function expectLiveNotice(frames: Frame[], reply: ClientMessage, mode: "each" | "hidden") {
@@ -205,6 +214,7 @@ const FIXTURES: Array<[Backend, string]> = [
   ["pi", "pi-subagents-async"],
   ["pi", "pi-subagents-busy"],
   ["pi", "panel-tools-roundtrip"],
+  ["pi", "panel-question-roundtrip"],
 ];
 
 describe("broadcast parity", () => {
@@ -524,14 +534,44 @@ describe("broadcast parity", () => {
             "tools-bash-edit",
             "crash-and-restore",
             "panel-tools-roundtrip",
+            "panel-question-roundtrip",
             "session-lifecycle",
-          ].includes(name); // Tool-only turn, no reasoning block on wire.
+          ].includes(name); // No reasoning block on these tapes.
         if (hasThinking) expect(deltas.length).toBeGreaterThan(0);
         else expect(deltas).toHaveLength(0);
         for (const m of messages) {
           expect(m.events?.some((e) => e.kind === "thinking_delta") ?? false).toBe(false);
         }
-        const { msgs, spans } = clientFold(frames, mode);
+        const { msgs, spans, dialogs } = clientFold(frames, mode);
+        if (name === "panel-question-roundtrip") {
+          const live = clientFold(heldParity!.live, mode);
+          const reopened = clientFold(heldParity!.reopened, mode);
+          expect(live.dialogs).toMatchObject([
+            {
+              method: "questions",
+              questions: [
+                {
+                  id: "q",
+                  question: "Choose a plan",
+                  isOther: false,
+                  multiSelect: false,
+                  options: [{ label: "A" }, { label: "B" }],
+                },
+              ],
+            },
+          ]);
+          expect(reopened.dialogs).toEqual(live.dialogs);
+          for (const view of [live, reopened]) {
+            const reply = view.msgs.at(-1)!;
+            expect(reply.status).toBe("streaming");
+            expect(reply.liveThinking).toBeUndefined();
+            expect(reply.liveThinkingSince).toBeUndefined();
+          }
+          expect(dialogs).toEqual([]);
+          const settled = clientFold(reconnectFrames(workspace), mode);
+          expect(settled.dialogs).toEqual([]);
+          expect(clone(settled.msgs)).toEqual(clone(msgs));
+        }
         expect(msgs.map((m) => m.id)).toEqual(messages.map((m) => m.id));
         for (const m of msgs) expect(m.liveThinking, `${m.id} liveThinking`).toBeUndefined();
         messages.forEach((sm, i) => {

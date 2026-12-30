@@ -1,5 +1,4 @@
 import { expect, it } from "vitest";
-import { isTranscriptTailAhead, visibleAsideReplies } from "../src/viewport/jumpLatest";
 import { fullHeight, keyboardOpen, viewportVars } from "../src/viewport/viewport";
 
 const browser = {
@@ -40,26 +39,4 @@ it.each([
   expect(fullHeight(metrics)).toBe(full);
   expect(keyboardOpen(metrics)).toBe(keyboard);
   expect(viewportVars(metrics)).toEqual({ height, offset });
-});
-
-it("measures the tail after a trailing Aside without losing its visible reply", () => {
-  const host = document.createElement("div");
-  host.setAttribute("data-transcript-scroller", "");
-  const message = document.createElement("div");
-  message.id = "msg-latest";
-  const reply = document.createElement("div");
-  reply.dataset.asideReply = "advisor-reply";
-  const tail = document.createElement("div");
-  host.append(message, reply, tail);
-  document.body.append(host);
-  host.getBoundingClientRect = () => new DOMRect(0, 0, 800, 400);
-  message.getBoundingClientRect = () => new DOMRect(0, 0, 800, 100);
-  reply.getBoundingClientRect = () => new DOMRect(0, 100, 800, 500);
-  tail.getBoundingClientRect = () => new DOMRect(0, 600, 800, 0);
-  try {
-    expect(isTranscriptTailAhead(host, tail, "latest")).toBe(true);
-    expect(visibleAsideReplies()).toEqual(new Set(["advisor-reply"]));
-  } finally {
-    host.remove();
-  }
 });

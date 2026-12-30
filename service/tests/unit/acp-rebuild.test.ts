@@ -17,16 +17,13 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { gunzipSync } from "node:zlib";
 import { join } from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
-import { setupProjects } from "./projectHarness";
+import { startSeededProject } from "./helpers/seeded-server";
 import { FALLBACK_MODELS } from "../../src/acp-provider/primitives/models";
 import { transcriptPreview } from "../../src/acp-provider/primitives/prompt";
 import { PanelBridge, type PanelSessionRegistration } from "../../src/session/panel-bridge";
 import piExtension from "../../src/session/pi-extension";
 import { acpCompactionSettings } from "../../src/session/acp/capabilities";
-import { performance } from "node:perf_hooks";
-import { AntigravityAcpConnection } from "../../src/acp-provider/acp/connection";
 import { AcpSessionStore } from "../../src/acp-provider/acp/session-store";
-import { proxyFixture, postOp } from "./helpers/ccpa-proxy";
 import { MIN_NEXT_PROMPT_RESERVE_BYTES } from "../../src/acp-provider/compaction";
 import { registerAntigravityAcp } from "../../src/acp-provider/extension";
 import { buildPromptParts, MAX_PROMPT_BYTES } from "../../src/acp-provider/stream/context";
@@ -179,74 +176,6 @@ async function openSession(
     },
   };
 }
-
-it.each(["breaker", "retired"])(
-  "uses bounded Pi recovery only for an empty ACP catalog: %s",
-  async (mode) => {
-    const { session, tape, attempts } = await openSession();
-    let time = 0,
-      calls = 0;
-    using _clock = vi.spyOn(performance, "now").mockImplementation(() => time);
-    const { proxy } = await proxyFixture(
-      (req, res) => {
-        if (++calls <= 2) req.socket.destroy();
-        else res.end("{}");
-      },
-      { retryBackoffMs: [0, 0] },
-    );
-    const statuses: number[] = [],
-      delays: number[] = [];
-    // oxlint-disable-next-line typescript/unbound-method -- apply below supplies each new connection as receiver.
-    const original = AntigravityAcpConnection.prototype.newSession;
-    // Inject missing *decoded* inventory into the recorded session, not synthetic ACP frames.
-    using _open = vi
-      .spyOn(AntigravityAcpConnection.prototype, "newSession")
-      .mockImplementation(async function (this: AntigravityAcpConnection, ...args) {
-        const state = await original.apply(this, args);
-        if (mode === "breaker") {
-          const response = await postOp(proxy.url, "fetchAvailableModels");
-          statuses.push(response.status);
-          await response.text();
-          if (response.ok) return state;
-        }
-        for (const option of state.configOptions ?? []) {
-          if (option.id !== "model" || option.type !== "select") continue;
-          if (mode === "retired") option.options = [{ value: "other", name: "Other" }];
-          else option.options = [];
-        }
-        return state;
-      });
-    session.subscribe((event) => {
-      if (event.type !== "auto_retry_start") return;
-      delays.push(event.delayMs);
-      time += event.delayMs;
-      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-      queueMicrotask(() => {
-        vi.advanceTimersByTime(event.delayMs);
-        vi.useRealTimers();
-      });
-    });
-    try {
-      await session.prompt("offline request");
-    } finally {
-      vi.useRealTimers();
-    }
-    if (mode === "retired") {
-      expect(delays).toEqual([]);
-      expect(attempts[0].diagnostics?.[0].error?.code).toBe("model");
-    } else {
-      expect(delays).toEqual([2000, 4000, 8000, 16000]);
-      for (const attempt of attempts.filter((a) => a.stopReason === "error"))
-        expect(attempt.diagnostics?.[0].details).toMatchObject({ reason: "empty_model_catalog" });
-    }
-    const recovered = mode === "breaker";
-    if (recovered) expect(statuses).toEqual([502, 503, 503, 503, 200]);
-    expect(attempts.at(-1)?.stopReason).toBe(recovered ? "stop" : "error");
-    expect(tape.connections).toHaveLength(delays.length + 1);
-    expect(tape.sessions).toHaveLength(delays.length + 1);
-    expect(tape.prompts).toHaveLength(recovered ? 1 : 0);
-  },
-);
 
 it("recovers after Stop and sends once across restarts with and without a restore budget", async () => {
   // The masked Pi v3 excerpt has no live cursor. Prime one with the recorded
@@ -526,8 +455,8 @@ it("repairs the stranded checkpoint before dispatch and sends the next request o
 });
 
 it("retrieves a superseded HTML reply from the same branch and never substitutes it in isolation", async () => {
-  const h = setupProjects();
-  const { lead } = h.create("continuity");
+  const h = await startSeededProject("continuity");
+  const { lead } = h;
   const agentId = lead.resolveAgent()!.info.id;
   const trace = recordedBranch("html-revisions");
   const run = await openSession(trace, { agentId, getToolset: () => h.manager.toolsFor(lead) });
@@ -558,7 +487,7 @@ it("retrieves a superseded HTML reply from the same branch and never substitutes
   expect(prompt).not.toContain("[truncated]");
   const entry = prompt.match(/Source: (\S+)/)?.[1];
   expect(entry).toBeTruthy();
-  const page = await h.call(lead, "read_entry", { entry, limit: 2000 });
+  const page = await h.leadTool("read_entry", { entry, limit: 2000 });
   const restored = page
     .split("\n")
     .slice(1)

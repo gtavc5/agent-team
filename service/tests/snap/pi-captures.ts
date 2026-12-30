@@ -44,6 +44,19 @@ export const captures = {
       { op: "check", name: "retained" },
     ],
   },
+  "panel-question-roundtrip": {
+    description:
+      "A model asks one Panel question and confirms the selected option after the tool resolves.",
+    steps: [
+      {
+        op: "send",
+        text: "I need to choose a plan. Call ask_questions exactly once with one single choice question. Use id q, question Choose a plan, and two option labels A and B in that order. Disable other answers. After the tool returns confirm my choice by replying with only the selected letter.",
+      },
+      { op: "check", name: "questionOpen" },
+      { op: "answerQuestions", answers: [{ id: "q", selected: ["A"] }] },
+      { op: "check", name: "settled" },
+    ],
+  },
   "extension-ui-dialog": {
     description: "A blocking extension dialog still allows stdout frames before the user responds.",
     steps: [

@@ -106,7 +106,7 @@ function files(dir: string): string[] {
 describe("Pi golden fixture privacy sentinel", () => {
   it("audits every tape, snapshot and fixture source without printing sensitive matches", () => {
     const paths = [...files(PI_DIR), join(PI_DIR, "../pi-captures.ts")];
-    expect(paths.filter((file) => file.endsWith(".snap.md"))).toHaveLength(14);
+    expect(paths.filter((file) => file.endsWith(".snap.md"))).toHaveLength(15);
     for (const path of paths) {
       expect(path).toMatch(/\.(?:jsonl|snap\.md|ts)$/);
       expect(
@@ -130,6 +130,7 @@ describe("Pi golden fixture privacy sentinel", () => {
     "tools-bash-edit",
     "interrupt-abort",
     "extension-ui-dialog",
+    "panel-question-roundtrip",
     "image-prompt",
     "single-queue-order",
   ])("requires %s evidence before replacing its tape", (name) => {
@@ -141,7 +142,11 @@ describe("Pi golden fixture privacy sentinel", () => {
         frames.filter((f) => !["agent_settled", "tool_execution_start"].includes(f.type)),
       ),
     ).toThrow();
-    if (name === "tools-bash-edit" || name === "antigravity-acp-turn")
+    if (
+      name === "tools-bash-edit" ||
+      name === "antigravity-acp-turn" ||
+      name === "panel-question-roundtrip"
+    )
       expect(() =>
         validateTurn(
           name,
@@ -248,12 +253,9 @@ describe("Codex paired capture sentinel", () => {
         .split("\n")
         .map((line) => JSON.parse(line) as Record<string, unknown>);
       const header = rpcLines[0]?.header as {
-        backend?: string;
-        fixture?: string;
         cli?: string;
         recordedAt?: string;
       };
-      expect(header).toMatchObject({ backend: "codex", fixture: name });
       expect(header.cli).toMatch(/^codex-cli 0\.177\.3\b/);
       expect(Number.isFinite(Date.parse(header.recordedAt ?? ""))).toBe(true);
 

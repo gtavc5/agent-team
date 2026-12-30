@@ -1,4 +1,5 @@
 // The capture scripts load this tape schema under plain Node.
+import type { QuestionAnswer } from "../../../shared/questions";
 import type { Message } from "../../src/workspace/types";
 import type { CcpaObservation } from "../../src/acp-proxy/limit-evidence";
 import type { PromptEnvelope, StreamEvent, UsageStats } from "../../src/session/types";
@@ -16,6 +17,7 @@ export type Step =
   | { op: "effort"; level: string }
   | { op: "image"; text: string; seed: number }
   | { op: "uiDialogResponse"; requestId: string; confirmed: boolean }
+  | { op: "answerQuestions"; answers: QuestionAnswer[] }
   | { op: "panelCall"; callId: string }
   | { op: "check"; name: string };
 

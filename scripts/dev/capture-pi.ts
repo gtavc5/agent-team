@@ -1,6 +1,8 @@
 // npm run capture -- pi basic-turn   (one account-backed turn, no tools)
 // npm run capture -- pi extract FILE LINE   (one v3 message, anonymized, stdout)
 import fs from "node:fs";
+import { EventEmitter, once } from "node:events";
+import { REPO_ROOT } from "./script-paths.mjs";
 import { trackCaptureChild } from "./capture-child.ts";
 import { jsonLine, parseJsonLine, writeJsonl } from "./capture-io.ts";
 import { validateTurn } from "../../service/tests/snap/pi-capture-contract.ts";
@@ -29,7 +31,7 @@ interface Line {
 }
 
 const keys = new Set(
-  `commands models levels description source isStreaming isCompacting steeringMode followUpMode autoCompactionEnabled messageCount pendingMessageCount finalError errorMessage attempt delayMs maxAttempts willRetry asyncId tasks async mode task exitCode results index finalOutput sessionName transcriptPath summary output sessionPath version steps startTime startedAt workflowChildren workflow requestedModel childId key pattern glob ignoreCase literal context sections toolsAdded toolsRemoved title method confirmed args toolCall partialResult customType display runs childRuns childOutputs agent status workflowReceiptPath asyncDir runId workflowRunId workflowKey sessionLabel sessionValue reasoning totalFromProvider mimeType aborted label reason toolResults modelId cacheRetention serverToolUse serviceTier isEstimated environment cwd shell platform osVersion currentDate type id parentId timestamp role content api provider model providerThinkingLevel usage stopReason responseId rawStopReason durationMs thinkingLevel input output cacheRead cacheWrite totalTokens cost total name arguments path offset limit command timeout edits oldText newText text thinking thinkingSignature textSignature message messages assistantMessageEvent partial contentIndex delta success data disposition tokens contextUsage contextWindow percent sessionFile sessionId userMessages assistantMessages toolCalls toolResults totalMessages result toolCallId toolName details isError`.split(
+  `questions question options multiSelect isOther isSecret commands models levels description source isStreaming isCompacting steeringMode followUpMode autoCompactionEnabled messageCount pendingMessageCount finalError errorMessage attempt delayMs maxAttempts willRetry asyncId tasks async mode task exitCode results index finalOutput sessionName transcriptPath summary output sessionPath version steps startTime startedAt workflowChildren workflow requestedModel childId key pattern glob ignoreCase literal context sections toolsAdded toolsRemoved title method confirmed args toolCall partialResult customType display runs childRuns childOutputs agent status workflowReceiptPath asyncDir runId workflowRunId workflowKey sessionLabel sessionValue reasoning totalFromProvider mimeType aborted label reason toolResults modelId cacheRetention serverToolUse serviceTier isEstimated environment cwd shell platform osVersion currentDate type id parentId timestamp role content api provider model providerThinkingLevel usage stopReason responseId rawStopReason durationMs thinkingLevel input output cacheRead cacheWrite totalTokens cost total name arguments path offset limit command timeout edits oldText newText text thinking thinkingSignature textSignature message messages assistantMessageEvent partial contentIndex delta success data disposition tokens contextUsage contextWindow percent sessionFile sessionId userMessages assistantMessages toolCalls toolResults totalMessages result toolCallId toolName details isError`.split(
     " ",
   ),
 );
@@ -54,8 +56,8 @@ const enums: Record<string, string[]> = {
     "gpt-6.2-sol",
     "k3.1-pro-highspeed",
   ],
-  name: ["read", "bash", "edit", "grep", "subagent"],
-  toolName: ["read", "bash", "edit", "grep", "subagent", "subagent_launch"],
+  name: ["ask_questions", "read", "bash", "edit", "grep", "subagent"],
+  toolName: ["ask_questions", "read", "bash", "edit", "grep", "subagent", "subagent_launch"],
   disposition: ["started"],
   command: [
     "get_state",
@@ -80,20 +82,16 @@ const enums: Record<string, string[]> = {
 // account IDs, or objects deliberately named `usage` or `tokens`.
 const publicNumber =
   /^(?:(?:(?:message|messages\[\])\.)?(?:timestamp|durationMs)|assistantMessageEvent\.contentIndex|(?:(?:message|messages\[\])\.)?usage\.(?:input|output|cacheRead|cacheWrite|reasoning|totalTokens|cost\.(?:input|output|cacheRead|cacheWrite|total))|data\.(?:tokens\.(?:input|output|cacheRead|cacheWrite|total)|contextUsage\.(?:tokens|contextWindow|percent)|userMessages|assistantMessages|toolCalls|toolResults|totalMessages|cost)|details\.runs\[\]\.durationMs)$/;
-// These extra fields belong to the credential-free subagent scenario. Keep the
+// These extra fields belong to the offline foreground timeout capture. Keep the
 // same default redaction for account-backed captures and unknown protocol fields.
-const scenarioKeys = new Set(
-  `action activity asyncSnapshot byteLimitExceeded caps children completion currentTool endedAt
-  expandedText generatedAt inventoryComplete kind lastActivityAt maxChildrenPerNode maxDepth maxRuns
-  maxSerializedBytes maxStringLength omitted parentToolCallId progress progressSummary progressText
-  state timedOut timeoutMs toolCount updatedAt workflowState`.split(/\s+/),
+const foregroundKeys = new Set(
+  `expandedText lastActivityAt omitted progress progressSummary timedOut timeoutMs toolCount`.split(
+    " ",
+  ),
 );
-const scenarioNumbers = [
-  /^result\.asyncSnapshot\.(?:version|generatedAt|caps\.(?:maxRuns|maxChildrenPerNode|maxDepth|maxStringLength|maxSerializedBytes)|omitted\.(?:runs|children))$/,
-  /^completion\.results\[\]\.index$/,
-  /^(?:result|partialResult)\.details\.results\[\]\.(?:exitCode|index)$/,
+const foregroundNumbers = [
+  /^partialResult\.details\.results\[\]\.(?:exitCode|index)$/,
   /^partialResult\.details\.(?:progress\[\]|results\[\]\.(?:progress|progressSummary))\.(?:durationMs|index|lastActivityAt|tokens|toolCount)$/,
-  /^(?:result|partialResult)\.details\.workflowChildren\.(?:version|children\[\]\.activity\.(?:durationMs|lastActivityAt|tokens|toolCount))$/,
 ];
 
 export const PI_ISOLATED_FLAGS = [
@@ -106,15 +104,13 @@ export const PI_ISOLATED_FLAGS = [
 ];
 
 const idKeys = new Set(
-  "id parentId parentToolCallId toolCallId responseId runId asyncId childId workflowKey workflowRunId".split(
-    " ",
-  ),
+  "id parentId toolCallId responseId runId asyncId childId workflowKey workflowRunId".split(" "),
 );
 const textKeys = new Set(["delta", "content", "text", "thinking"]);
 const readNumericKeys = new Set(["offset", "limit"]);
 
-export function sanitizer(slots = new Map<string, string>(), { subagentScenario = false } = {}) {
-  const known = (key: string) => keys.has(key) || (subagentScenario && scenarioKeys.has(key));
+export function sanitizer(slots = new Map<string, string>(), { foregroundTimeout = false } = {}) {
+  const known = (key: string) => keys.has(key) || (foregroundTimeout && foregroundKeys.has(key));
   const ids = new Map<string, string>();
   function clean(v: unknown, key = "", at = "", readArgs = false): unknown {
     if (Array.isArray(v)) return v.map((x) => clean(x, "", `${at}[]`));
@@ -146,8 +142,8 @@ export function sanitizer(slots = new Map<string, string>(), { subagentScenario 
           at,
         )) ||
         publicNumber.test(at) ||
-        (subagentScenario &&
-          scenarioNumbers.some((pattern) => pattern.test(at)) &&
+        (foregroundTimeout &&
+          foregroundNumbers.some((pattern) => pattern.test(at)) &&
           Number.isSafeInteger(v)) ||
         (readArgs &&
           readNumericKeys.has(key) &&
@@ -166,21 +162,12 @@ export function sanitizer(slots = new Map<string, string>(), { subagentScenario 
     if (key === "path") return "fixture.ts";
     // An offline child preview remains readable after stripping its arguments.
     if (
-      subagentScenario &&
-      /^(?:result|partialResult)\.details\.results\[\]\.toolCalls\[\]\.(?:text|expandedText)$/.test(
-        at,
-      )
+      foregroundTimeout &&
+      /^partialResult\.details\.results\[\]\.toolCalls\[\]\.(?:text|expandedText)$/.test(at)
     )
-      return /^(?:hold_fixture|\$)(?=\s|$)/.exec(v)?.[0] ?? "sample";
+      return /^hold_fixture(?=\s|$)/.exec(v)?.[0] ?? "sample";
     // Preserve the concatenation of streamed deltas and finalized content.
-    if (
-      textKeys.has(key) ||
-      (subagentScenario &&
-        /^(?:args\.(?:task|tasks\[\]\.task)|(?:completion|result\.details)\.results\[\]\.finalOutput)$/.test(
-          at,
-        ))
-    )
-      return "x".repeat(v.length);
+    if (textKeys.has(key) || (foregroundTimeout && at === "args.task")) return "x".repeat(v.length);
     if (key === "oldText" || key === "newText") {
       if (!ids.has(v)) ids.set(v, `edit-${ids.size + 1}`);
       return ids.get(v);
@@ -194,35 +181,71 @@ function modelName(msg: Record<string, unknown>) {
     throw new Error("Unreviewed provider/model");
   return `${String(msg.provider)}/${String(msg.model)}`;
 }
+// Load service modules only under the tsx recorder. Plain Node also imports sanitizer().
+async function openQuestionPanel() {
+  const { PanelBridge } = await import("../../service/src/session/panel-bridge.ts");
+  const { QuestionDialogs } = await import("../../service/src/session/questions.ts");
+  const { questionOnlyToolset } = await import("../../service/src/project/tools.ts");
+  const bridge = new PanelBridge();
+  const opened = new EventEmitter();
+  const dialogs = new QuestionDialogs(
+    () => ({ workspaceId: "capture", agentId: "pi", processGeneration: 1 }),
+    (event) => opened.emit(event),
+  );
+  const { port } = await bridge.listen();
+  const token = bridge.registerSession({ getToolset: questionOnlyToolset, dialogs });
+  return {
+    env: { YAAT_PANEL_PORT: String(port), YAAT_PANEL_TOKEN: token },
+    async ready() {
+      const report = await bridge.waitForReady(token, 10000);
+      if (report.ownerToolNames.join() !== "ask_questions")
+        throw Error("Question tool unavailable");
+    },
+    async waitForQuestion() {
+      // Stdout and the panel socket can arrive in either order. Hold the real tool
+      // until both the execution anchor and the matching dialog are present.
+      if (!dialogs.requests.length)
+        await once(opened, "ui_dialog_request", { signal: AbortSignal.timeout(5000) });
+      const [{ requestId, questions }] = dialogs.requests;
+      const q = questions?.[0];
+      if (
+        questions?.length !== 1 ||
+        q?.id !== "q" ||
+        q.question !== "Choose a plan" ||
+        q.isOther !== false ||
+        q.multiSelect ||
+        q.options.length !== 2 ||
+        q.options[0].label !== "A" ||
+        q.options[1].label !== "B"
+      )
+        throw Error("Unexpected question");
+      return (answers: { id: string; selected: string[] }[]) => {
+        if (dialogs.respond(requestId, { requestId, answers }) !== "accepted")
+          throw Error("Question answer rejected");
+      };
+    },
+    async [Symbol.asyncDispose]() {
+      dialogs.stop();
+      await bridge.close();
+    },
+  };
+}
+
 export async function capturePi(args: string[], snap: string) {
-  if (
-    args.length === 1 &&
-    ["scenario", "scenario-widgets", "retry-failed", "pi-subagents-foreground-error"].includes(
-      args[0],
-    )
-  ) {
-    if (args[0] === "pi-subagents-foreground-error") {
-      const mod = (await import(
-        new URL("./capture-pi-foreground-timeout.mjs", import.meta.url).href
-      )) as { captureForegroundTimeout: (snap: string) => Promise<void> };
-      await mod.captureForegroundTimeout(snap);
-      return;
-    }
-    const scenario = args[0] === "scenario" || args[0] === "scenario-widgets";
-    const url = new URL(
-      scenario ? "./capture-pi-scenario.mjs" : "./capture-pi-retry.mjs",
-      import.meta.url,
-    );
-    const mod = (await import(url.href)) as Record<
-      string,
-      (snap: string, widgets?: boolean) => Promise<void> | void
-    >;
-    if (scenario) await mod.captureScenario(snap, args[0] === "scenario-widgets");
-    else await mod.captureRetry(snap);
-    return;
+  if (args.length === 1 && args[0] === "pi-subagents-foreground-error") {
+    const mod = (await import(
+      new URL("./capture-pi-foreground-timeout.mjs", import.meta.url).href
+    )) as { captureForegroundTimeout: (snap: string) => Promise<void> };
+    return mod.captureForegroundTimeout(snap);
   }
-  const clean = sanitizer();
+  if (args.length === 1 && args[0] === "retry-failed") {
+    const mod = (await import(new URL("./capture-pi-retry.mjs", import.meta.url).href)) as {
+      captureRetry: (snap: string) => Promise<void>;
+    };
+    return mod.captureRetry(snap);
+  }
   if (args[0] === "extract" && args.length === 3) {
+    const clean = sanitizer();
     const [, file, line] = args;
     const input = fs.createReadStream(file);
     const rows = readline.createInterface({ input, crlfDelay: Infinity });
@@ -312,13 +335,20 @@ export async function capturePi(args: string[], snap: string) {
     );
   const name = args[0] as keyof typeof captures;
   const { description, steps } = captures[name];
+  const answer = steps.find((step) => step.op === "answerQuestions");
+  const slots = new Map<string, string>();
+  if (answer) {
+    const result = JSON.stringify({ status: "answered", answers: answer.answers });
+    for (const value of ["q", "A", "B", "Choose a plan", result]) slots.set(value, value);
+  }
+  const clean = sanitizer(slots);
   const first = steps[0];
   if (first.op !== "send" && first.op !== "image") throw new Error("Expected prompt");
   // Only reviewed fixed inputs are sent, never operator-provided prompt text.
   for (const step of steps)
     if (
       (step.op === "send" || step.op === "image") &&
-      (!/^[A-Za-z0-9 ,.]+$/.test(step.text) ||
+      (!/^[A-Za-z0-9 ,.]+$/.test(step.text.replaceAll("ask_questions", "askquestions")) ||
         /(?:[a-z]+\.[a-z]+(?![a-z])|\S{30,})/i.test(step.text.replaceAll("fixture.ts", "fixture")))
     )
       throw new Error("Unreviewed capture prompt");
@@ -344,6 +374,7 @@ export async function capturePi(args: string[], snap: string) {
     fs.rmSync(gate, { force: true });
   }
   async function recordTurn() {
+    await using panel = answer ? await openQuestionPanel() : undefined;
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "capture-pi-"));
     if (acp || builtins) {
       fs.writeFileSync(path.join(dir, "fixture.ts"), 'export const value = "sample";\n');
@@ -373,6 +404,10 @@ export async function capturePi(args: string[], snap: string) {
           : builtins
             ? ["-e", path.join(dir, "guard.ts"), "--tools", "bash,read,edit,grep"]
             : ["--no-tools"]),
+        // Pi excludes extension tools under --no-tools unless explicitly allowed.
+        ...(panel
+          ? ["-e", path.join(REPO_ROOT, "dist/pi-extension.mjs"), "--tools", "ask_questions"]
+          : []),
         ...(dialog ? ["-e", path.join(dir, "dialog.ts")] : []),
         "--no-session",
         "--no-prompt-templates",
@@ -381,7 +416,7 @@ export async function capturePi(args: string[], snap: string) {
         "--model",
         model,
       ],
-      { cwd: dir, stdio: ["pipe", "pipe", "ignore"] },
+      { cwd: dir, stdio: ["pipe", "pipe", "ignore"], env: { ...process.env, ...panel?.env } },
     );
     const closeChild = trackCaptureChild(
       child,
@@ -398,6 +433,7 @@ export async function capturePi(args: string[], snap: string) {
       child.stdin.write(jsonLine(wire));
     };
     try {
+      await panel?.ready();
       step(0);
       const prompt = { type: "prompt", message: first.text };
       if (first.op === "image") {
@@ -425,7 +461,7 @@ export async function capturePi(args: string[], snap: string) {
         if (frame.type === "message_end" && frame.message?.role === "assistant") {
           if (
             (frame.message.stopReason !== "stop" &&
-              !((acp || builtins) && frame.message.stopReason === "toolUse") &&
+              !((acp || builtins || panel) && frame.message.stopReason === "toolUse") &&
               !(name === "interrupt-abort" && frame.message.stopReason === "aborted")) ||
             modelName(frame.message) !== model
           )
@@ -438,6 +474,14 @@ export async function capturePi(args: string[], snap: string) {
           uiId = frame.id;
           add({ frame: { ...(clean(frame) as object), id: "confirmation" } });
         } else add({ frame: clean(frame) });
+        if (panel && answer && frame.type === "tool_execution_start") {
+          if (answered || frame.toolName !== "ask_questions") throw Error("Unexpected Panel call");
+          const respond = await panel.waitForQuestion();
+          step(1);
+          step(2);
+          respond(answer.answers);
+          answered = true;
+        }
         if (
           uiId &&
           !answered &&
@@ -479,12 +523,14 @@ export async function capturePi(args: string[], snap: string) {
             observed = false;
             continue;
           }
-          if (dialog && !answered) throw new Error("No overlapping confirm dialog observed");
+          if ((dialog || panel) && !answered) throw new Error("No dialog answered");
           if (!builtins && !dialog && name !== "interrupt-abort") step(steps.length - 1);
           const header = {
             backend: "pi",
             fixture: name,
-            source: "pi --mode rpc",
+            source: panel
+              ? "pi --mode rpc / live model with YAAT PanelBridge and QuestionDialogs"
+              : "pi --mode rpc",
             cli,
             model,
             description,

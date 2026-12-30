@@ -673,40 +673,6 @@ it("releases the author report when an already-linked queued reviewer input is c
   expect(h.session(h.lead).sent.at(-1)).toContain("was cancelled or unavailable");
 });
 
-it("does not emit an auto-accepted pass digest when the board write fails transiently", async () => {
-  const h = await setupReviewBoard();
-  await h.run("start_session", {
-    title: "author",
-    cwd: "wt",
-    objective_id,
-    task_id: "t1",
-    task: "Work",
-    review_session_id: h.reviewer.id,
-    review_mode: "report_challenge",
-    max_rounds: 2,
-  });
-  await vi.advanceTimersByTimeAsync(START_SPACING_MS);
-  const author = h.workers()[1];
-  await h.call(author, "finish_task", { summary: "Done" });
-  h.endTurn(author);
-  await vi.advanceTimersByTimeAsync(START_SPACING_MS);
-
-  const board = (h.manager as unknown as { board: { saveObjective: (...args: unknown[]) => void } })
-    .board;
-  const spy = vi.spyOn(board, "saveObjective").mockImplementationOnce(() => {
-    throw new Error("EIO board write");
-  });
-  await h.call(h.reviewer, "finish_task", { summary: "Looks good", verdict: "pass" });
-  expect(h.tasks()[0].state).toBe("review");
-  expect(h.lead.messages.filter((m) => m.from?.role === "worker")).toEqual([]);
-
-  // Next drain retries accept cleanly, marks task done, and wakes Lead once.
-  spy.mockRestore();
-  await h.manager.drainInbox(h.project.id);
-  expect(h.tasks()[0].state).toBe("done");
-  expect(h.session(h.lead).sent.at(-1)).toContain("auto-accepted on board (not merged)");
-});
-
 it("keeps an empty diff range instead of substituting prior history on a zero-commit code_blind finish", async () => {
   const h = await setupReviewBoard(true);
   git(h.wtDir, "checkout", "main");

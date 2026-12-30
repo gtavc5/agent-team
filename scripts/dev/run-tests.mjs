@@ -319,7 +319,6 @@ async function runRoot(tier, args) {
         });
         if (common) return common;
         if (process.platform !== "linux") return 0;
-        // Pi takes a host-level port baseline. Run it after all other test listeners close.
         return workspaceRun("service", "e2e", ["--from-suite", ...offlinePiJourneys]);
       });
     }

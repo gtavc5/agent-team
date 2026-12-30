@@ -8,33 +8,10 @@ import {
 import { codexRolloutBinding } from "../../src/storage/host-paths";
 import type { RpcMessage } from "../../src/session/codex-rpc";
 import { LocalHost } from "../../src/session/host";
-import type { WorkspaceState } from "../../src/workspace/types";
 import { Workspace } from "../../src/workspace/workspace";
 import { workspaceRegistry } from "./helpers/workspace-fixture";
-import {
-  PAIRED_RECORD_CWD,
-  type Backend,
-  type Fixture,
-  type Recording,
-  type Replay,
-} from "../snap/fixture.ts";
-
-interface HarnessReplay extends Replay {
-  workspaceState: WorkspaceState;
-}
-
-interface HarnessModule {
-  loadFixture(backend: Backend, name: string): Promise<Fixture>;
-  readRecording(file: string): Recording;
-  recordingPath(backend: Backend, name: string): string;
-  replay(backend: Backend, rec: Recording, f: Fixture): Promise<HarnessReplay>;
-  transcript(messages: Replay["messages"], backend?: Backend): string;
-}
-
-async function loadHarness(): Promise<HarnessModule> {
-  const id = "../snap/harness.ts";
-  return (await import(/* @vite-ignore */ id)) as HarnessModule;
-}
+import { PAIRED_RECORD_CWD, type Recording } from "../snap/fixture.ts";
+import { loadHarness } from "./fixtures/codex-wire";
 
 describe("codex-paired-sanitize", () => {
   beforeEach(() => vi.useFakeTimers({ toFake: ["Date"] }));
@@ -672,10 +649,13 @@ describe("codex-paired-sanitize", () => {
       { model: "gpt-6-luna", effort: "low" },
       { model: "gpt-6-luna", effort: "medium" },
     ]);
-    const restored = Workspace.fromState(
-      replayed.workspaceState,
-      workspaceRegistry(new LocalHost("local", "Local")),
-    );
+    const saved = replayed.workspaceState;
+    const owner = { workspaceId: saved.id, agentId: saved.agents[0].id };
+    expect(saved.agents[0].session.config).toMatchObject(owner);
+    // The host owns the agent identity even when the session has no copy of it.
+    delete saved.agents[0].session.config.agentId;
+    const restored = Workspace.fromState(saved, workspaceRegistry(new LocalHost("local", "Local")));
+    expect(restored.resolveAgent()?.session.getState().config).toMatchObject(owner);
     expect(restored.getInfo(false).agents[0]).toMatchObject({
       model: "gpt-6-luna",
       effort: "medium",

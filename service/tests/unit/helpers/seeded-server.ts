@@ -1,14 +1,19 @@
 import type { ModelOption } from "../../../src/config/presets";
 import { onTestFinished, vi } from "vitest";
+import { ProjectStore } from "../../../src/project/store";
+import type { Objective } from "../../../src/project/objectives";
 import { Server } from "../../../src/server/server";
+import { closeHistory, saveIndex, saveWorkspace } from "../../../src/workspace/state";
+import type { AgentState, Message } from "../../../src/workspace/types";
+import type { Workspace } from "../../../src/workspace/workspace";
 import { frameOfType, type Frame } from "./workspace-test-frames";
+import { testDirectory } from "./temp-directory";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { once } from "node:events";
 import WebSocket from "ws";
 import { emptyUsage } from "../fakes";
-import type { AgentState } from "../../../src/workspace/types";
 
 function isolateHome(home: string) {
   for (const key of ["HOME", "USERPROFILE"]) {
@@ -116,9 +121,113 @@ export async function startSeededServer(
 export function seededLeadTool(server: Server, workspaceId: string) {
   const projects = server["projects"];
   const { tools } = projects.toolsFor(server["registry"].root(workspaceId)!);
-  return (name: string, args: Record<string, unknown>) => {
+  return (name: string, args: Record<string, unknown> = {}) => {
     // Keep a real worker queued until teardown, without launching a model turn.
     if (name === "start_session") projects.takeStartSlot();
     return tools.find((tool) => tool.name === name)!.handler(args);
+  };
+}
+
+export const SEEDED_CODEX_MODELS: readonly ModelOption[] = [
+  { id: "gpt-6-astra", backend: "codex", label: "GPT-6 Astra" },
+];
+
+export async function startSeededProject(
+  name: string,
+  opts?: {
+    prefix?: string;
+    configToml?: string;
+    models?: readonly ModelOption[];
+    beforeStart?: (ctx: {
+      base: string;
+      root: string;
+      projectDir: string;
+      projectId: string;
+    }) => void;
+    workers?: Array<{
+      id: string;
+      name: string;
+      cwd?: string;
+      archived?: boolean;
+      messages?: Message[];
+    }>;
+  },
+) {
+  const base = testDirectory(opts?.prefix ?? "agent-team-seeded-project-");
+  fs.writeFileSync(
+    path.join(base, "config.toml"),
+    `[pi]\nenabled = false\n${opts?.configToml ?? ""}`,
+  );
+  const root = path.join(base, "repo");
+  const wt = path.join(root, "wt");
+  fs.mkdirSync(wt, { recursive: true });
+  const store = new ProjectStore(base);
+  const project = store.create(name, root);
+  const leadId = "ws-lead";
+  project.lead = { workspaceId: leadId, hostId: "local" };
+  store.save(project);
+  const projectDir = store.projectDir(project.id);
+  const now = Date.now();
+  const ids = [leadId];
+  saveWorkspace(base, {
+    id: leadId,
+    name,
+    project: "repo",
+    hostId: "local",
+    cwd: root,
+    agents: [savedAgent("a-lead", "Lead", root)],
+    createdAt: now,
+    archivedAt: null,
+    projectLink: { projectId: project.id, role: "lead" },
+    messages: [],
+  });
+  for (const w of opts?.workers ?? []) {
+    const cwd = w.cwd ?? wt;
+    saveWorkspace(base, {
+      id: w.id,
+      name: w.name,
+      project: "repo",
+      hostId: "local",
+      cwd,
+      agents: [savedAgent(`a-${w.id}`, "Worker", cwd)],
+      createdAt: now,
+      archivedAt: w.archived ? 1 : null,
+      projectLink: { projectId: project.id, role: "worker" },
+      messages: w.messages ?? [],
+    });
+    ids.push(w.id);
+  }
+  saveIndex(base, ids);
+  closeHistory(base);
+  opts?.beforeStart?.({ base, root, projectDir, projectId: project.id });
+  const running = await startSeededServer(base, base, opts?.models ?? SEEDED_CODEX_MODELS);
+  onTestFinished(() => running.stop());
+  const manager = running.server["projects"];
+  const registry = running.server["registry"];
+  const lead = registry.root(leadId)!;
+  const leadTool = seededLeadTool(running.server, leadId);
+  const call = (w: Workspace, tool: string, args: Record<string, unknown> = {}) => {
+    if (tool === "start_session") manager.takeStartSlot();
+    return manager
+      .toolsFor(w)
+      .tools.find((t) => t.name === tool)!
+      .handler(args);
+  };
+  const workers = () => [...registry.roots()].filter((w) => w.projectLink?.role === "worker");
+  const objectives = () =>
+    manager.list()[0].objectives.filter((o): o is Objective => !("error" in o));
+  return {
+    ...running,
+    base,
+    root,
+    project,
+    projectDir,
+    manager,
+    registry,
+    lead,
+    leadTool,
+    call,
+    workers,
+    objectives,
   };
 }

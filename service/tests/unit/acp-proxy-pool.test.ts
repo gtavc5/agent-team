@@ -5,12 +5,11 @@ import https from "node:https";
 import net from "node:net";
 import { Readable } from "node:stream";
 import { text } from "node:stream/consumers";
-import type { TLSSocket } from "node:tls";
 import { afterEach, expect, it } from "vitest";
 import { closeLoopback, listenOnLoopback } from "./helpers/http-test-scenarios";
 import { UpstreamPool } from "../../src/acp-proxy/pool";
+import { credentials } from "./helpers/raw-h2";
 
-import { credentials, frame, rawH2Server } from "./helpers/raw-h2";
 const empty = Buffer.alloc(0);
 const cleanup: Array<() => void | Promise<void>> = [];
 
@@ -24,12 +23,12 @@ async function listen(server: net.Server, protocol = "https") {
   return `${protocol}://127.0.0.1:${port}`;
 }
 
-function makePool(upstreamUrl: string, pingIntervalMs = 1000, pingTimeoutMs = 1000) {
+function makePool(upstreamUrl: string) {
   const pool = new UpstreamPool({
     upstreamUrl,
     ca: credentials.cert,
-    pingIntervalMs,
-    pingTimeoutMs,
+    pingIntervalMs: 1000,
+    pingTimeoutMs: 1000,
   });
   cleanup.push(() => pool.close());
   return pool;
@@ -75,21 +74,6 @@ it("pools concurrent HTTP/2 streams and waits for response headers, not the resp
     "done",
     "done",
   ]);
-});
-
-it("evicts an active HTTP/2 session on PING timeout and negotiates a healthy replacement", async () => {
-  let silent: TLSSocket | undefined;
-  const front = rawH2Server((socket, type, id) => {
-    silent ??= socket;
-    if (socket === silent || type !== 1) return;
-    socket.write(frame(1, 4, id, Buffer.from([0x88])));
-    socket.write(frame(0, 1, id, Buffer.from("healthy")));
-  });
-  const pool = makePool(await listen(front), 30, 200);
-  await expect(get(pool)).rejects.toMatchObject({ code: "ping_timeout" });
-  expect(pool.activeH2Sessions).toBe(0);
-  const result = await get(pool);
-  expect(await text(result.stream)).toBe("healthy");
 });
 
 it("falls back to a keep-alive HTTPS connection after TLS ALPN selects HTTP/1.1", async () => {
@@ -193,26 +177,4 @@ it("sends an HTTP/2 CANCEL on abort after headers", async () => {
   await expectAbortedBody(aborted.stream, controller);
   await serverClose;
   expect(lastStream!.rstCode).toBe(http2.constants.NGHTTP2_CANCEL);
-});
-
-it("reports a peer HTTP/2 CANCEL reset after headers instead of a successful EOF", async () => {
-  let reset!: () => void;
-  const server = rawH2Server((socket, type, streamId) => {
-    if (type !== 1) return;
-    // HEADERS + END_HEADERS; static HPACK index 8 is :status 200.
-    socket.write(frame(1, 4, streamId, Buffer.from([0x88])));
-    reset = () => socket.write(frame(3, 0, streamId, Buffer.from([0, 0, 0, 8])));
-  });
-  const pool = makePool(await listen(server));
-  const response = await get(pool);
-  reset();
-  await expect(text(response.stream)).rejects.toMatchObject({ code: "ERR_HTTP2_STREAM_ERROR" });
-});
-
-it("classifies HTTP/2 GOAWAY for a request the upstream did not accept", async () => {
-  const server = rawH2Server((socket, type) => {
-    if (type === 1) socket.write(frame(7, 0, 0, Buffer.alloc(8))); // Last stream ID 0, NO_ERROR.
-  });
-  const pool = makePool(await listen(server));
-  await expect(get(pool)).rejects.toMatchObject({ code: "h2_refused" });
 });

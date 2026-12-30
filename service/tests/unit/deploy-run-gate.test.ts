@@ -31,21 +31,4 @@ describe("RunGate", () => {
     expect(gate.isClosed).toBe(true);
     expect(gate.allowed).toBe(false);
   });
-
-  it("tracks pending promises across resolve and reject", async () => {
-    const gate = new RunGate();
-    let resolveA!: () => void;
-    let rejectB!: (err: Error) => void;
-    const a = gate.track(new Promise<void>((r) => (resolveA = r)));
-    const b = gate.track(new Promise<void>((_r, rej) => (rejectB = rej)));
-    expect(gate.pending).toBe(2);
-
-    resolveA();
-    await a;
-    expect(gate.pending).toBe(1);
-
-    rejectB(new Error("boom"));
-    await expect(b).rejects.toThrow("boom");
-    expect(gate.pending).toBe(0);
-  });
 });

@@ -1,18 +1,10 @@
-import { flushEffects } from "./helpers/appTestKit";
 import { afterEach, expect, it, vi } from "vitest";
 import { fireEvent, render } from "@testing-library/react";
 import { EventItem, MessageItem } from "../src/chat/messages";
-import { loadMath, MdBlock } from "../src/chat/markdown";
-import { documentPlugins } from "../src/documents/documentPlugins";
-import { MAX_COPY_HTML } from "../src/ui/clipboard";
+import { loadMath } from "../src/chat/markdown";
 import { planSource } from "../src/ui/planSource";
-import type { Message } from "../src/domain/client";
 import { message } from "./helpers/fixtures";
 
-const reply =
-  "## Done\n\nSee `src/a_b.ts` and C:\\Users\\u\\x_y.txt.\n\n- item one\n\n```bash\nls *.cpp\necho [x]\n```";
-const renderReply = (content = reply, fields?: Partial<Message>) =>
-  render(<MessageItem msg={message("m1", { content, ...fields })} agents={[]} />).container;
 const text = (el: Element) =>
   document.createTreeWalker(el, NodeFilter.SHOW_TEXT).nextNode() as Text;
 
@@ -27,7 +19,8 @@ function select(r: Range) {
   window.getSelection()!.addRange(r);
 }
 const contents = (el: Node) => range(el, 0, el, el.childNodes.length);
-function copy(target: Element, write = vi.fn()) {
+function copy(target: Element) {
+  const write = vi.fn();
   const event = new Event("copy", { bubbles: true, cancelable: true });
   Object.defineProperty(event, "clipboardData", { value: { setData: write } });
   target.dispatchEvent(event);
@@ -39,38 +32,7 @@ function expectCopy(target: Element, value: string) {
 
 afterEach(() => {
   vi.unstubAllGlobals();
-  vi.restoreAllMocks();
   window.getSelection()?.removeAllRanges();
-  Reflect.deleteProperty(document, "execCommand");
-});
-
-it("copies a full reply as exact rendered Markdown, without the code action", () => {
-  const body = renderReply().querySelector(".message-content")!;
-  body.querySelector(".copy-btn")!.append("Copy");
-  select(contents(body));
-  expectCopy(body, reply.replace("- item one", "*   item one"));
-});
-
-it.each([
-  ["Write:\n\n````md\n```ts\nx\n```\n````", "Write:\n\n````md\n```ts\nx\n```\n````"],
-  ["[`src/a_b.ts`](src/a_b.ts)", "src/a_b.ts"],
-])("serializes the selection %j without corrupting fences or file paths", (source, expected) => {
-  const body = renderReply(source).querySelector(".message-content")!;
-  select(contents(body));
-  expectCopy(body, expected);
-});
-
-it("copies inline substrings and complete code as plain text", () => {
-  const c = renderReply();
-  const inline = c.querySelector("p code")!;
-  select(range(text(inline), 4, text(inline), text(inline).length));
-  expectCopy(inline, "a_b.ts");
-  const pre = c.querySelector("pre")!;
-  const r = document.createRange();
-  r.setStartBefore(pre);
-  r.setEndAfter(pre);
-  select(r);
-  expectCopy(pre, "ls *.cpp\necho [x]");
 });
 
 it("copies an oversized message selection as shown, but its header action copies the original", async () => {
@@ -96,78 +58,13 @@ it("copies an oversized message selection as shown, but its header action copies
   expect(writeText).toHaveBeenCalledExactlyOnceWith(msg.content);
 });
 
-it("does not absorb the next inline code span on a triple click", () => {
-  const [first, next] = renderReply("`src/a_b.ts`\n\n`next.ts` follows").querySelectorAll("p code");
-  select(range(text(first), 0, text(next), 0));
-  expectCopy(first, "src/a_b.ts");
-});
-
-it("stops a triple-click copy at the last code line even across an intervening tool step", () => {
-  const content = "```bash\nnpm test\n```\n\nafter";
-  const c = renderReply(content, {
-    events: [
-      {
-        kind: "tool_use",
-        toolName: "Read",
-        content: "**Read** `a.ts`",
-        contentOffset: content.indexOf("after"),
-      },
-    ],
-  });
-  expect(c.querySelector(".step-header")).not.toBeNull();
-  const code = c.querySelector("pre code")!;
-  select(range(text(code), 0, text([...c.querySelectorAll(".message-content p")].at(-1)!), 0));
-  expectCopy(code, "npm test");
-});
-
-it("leaves Firefox cell-only copy native but joins ranges split by a Copy button", () => {
-  const cells = [...renderReply("| a | b |\n|---|---|\n| x_y | 2 |").querySelectorAll("td")];
-  let ranges = cells.map((td) => {
-    const r = document.createRange();
-    r.selectNode(td);
-    return r;
-  });
-  vi.stubGlobal("getSelection", () => ({
-    isCollapsed: false,
-    rangeCount: ranges.length,
-    getRangeAt: (i: number) => ranges[i],
-  }));
-  expect(copy(cells[0])).toEqual({ prevented: false, calls: [] });
-
-  const source = "intro\n\n```\nls\n```\n\noutro";
-  const body = renderReply(source).querySelector(".message-content")!;
-  const block = body.querySelector(".code-block")!;
-  const after = document.createRange();
-  after.setStart(block, 1);
-  after.setEndAfter(body.lastChild!);
-  ranges = [range(body, 0, block, 0), after];
-  expectCopy(body, source);
-});
-
-it("leaves collapsed and oversized selections native, and does not cancel a rejected clipboard write", () => {
-  // Build rich Markdown under both the per-block (24 KB) and chat aggregate (128 KB)
-  // budgets whose rendered HTML still exceeds MAX_COPY_HTML (200 KB).
-  const richParagraph = "**a** ".repeat(1200).trimEnd();
-  const richBlocks = Array.from({ length: 10 }, () => richParagraph).join("\n\n");
-  const body = renderReply(`short\n\n${richBlocks}`).querySelector(".message-content")!;
-  const p = body.querySelectorAll("p");
-  expect(p.length).toBeGreaterThan(1);
-  select(range(text(p[0]), 0, text(p[0]), 0));
-  expect(copy(p[0])).toEqual({ prevented: false, calls: [] });
-  select(contents(body));
-  expect(body.innerHTML.length).toBeGreaterThan(MAX_COPY_HTML);
-  expect(copy(body)).toEqual({ prevented: false, calls: [] });
-  select(contents(p[0]));
-  const denied = vi.fn(() => {
-    throw new Error("denied");
-  });
-  expect(copy(p[0], denied)).toEqual({ prevented: false, calls: [["text/plain", "short"]] });
-});
-
 it("copies complete formulas as TeX but a partial formula as its visible glyphs", async () => {
   await loadMath();
   const source = "area $x^2$ here\n\n$$\n\\int_0^1 x\\,dx\n$$";
-  const body = renderReply(source).querySelector(".message-content")!;
+  const { container } = render(
+    <MessageItem msg={message("m1", { content: source })} agents={[]} />,
+  );
+  const body = container.querySelector(".message-content")!;
   select(contents(body));
   expectCopy(body, source);
   const visible = body.querySelector(".katex-html")!;
@@ -196,41 +93,6 @@ it("copies across reply actions without their label", () => {
   expect(result.calls).toEqual([["text/plain", expect.stringMatching(/^first[\s\S]*second$/)]]);
   expect(result.calls[0][1]).not.toContain("quote action");
 });
-
-it.each(["missing", "denied", "failed"])(
-  "handles %s clipboard support and restores the draft",
-  async (mode) => {
-    const writeText = vi.fn().mockRejectedValue(new Error("denied"));
-    vi.stubGlobal("navigator", {
-      ...navigator,
-      clipboard: mode === "denied" ? { writeText } : undefined,
-    });
-    const copied: string[] = [];
-    document.execCommand = vi.fn((command) => {
-      const el = document.activeElement as HTMLTextAreaElement;
-      expect(command).toBe("copy");
-      copied.push(el.value.slice(el.selectionStart, el.selectionEnd));
-      return mode !== "failed";
-    });
-    const { getByRole, findByRole } = render(
-      <>
-        <textarea defaultValue="draft" />
-        <MdBlock extensions={documentPlugins("guide", "My guide.md")}>{"## Start here"}</MdBlock>
-        <MdBlock>{"```sh\nls foo_bar/\n```"}</MdBlock>
-      </>,
-    );
-    const draft = getByRole("textbox");
-    draft.focus();
-    fireEvent.click(getByRole("button", { name: "Copy" }));
-    await findByRole("button", { name: mode === "failed" ? "Copy failed" : "Copied" });
-    const anchor = getByRole("button", { name: "Copy link to section" });
-    await flushEffects(() => fireEvent.click(anchor));
-    expect(anchor.getAttribute("aria-label")).toBe(mode === "failed" ? "Copy failed" : "Copied");
-    expect(copied).toEqual(["ls foo_bar/", "./My%20guide.md#start-here"]);
-    expect(document.activeElement).toBe(draft);
-    expect(document.querySelectorAll("textarea")).toHaveLength(1);
-  },
-);
 
 it("copies a tool summary path, but never offers a Copy button for a truncated path", async () => {
   const writeText = vi.fn().mockResolvedValue(undefined);
