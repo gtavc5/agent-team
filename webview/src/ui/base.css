@@ -105,7 +105,7 @@
   --z-board: 100;
   --z-modal: 200;
   --z-toast: 300;
-  /* Google Material Light (500/600) data-viz tokens for Usage & Session Context. */
+  /* Google Material Light (500/600) data-viz tokens for Usage & Memory session tokens. */
   --cat-system: #9334e6;
   --cat-schema: #f9ab00;
   --cat-user: #34a853;
@@ -256,6 +256,37 @@ body[data-wallpaper] {
     saturate(var(--glass-panel-saturation, var(--glass-saturation)));
 }
 
+/* Keep the saved image and glass choice mounted. An explicit peek can
+   still show the original image without turning the filters back on. */
+body[data-perf-degraded] {
+  --glass-filter-sidebar: none;
+  --glass-filter-chat: none;
+  --glass-filter-panel: none;
+  --island-bg-sidebar: var(--bg-primary);
+  --island-bg-chat: var(--bg-primary);
+  --island-bg-panel: var(--bg-primary);
+  --glass-filter: none;
+  --overlay-filter: none;
+  --island-bg: var(--bg-primary);
+  --island-strong: var(--bg-primary);
+  --chrome-bg: var(--bg-secondary);
+  --overlay-fill: var(--bg-elevated);
+  --idle-animation: none;
+  &:not([data-peek]) {
+    background-image: none;
+  }
+  &::before {
+    content: none;
+  }
+  /* Scrims also use literal blur values outside the glass tokens. */
+  & :is(.sidebar-overlay, .palette-overlay, .sheet-scrim) {
+    backdrop-filter: none !important;
+  }
+  & .toast {
+    background: var(--overlay-fill);
+  }
+}
+
 @media (max-width: 768px), (max-height: 500px) {
   :root {
     --island-radius: 16px;
@@ -279,6 +310,7 @@ body[data-wallpaper] {
     --motion-std: 0ms;
     --motion-slow: 0ms;
     --motion-animation: none;
+    --idle-animation: none;
   }
 }
 

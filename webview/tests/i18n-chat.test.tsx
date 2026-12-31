@@ -310,7 +310,19 @@ describe("messages.tsx localization", () => {
     const subToggle = within(subBox).getByRole("button", { name: "展开子代理：子代理" });
     expect(subBox.querySelector(".subagent-status-icon")!.getAttribute("title")).toBe("运行中");
     expect(subBox.querySelector(".subagent-effort")!.getAttribute("title")).toBe("推理强度：high");
-    expect(subBox.querySelector(".subagent-time")!.getAttribute("title")).toBe("运行时长");
+    expect(subBox.querySelector(".subagent-time")).toBeNull();
+    const finished = render(
+      <SubAgentItem
+        ev={{
+          kind: "subagent_start",
+          content: "",
+          subagent: { taskId: "t2", description: "", status: "completed", durationMs: 2500 },
+        }}
+      />,
+    );
+    expect(finished.container.querySelector(".subagent-time")!.getAttribute("title")).toBe(
+      "运行时长",
+    );
     expect(within(subBox).getByRole("button", { name: "取消" }).getAttribute("title")).toBe(
       "取消此子代理",
     );
@@ -392,7 +404,7 @@ describe("messages.tsx localization", () => {
     expect(msgBox.textContent).toContain("⚡ 快速");
     expect(msgBox.querySelector(".ctx-chip")!.textContent).toBe("42% / 200k");
     expect(msgBox.querySelector(".ctx-chip")!.getAttribute("title")).toBe(
-      "上下文：84,000 / 200,000 tokens",
+      "上下文：84,000 / 200,000 tokens（精确）",
     );
     expect(msgBox.querySelector(".btn-quote")!.getAttribute("title")).toBe("引用此消息");
     expect(msgBox.querySelector(".queued-badge")!.textContent).toContain("排队中");

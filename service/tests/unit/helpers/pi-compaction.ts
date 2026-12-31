@@ -25,7 +25,6 @@ export async function compactionSession(
   model: Model<Api>,
   extension: ExtensionFactory,
   keepRecentTokens: number,
-  systemPrompt?: string,
 ) {
   const cwd = testDirectory("pi-compact-");
   const settingsManager = SettingsManager.inMemory({
@@ -40,7 +39,6 @@ export async function compactionSession(
     noSkills: true,
     noPromptTemplates: true,
     noThemes: true,
-    systemPrompt,
     extensionFactories: [extension],
   });
   await resourceLoader.reload();

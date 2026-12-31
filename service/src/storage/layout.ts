@@ -97,6 +97,8 @@ export function yaatLayout(instanceDir: string) {
     lifecycleRecoveryDir: (id: string) =>
       path.join(lifecyclePendingDir, Buffer.from(id).toString("base64url")),
     telemetryFile: path.join(stateDir, "telemetry.db"),
+    memoryFile: path.join(stateDir, "memory.db"),
+    memorySettingsFile: path.join(stateDir, "memory-settings.json"),
     schedulesFile: path.join(stateDir, "schedules.json"),
     attachIntent: path.join(stateDir, "attach.json"),
     sidebarOrder: path.join(stateDir, "sidebar-order.json"),
@@ -114,6 +116,7 @@ export function yaatLayout(instanceDir: string) {
     acpTranscriptFile,
     acpFullTranscriptFile,
     cacheDir,
+    memoryModelsDir: path.join(cacheDir, "memory-models"),
     historyFile: path.join(cacheDir, "history.db"),
     historyIndexFile: path.join(cacheDir, "history-index.db"),
     workspaceIndexFile: path.join(cacheDir, "index.json"),
@@ -272,7 +275,7 @@ export function restrictPiHome(dir: string): void {
   }
 }
 
-export function initializePrivateStorage(layout: YaatLayout): void {
+export function initializePrivateStorage(layout: YaatLayout, memoryEnabled = false): void {
   const { root, projectsDir, stateDir, cacheDir, logsDir, runDir } = layout;
   ensurePrivateDir(root);
   restrictPrivateFile(layout.configFile);
@@ -285,11 +288,13 @@ export function initializePrivateStorage(layout: YaatLayout): void {
     layout.usageFile,
     layout.lifecycleFile,
     layout.telemetryFile,
+    ...(memoryEnabled ? [layout.memoryFile] : []),
   ])
     restrictDatabaseFiles(file, root);
   for (const file of [
     layout.workspaceIndexFile,
     layout.schedulesFile,
+    ...(memoryEnabled ? [layout.memorySettingsFile] : []),
     layout.proxyMetricsFile,
     layout.proxyMetricsRotatedFile,
     path.join(logsDir, "server.out.log"),

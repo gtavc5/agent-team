@@ -4,10 +4,17 @@ import { yaatLayout, ensurePrivateDir, openPrivateDatabase } from "../storage/la
 import { writeAtomicJson } from "../storage/atomic-write";
 import { join } from "node:path";
 import { DatabaseSync, type SQLOutputValue } from "node:sqlite";
-import type { UsageObservation, UsagePrice } from "../../../shared/usage";
+import {
+  MEMORY_USAGE_ROLES,
+  type MemoryUsageEvent,
+  type MemoryUsageSink,
+  type UsageObservation,
+  type UsagePrice,
+} from "../../../shared/usage";
 import { loadUsagePricing, type UsagePricingConfig } from "../config/config";
 import { withReadOnlySqliteUnderRoot } from "../storage/regular";
 import { channelEstimate } from "./pricing";
+import { isValidUsageFilterValue } from "./request";
 const prep = (db: DatabaseSync, sql: string) => db.prepare(sql);
 const SCHEMA_VERSION = 4;
 
@@ -162,6 +169,78 @@ export function recordUsage(baseDir: string, obs: UsageObservation): void {
     if (price) obs = { ...obs, price };
   } catch {}
   storeLive(baseDir, obs);
+}
+
+const MEMORY_USAGE_ROLE_SET = new Set<string>(MEMORY_USAGE_ROLES);
+
+export function normalizeMemoryChannel(baseUrl: string): string | undefined {
+  const trimmed = baseUrl.trim();
+  if (!trimmed) return undefined;
+  try {
+    const host = new URL(trimmed).hostname.toLowerCase().replace(/\.+$/, "");
+    return host && isValidUsageFilterValue(host) ? host : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function nonNegSafeInt(value: number): number | null {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) return null;
+  const rounded = Math.trunc(value);
+  return Number.isSafeInteger(rounded) ? rounded : null;
+}
+
+/** Record one Memory provider API call into usage.sqlite v4 without throwing or blocking. */
+export function recordMemoryUsage(baseDir: string, event: MemoryUsageEvent): void {
+  try {
+    if (!MEMORY_USAGE_ROLE_SET.has(event.role)) return;
+    const input = nonNegSafeInt(event.input);
+    const cacheRead = nonNegSafeInt(event.cacheRead);
+    const cacheWrite = nonNegSafeInt(event.cacheWrite);
+    const output = nonNegSafeInt(event.output);
+    if (input === null || cacheRead === null || cacheWrite === null || output === null) return;
+
+    const rawScope = event.scope?.trim() ?? "";
+    const rawWorkspaceId = event.workspaceId?.trim() || undefined;
+    // Never attach workspaceId unless session scope is explicitly bound to that workspace
+    // (`<workspaceId>` or `<workspaceId>:<agentId>`): insertLive inserts into
+    // usage_workspace(source, session, workspace) and would pin global or job sessions.
+    const scope = rawScope || "global";
+    const workspaceId =
+      rawWorkspaceId && (scope === rawWorkspaceId || scope.startsWith(`${rawWorkspaceId}:`))
+        ? rawWorkspaceId
+        : undefined;
+    const channel = normalizeMemoryChannel(event.baseUrl);
+    const model = event.model?.trim() || null;
+    const timestamp =
+      event.timestamp !== undefined && Number.isFinite(event.timestamp)
+        ? Math.trunc(event.timestamp)
+        : Date.now();
+    const turnId = event.turnId?.trim() || undefined;
+
+    recordUsage(baseDir, {
+      id: randomUUID(),
+      source: "memory",
+      unit: "memory",
+      sessionId: `${event.role}:${scope}`,
+      timestamp,
+      model,
+      ...(channel ? { channel } : {}),
+      input,
+      cacheRead,
+      cacheWrite,
+      output,
+      ...(workspaceId ? { workspaceId } : {}),
+      ...(turnId ? { turnId } : {}),
+      price: { kind: "unpriced", usd: null },
+    });
+  } catch {
+    // Memory usage recording is best-effort and must never disrupt memory operations.
+  }
+}
+
+export function createMemoryUsageSink(baseDir: string): MemoryUsageSink {
+  return (event) => recordMemoryUsage(baseDir, event);
 }
 function insertLive(db: DatabaseSync, fact: UsageObservation) {
   if (fact.workspaceId !== undefined)

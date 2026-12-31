@@ -1,6 +1,6 @@
 {
-  "name": "Agent Team",
-  "short_name": "Agents",
+  "name": "Yet another Agent Team",
+  "short_name": "YaAT",
   "description": "Multi-agent orchestration panel",
   "start_url": "./",
   "scope": "./",

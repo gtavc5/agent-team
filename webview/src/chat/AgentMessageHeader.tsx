@@ -1,13 +1,21 @@
-import type { Message } from "../domain/client";
+import { useId, useRef, useState, type ReactNode } from "react";
+import type { AgentInfo, Message } from "../domain/client";
+import { ContextRing, contextPercent } from "../ui/ContextRing";
 import { MAX_PEER_RELAY_HOPS } from "../../../shared/room-targets";
 import { useT } from "../ui/i18n/chat";
 import { isZh } from "../ui/i18n/locale";
-import type { AgentInfo } from "../domain/client";
 import { formatRunTime, formatTokens, formatTokensPerSecond } from "../ui/format";
-import { ContextRing, contextPercent } from "../ui/ContextRing";
+import { Icon } from "../ui/Icon";
+import { useManagedPopover } from "../ui/selectionOverlay";
+import { LazyOverlay } from "../workspace/LazyOverlay";
 import { AgentAvatar } from "../workspace/avatar";
 import { shortModel } from "../workspace/models";
 import { agentNameColor } from "../workspace/agents";
+
+const loadReplyContextBody = () =>
+  import("./ReplyContextPopoverBody").then((module) => ({
+    default: module.ReplyContextPopoverBody,
+  }));
 
 export function ReplyAvatar({ agent }: { agent?: AgentInfo }) {
   return agent ? <AgentAvatar agent={agent} size={32} /> : <div className="avatar-user">?</div>;
@@ -51,10 +59,90 @@ export function AgentHeading({
   );
 }
 
+function ReplyContextPopover({
+  usage,
+  title,
+  tone,
+  chip,
+  context,
+  memory,
+  onOpenContext,
+}: Pick<Message, "context" | "memory"> & {
+  usage: string;
+  title: string;
+  tone: string;
+  chip: ReactNode;
+  onOpenContext: () => void;
+}) {
+  const tr = useT();
+  const id = useId();
+  const panel = useRef<HTMLDivElement>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const [open, setOpen] = useState(false);
+  const sync = useManagedPopover(panel, trigger, { restoreFocusOnEscape: true });
+  return (
+    <>
+      <button
+        ref={trigger}
+        type="button"
+        className={`status-chip ctx-chip${tone}`}
+        title={title}
+        aria-label={title}
+        aria-haspopup="dialog"
+        popoverTarget={id}
+      >
+        {chip}
+      </button>
+      <div
+        id={id}
+        ref={panel}
+        className="reply-context-popover"
+        popover="manual"
+        data-popover-surface=""
+        role="dialog"
+        aria-label={tr("replyContext")}
+        tabIndex={-1}
+        onBeforeToggle={(e) => {
+          const opening = e.newState === "open";
+          sync(opening);
+          setOpen(opening);
+        }}
+        onToggle={(e) => {
+          if (e.newState === "open") e.currentTarget.focus({ preventScroll: true });
+        }}
+      >
+        {open && (
+          <LazyOverlay
+            loader={loadReplyContextBody}
+            properties={{
+              usage,
+              context,
+              memory,
+              onOpenMemory: () => {
+                panel.current?.hidePopover();
+                onOpenContext();
+              },
+            }}
+            loading={<p role="status">{tr("loading")}</p>}
+            error={(retry) => (
+              <>
+                <p role="alert">{tr("replyContextLoadFailed")}</p>
+                <button type="button" className="btn-inline" onClick={retry}>
+                  {tr("retry")}
+                </button>
+              </>
+            )}
+          />
+        )}
+      </div>
+    </>
+  );
+}
+
 // Timestamp, fast mode, context occupancy, discussion and output throughput line
 // under an agent message header. Thinking time and tokens show on the blocks in the steps.
 export function MessageStatus({
-  msg: { fast, context: ctx, outputSpeed, discussion },
+  msg: { fast, context: ctx, memory, outputSpeed, discussion },
   time,
   timeTitle,
   starting,
@@ -62,7 +150,7 @@ export function MessageStatus({
   onOpenContext,
 }: {
   onOpenContext?: () => void;
-  msg: Pick<Message, "fast" | "context" | "outputSpeed" | "discussion">;
+  msg: Pick<Message, "fast" | "context" | "memory" | "outputSpeed" | "discussion">;
   time?: string;
   timeTitle?: string;
   starting?: boolean;
@@ -71,11 +159,11 @@ export function MessageStatus({
   const tr = useT();
   const hasTime = Boolean(starting || time);
   const pct = contextPercent(ctx);
-  const hasCtx = ctx === null || (ctx != null && pct != null);
+  const showMemory = memory && (memory.active > 0 || memory.fallback);
+  const showChip = ctx === null || pct != null || showMemory;
   const speed = outputSpeed && outputSpeed.tps > 0 ? outputSpeed : null;
-  if (!hasTime && !fast && !hasCtx && !speed && !discussion) return null;
+  if (!hasTime && !fast && !showChip && !speed && !discussion) return null;
   const tone = pct == null ? "" : pct >= 90 ? " ctx-high" : pct >= 70 ? " ctx-warn" : "";
-  const Chip = onOpenContext ? "button" : "span";
   const speedTps = speed ? formatTokensPerSecond(speed.tps) : null;
   const speedTitle =
     speed && speedTps
@@ -87,6 +175,40 @@ export function MessageStatus({
           basis: tr(speed.basis === "decode" ? "outputSpeedBasisDecode" : "outputSpeedBasisModel"),
         })
       : undefined;
+  const usage =
+    ctx && pct != null
+      ? tr(ctx.estimated ? "contextUsageEstimate" : "contextUsage", {
+          tokens: ctx.tokens.toLocaleString(),
+          window: ctx.window.toLocaleString(),
+        })
+      : tr("contextUsageUnknown");
+  const title = [
+    tr(ctx?.estimated ? "contextEstimate" : "context", { usage }),
+    showMemory && tr("activeMemories", { count: memory.active }),
+    memory?.fallback && tr("memoryTextOnly"),
+  ]
+    .filter(Boolean)
+    .join(isZh() ? "，" : ", ");
+  const chip = (
+    <>
+      {ctx && pct != null ? (
+        <>
+          <ContextRing percent={pct} />
+          <span>
+            <strong>{pct}%</strong> / {formatTokens(ctx.window)}
+          </span>
+        </>
+      ) : (
+        ctx === null && <span>{tr("contextUnknown")}</span>
+      )}
+      {showMemory && (
+        <span className={`ctx-chip-memory${memory.fallback ? " reply-memory-fallback" : ""}`}>
+          <Icon name="memory" />
+          {memory.active > 0 && <span>{memory.active}</span>}
+        </span>
+      )}
+    </>
+  );
   return (
     <div className="message-status">
       {hasTime && (
@@ -122,29 +244,22 @@ export function MessageStatus({
           {tr("fastChip")}
         </span>
       )}
-      {ctx === null && <span className="status-chip ctx-chip">{tr("contextUnknown")}</span>}
-      {ctx && pct != null && (
-        <Chip
-          className={`status-chip ctx-chip${tone}`}
-          title={tr(ctx.estimated ? "contextEstimate" : "context", {
-            tokens: ctx.tokens.toLocaleString(),
-            window: ctx.window.toLocaleString(),
-          })}
-          {...(onOpenContext && {
-            type: "button" as const,
-            onClick: onOpenContext,
-            "aria-label": tr("openContext", {
-              pct,
-              window: formatTokens(ctx.window),
-            }),
-          })}
-        >
-          <ContextRing percent={pct} />
-          <span>
-            <strong>{pct}%</strong> / {formatTokens(ctx.window)}
+      {showChip &&
+        (onOpenContext ? (
+          <ReplyContextPopover
+            title={title}
+            usage={usage}
+            tone={tone}
+            chip={chip}
+            context={ctx}
+            memory={memory}
+            onOpenContext={onOpenContext}
+          />
+        ) : (
+          <span className={`status-chip ctx-chip${tone}`} title={title}>
+            {chip}
           </span>
-        </Chip>
-      )}
+        ))}
       {speed && speedTps && (
         <span className="status-chip speed-chip" title={speedTitle}>
           {tr("outputSpeedChip", { tps: speedTps })}

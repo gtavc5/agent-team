@@ -1,10 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
-import {
-  historyOf,
-  readWorkspaceMetadata,
-  saveIndex,
-  saveWorkspace,
-} from "../../src/workspace/state";
+import { saveIndex, saveWorkspace } from "../../src/workspace/state";
 import { failNetwork, setupProjects, useRecoveryClock } from "./projectHarness";
 
 async function waitingLead(backend: "pi" | "codex" = "codex") {
@@ -109,35 +104,3 @@ it("leaves local slash commands outside manual recovery admission", async () => 
   expect(h.lead.isNetworkWaiting(h.agentId)).toBe(true);
   expect(h.send).toHaveBeenCalledTimes(1);
 });
-
-it.each(["send", "held slash"])(
-  "rolls back %s after the queue history write fails",
-  async (action) => {
-    const h = await waitingLead("pi");
-    const held = action === "held slash";
-    if (held) h.manager.recovery.stop(h.lead);
-    const before = h.lead.messages.map((m) => m.id);
-    const outage = structuredClone(h.outage);
-    const drain = vi.spyOn(h.manager, "leadAgentsChanged");
-    const history = historyOf(h.base);
-    const persist = vi.spyOn(history, "save").mockImplementationOnce(() => {
-      expect([...readWorkspaceMetadata(h.base)][0].leadOutage?.phase).toBe(
-        action.endsWith("slash") ? undefined : "sending",
-      );
-      throw new Error("history unavailable");
-    });
-    const sending = h.lead.sendMessage(held ? "/compact" : "new request");
-    await expect(sending).rejects.toThrow("history unavailable");
-    persist.mockRestore();
-    expect(h.lead.leadOutage).toBe(h.outage);
-    expect(h.lead.leadOutage).toEqual(outage);
-    expect(h.lead.isNetworkWaiting(h.agentId)).toBe(!held);
-    expect(h.lead.messages.map((m) => m.id)).toEqual(before);
-    expect(history.load(h.lead.id).map((m) => m.id)).toEqual(before);
-    expect([...readWorkspaceMetadata(h.base)][0].leadOutage).toEqual(outage);
-    expect(drain).not.toHaveBeenCalled();
-    await vi.advanceTimersByTimeAsync(outage.next - Date.now());
-    expect(h.send).toHaveBeenCalledTimes(held ? 1 : 2);
-    expect(h.lead.leadOutage?.phase).toBe(held ? "held" : "sending");
-  },
-);

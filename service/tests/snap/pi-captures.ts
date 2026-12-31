@@ -29,13 +29,6 @@ export const captures = {
       { op: "check", name: "third" },
     ],
   },
-  "basic-turn": {
-    description: "Pi streams thinking and text, then settles with usage and context.",
-    steps: [
-      { op: "send", text: "Compute 317 times 293 minus 784. Answer with the number only." },
-      { op: "check", name: "stats" },
-    ],
-  },
   "image-prompt": {
     description: "Pi reads a seeded, temporary 1×1 PNG through the workspace attachment envelope.",
     steps: [
@@ -44,20 +37,25 @@ export const captures = {
       { op: "check", name: "retained" },
     ],
   },
+  "panel-question-roundtrip": {
+    description:
+      "A model asks one Panel question and confirms the selected option after the tool resolves.",
+    steps: [
+      {
+        op: "send",
+        text: "I need to choose a plan. Call ask_questions exactly once with one single choice question. Use id q, question Choose a plan, and two option labels A and B in that order. Disable other answers. After the tool returns confirm my choice by replying with only the selected letter.",
+      },
+      { op: "check", name: "questionOpen" },
+      { op: "answerQuestions", answers: [{ id: "q", selected: ["A"] }] },
+      { op: "check", name: "settled" },
+    ],
+  },
   "extension-ui-dialog": {
     description: "A blocking extension dialog still allows stdout frames before the user responds.",
     steps: [
       { op: "send", text: "Calculate 313 times 291 minus 511 and reply with just the number." },
       { op: "check", name: "dialogOpen" },
       { op: "uiDialogResponse", requestId: "confirmation", confirmed: true },
-    ],
-  },
-  "interrupt-abort": {
-    description: "An interrupt sends abort alone and settles as interrupted.",
-    steps: [
-      { op: "send", text: "Start a reply." },
-      { op: "interrupt" },
-      { op: "check", name: "aborting" },
     ],
   },
 } satisfies Record<string, Fixture>;

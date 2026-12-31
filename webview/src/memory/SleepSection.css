@@ -1,0 +1,34 @@
+.mem-sleep-root {
+  font-family: var(--font-ui);
+  min-width: 0;
+  overflow-wrap: anywhere;
+  & > .mem-detail-actions .mem-select {
+    width: auto;
+  }
+  & p {
+    white-space: pre-wrap;
+  }
+}
+.mem-sleep-pair,
+.mem-sleep-counts {
+  display: grid;
+  gap: var(--space-3);
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr));
+}
+.mem-sleep-counts {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 7rem), 1fr));
+}
+.mem-sleep-conflict {
+  border-inline-start: 3px solid var(--warning);
+}
+.mem-job-fold .icon {
+  transition: transform var(--motion-fast) var(--ease-out);
+}
+.mem-job-fold[aria-expanded="true"] .icon {
+  transform: rotate(90deg);
+}
+:is(.mem-sleep-root, .mem-chb-root) progress {
+  width: 100%;
+  height: var(--space-2);
+  accent-color: var(--accent);
+}

@@ -110,6 +110,12 @@ export class HistoryDb {
     ) {
       throw new Error(`Invalid history message: ${id}`);
     }
+    // Older releases kept the reviewer on cancelled assignments. A binding
+    // now means active, so preserve the cancellation when decoding those rows.
+    if (isRecord(message.assignment) && message.assignment.reviewCancelled) {
+      delete message.assignment.review;
+      delete message.assignment.reviewCancelled;
+    }
     const row = message as unknown as Message;
     restoreActivity(row.events);
     return row;

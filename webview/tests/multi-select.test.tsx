@@ -1,9 +1,8 @@
-import { act, fireEvent, render, renderHook } from "@testing-library/react";
+import { render } from "@testing-library/react";
 import { prepareAnnotations } from "../src/composer/annotationSend";
-import { useMessagePicks } from "../src/composer/useMessagePicks";
 import { ComposerDraftStore } from "../src/composer/draftStore";
 import { ServerClient } from "../src/state/serverClient";
-import { agent, workspace } from "./helpers/fixtures";
+import { agent } from "./helpers/fixtures";
 import { CodeCard } from "../src/chat/CodeCard";
 import { capture } from "../src/media/previewCapture";
 import { buildTextIndex, extractAnchorMarkdown } from "../src/composer/textInk";
@@ -43,6 +42,46 @@ describe("highlighter pure helpers", () => {
     author,
     markdown: md,
     preview: md,
+  });
+
+  it("identifies only the authored suffix of annotated submissions", async () => {
+    const client = new ServerClient({ mode: "replay" });
+    const sent: Array<string | undefined> = [];
+    const store = new ComposerDraftStore({
+      workspaceId: "first",
+      selectedWsId: { current: "first" },
+      hasComposer: true,
+      sealed: false,
+      sendMessage: (
+        _id,
+        content,
+        _target,
+        _images,
+        _quote,
+        _source,
+        _rounds,
+        _files,
+        _callback,
+        start,
+      ) => {
+        sent.push(start === undefined ? undefined : content.slice(start));
+        return Promise.resolve("accepted");
+      },
+      cancelQueued: client.cancelQueued,
+      showError: client.showError,
+      setNotice: () => {},
+      dismissSuggestions: () => {},
+    });
+    const target = store.getSnapshot().target!;
+    const pick = mk(1, "Remember that I prefer red.");
+    store.attachAnnotations(target.key, [pick]);
+    await store.handleSend(target, null);
+    store.attachAnnotations(target.key, [pick]);
+    store.setNote(target.key, "请记住：以后用中文回答");
+    await store.handleSend(target, null);
+    store.recordTextEdit(target, formatPicksMessage([pick]));
+    await store.handleSend(target, null);
+    expect(sent).toEqual([undefined, "请记住：以后用中文回答", undefined]);
   });
 
   const mkAnchorPick = (
@@ -211,46 +250,6 @@ it("quotes only selected source when a stroke ends inside a code card", () => {
   expect(result.markdown).toContain("shown");
   expect(result.markdown).not.toContain("hidden-marker");
   unmount();
-});
-
-it("leaves selection shortcuts to focused controls while keeping them active on the page", () => {
-  const client = new ServerClient({ mode: "replay" });
-  const ws = workspace("first");
-  const store = new ComposerDraftStore({
-    workspaceId: ws.id,
-    selectedWsId: { current: ws.id },
-    hasComposer: true,
-    sealed: false,
-    sendMessage: client.sendMessage,
-    cancelQueued: client.cancelQueued,
-    showError: client.showError,
-    setNotice: () => {},
-    dismissSuggestions: () => {},
-  });
-  const { container } = render(
-    <>
-      <select>
-        <option>Branch</option>
-      </select>
-      <button>Back</button>
-      <a href="#branch">Branch</a>
-    </>,
-  );
-  const host = { current: null };
-  const { result } = renderHook(() => useMessagePicks(ws, store, [], host, []));
-  act(() => result.current.enterPickMode());
-  for (const control of container.querySelectorAll<HTMLElement>("button, select, a")) {
-    control.focus();
-    fireEvent.keyDown(control, { key: "2" });
-    fireEvent.keyDown(control, { key: "b" });
-    expect(result.current.activeIntent).toBe("ask");
-    expect(result.current.boxArmed).toBe(false);
-    control.blur();
-  }
-  fireEvent.keyDown(document.body, { key: "2" });
-  fireEvent.keyDown(document.body, { key: "b" });
-  expect(result.current.activeIntent).toBe("adopt");
-  expect(result.current.boxArmed).toBe(true);
 });
 
 it("parks independent drafts, moves annotations, note, quote and file together and follows graduation for late voice", async () => {

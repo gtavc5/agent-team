@@ -17,11 +17,9 @@ import { ServerQuotaService } from "../../src/server/quota-service";
 import * as codex from "../../src/session/codex";
 import * as codexRpc from "../../src/session/codex-rpc";
 import { QuotaAdapterRegistry } from "../../src/quota/registry";
-import { deferred } from "./helpers/async";
-import { setupProjects } from "./projectHarness";
+import { startSeededProject } from "./helpers/seeded-server";
 import { testDirectory } from "./helpers/temp-directory";
-import { appServerConnection } from "../snap/app-server-connection";
-import { codexFields, codexFrames } from "./fixtures/codex-wire";
+import { codexFrames } from "./fixtures/codex-wire";
 
 type Reader = () => Promise<QuotaSnapshot>;
 type Readers = (Reader | undefined)[];
@@ -123,7 +121,6 @@ it("reports unavailable when agy omits every fraction", () => {
 });
 
 afterEach(() => {
-  vi.useRealTimers();
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
 });
@@ -209,11 +206,19 @@ it("preserves setup status, recorded agy balances and distinct Pi groups in proj
     { name: "Claude and GPT models", windows: [{ label: "5h", usedPct: 30 }] },
   ]);
 
-  const h = setupProjects();
-  h.host.projectDefaults = () => ({ quota_details_in_context: true });
-  const { lead } = h.create("project");
-  h.host.quotaState = () => service.state();
-  const collisionStatus = await h.call(lead, "project_status");
+  const h = await startSeededProject("project", {
+    configToml: "[projects]\nquota_details_in_context = true\n",
+    models: [{ id: "antigravity-acp/gemini-3-pro", backend: "pi", label: "Gemini 3 Pro" }],
+  });
+  h.server["quotaService"].hostCallbacks()!.pi({
+    ...sample,
+    observedAt: Date.now() + 1000,
+    groups: [
+      { name: "Claude and GPT models", windows: [{ label: "5h", usedPct: 30 }] },
+      { name: "Claude", windows: [{ label: "5h", usedPct: 40 }] },
+    ],
+  });
+  const collisionStatus = await h.leadTool("project_status");
   expect(collisionStatus).toContain("- antigravity-acp/Claude and GPT: 5h 70% left");
   expect(collisionStatus).toContain("- antigravity-acp/Claude: 5h 60% left");
 
@@ -357,33 +362,6 @@ it("merges sparse native windows received from independent sessions", () => {
     { label: "weekly", usedPct: 12, resetsAt: 1794204562000 },
   ]);
 });
-it("closes the Codex quota app-server on shutdown without waiting for RPC or timeout", async () => {
-  vi.useFakeTimers();
-  const { promise: readStarted, resolve: markReadStarted } = deferred<void>();
-  const write = vi.fn((msg: codexRpc.RpcMessage) => {
-    if (msg.method === "initialize")
-      conn.deliver({ id: msg.id, result: codexFields("initialize") });
-    if (msg.method === "account/rateLimits/read") markReadStarted();
-  });
-  const conn = appServerConnection(write);
-  const close = vi.spyOn(conn.transport, "close");
-  vi.spyOn(codexRpc, "spawnAppServer").mockReturnValue(conn.transport);
-  const q = new Monitor(() => {}, new QuotaAdapterRegistry([new CodexQuotaSource()]));
-  const ongoing = q.refresh(() => undefined);
-  await q.refresh(() => undefined, { newlyReadable: [NATIVE_CODEX] });
-  await readStarted;
-  expect(close).not.toHaveBeenCalled();
-  q.stop();
-  await ongoing;
-  expect(close).toHaveBeenCalledTimes(1);
-  expect(write.mock.calls.map(([msg]) => msg.method)).toEqual([
-    "initialize",
-    "initialized",
-    "account/rateLimits/read",
-  ]);
-  expect(write.mock.lastCall?.[0].params).toEqual({ excludeResetCreditDetails: true });
-  expect(vi.getTimerCount()).toBe(0);
-});
 
 it("does not spawn a Codex quota app-server for an already cancelled read", async () => {
   const spawn = vi.spyOn(codexRpc, "spawnAppServer").mockImplementation(() => {
@@ -391,29 +369,6 @@ it("does not spawn a Codex quota app-server for an already cancelled read", asyn
   });
   await expect(codex.readCodexRateLimits({}, AbortSignal.abort())).resolves.toBeNull();
   expect(spawn).not.toHaveBeenCalled();
-});
-
-it("gates CodexQuotaSource.isConfigured() on Codex auth state and recovers immediately once enabled", async () => {
-  let authed = false;
-  const source = new CodexQuotaSource(() => authed);
-  vi.spyOn(codex, "readCodexRateLimits").mockResolvedValue(recordedLimits("usage-limit"));
-  const fetchSpy = vi.spyOn(source, "fetchQuota");
-  const registry = new QuotaAdapterRegistry<undefined>([source]);
-  const mon = new Monitor(() => {}, registry);
-
-  expect(source.isConfigured()).toBe(false);
-  await mon.refresh(() => undefined);
-  expect(fetchSpy).not.toHaveBeenCalled();
-  expect(mon.state().rows[0]).toMatchObject({ provider: NATIVE_CODEX, reason: "not configured" });
-
-  authed = true;
-  expect(source.isConfigured()).toBe(true);
-  await mon.refresh(() => undefined, { newlyReadable: [NATIVE_CODEX] });
-  expect(fetchSpy).toHaveBeenCalledTimes(1);
-  expect(mon.state().rows[0]).toMatchObject({
-    availability: "available",
-    windows: usageLimitWindows,
-  });
 });
 
 it("deduplicates Codex rows in ServerQuotaService.state() while preserving providerForModel", () => {

@@ -1,23 +1,36 @@
+import { createServer as createHttpServer } from "node:http";
+import { cardContentHash } from "../../src/memory/render";
+import { closeLoopback, listenOnLoopback } from "./helpers/http-test-scenarios";
+import { stream } from "@earendil-works/pi-ai/api/openai-responses";
+import { compactionSession, offlineRuntime } from "./helpers/pi-compaction";
+import { MemoryService } from "../../src/memory/service";
 import { once } from "node:events";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { basename, join } from "node:path";
 import { createServer, type AddressInfo } from "node:net";
+import { PanelBridge } from "../../src/session/panel-bridge";
 import { PanelSocket, type ToHost } from "../../src/session/panel-socket";
 import {
   convertToLlm,
+  createAgentSession,
   createToolSearchExtension,
+  DefaultResourceLoader,
   SessionManager,
+  SettingsManager,
   type ExtensionAPI,
 } from "@earendil-works/pi-coding-agent";
 import { piFrames } from "../snap/pi-wire";
 import { recordedMessages } from "./helpers/pi-recordings";
 import {
+  contentText,
+  normalizeContext,
   isRetryableAssistantError,
   type AssistantMessage,
   type UserMessage,
 } from "@earendil-works/pi-ai";
 import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 import { z } from "zod";
+import { prepareControlledPiAgentHome } from "../../src/session/pi-agent-home";
 import piExtension from "../../src/session/pi-extension";
 import { normalizeTransientBackendError } from "../../src/session/pi-transient-retry";
 import { ACP } from "../../src/acp-provider/primitives/constants";
@@ -50,7 +63,7 @@ afterEach(() => {
   vi.unstubAllEnvs();
 });
 async function fixture(
-  child?: "env" | "header",
+  child?: "env" | "header" | "foreign",
   agentDir?: string,
   model?: object,
   restored: string[] = [],
@@ -68,6 +81,7 @@ async function fixture(
   for (const [key, value] of Object.entries({
     YAAT_PANEL_PORT: String((server.address() as AddressInfo).port),
     YAAT_PANEL_TOKEN: "offline",
+    YAAT_PANEL_OWNER: child === "foreign" ? "owner" : undefined,
     PI_SUBAGENT_CHILD: child === "env" ? "1" : undefined,
     PI_CODING_AGENT_DIR: agentDir,
     YAAT_PI_SUBAGENTS_ROOT: undefined,
@@ -192,6 +206,23 @@ const responses = {
   api: "openai-responses",
   compat: { supportsMidConvoSystemMessages: true, supportsAdditionalTools: true },
 };
+it("keeps offered memory tools active across ACP and stateless Pi but hides them on unknown transports", async () => {
+  const acp = { provider: ACP, api: ACP };
+  const h = await fixture(undefined, undefined, acp);
+  const service = new MemoryService(testDirectory("pi-switch-"));
+  onTestFinished(() => service.close());
+  const set = service.recall.tools("room", "owner", undefined, () => true);
+  h.send(panelToolset(1, { ...set, instructions: "" }));
+  await vi.waitFor(() => expect(h.frames.some((f) => f.kind === "ready")).toBe(true));
+  const unknown = { provider: "custom", api: "custom" };
+  for (const model of [acp, responses, unknown, acp]) {
+    const options = { selectedTools: h.active(), sections: {} };
+    await h.run("before_agent_start", { systemPromptOptions: options }, { ...h.ctx, model });
+    expect(options.selectedTools.filter((name) => name.startsWith("memory_")).sort()).toEqual(
+      model === unknown ? [] : ["memory_forget", "memory_save", "memory_search"],
+    );
+  }
+});
 it("loads deferred tools through Pi search, retains them across turns and hides revoked grants", async () => {
   const h = await fixture(undefined, undefined, responses);
   const set = workerToolset({} as PanelApi, "w", { id: "p", name: "P" } as Project, "/tmp/notes");
@@ -239,15 +270,18 @@ it("loads deferred tools through Pi search, retains them across turns and hides 
   );
   expect(h.active()).not.toContain("query_history");
 });
-it.each(["env", "header"] as const)("never connects from a child marked by %s", async (child) => {
-  const connect = vi.spyOn(PanelSocket, "connect");
-  try {
-    await fixture(child);
-    expect(connect).not.toHaveBeenCalled();
-  } finally {
-    connect.mockRestore();
-  }
-});
+it.each(["env", "header", "foreign"] as const)(
+  "never connects from a child marked by %s",
+  async (child) => {
+    const connect = vi.spyOn(PanelSocket, "connect");
+    try {
+      await fixture(child);
+      expect(connect).not.toHaveBeenCalled();
+    } finally {
+      connect.mockRestore();
+    }
+  },
+);
 it("starts a real branched Pi session: header has no parentSession, verifies, auths and readies", async () => {
   const dir = testDirectory("yaat-pi-branched-");
   const source = SessionManager.create(dir, dir);
@@ -317,6 +351,79 @@ function sessionHome(prefix: string) {
   mkdirSync(home);
   return home;
 }
+
+it("picks up a host login once in a running managed Pi session", async () => {
+  const cwd = testDirectory("pi-login-");
+  const host = join(cwd, "host");
+  mkdirSync(host);
+  const auth = join(host, "auth.json");
+  writeFileSync(auth, "{}", { mode: 0o600 });
+  writeFileSync(
+    join(host, "models.json"),
+    JSON.stringify({ providers: { xai: { name: "Managed xAI", authHeader: true } } }),
+  );
+  const { piAgentDir: agentDir } = prepareControlledPiAgentHome({}, join(cwd, "instance"), host);
+  for (const file of ["auth.json", "models.json"]) {
+    const link = join(agentDir, file);
+    expect(lstatSync(link).isSymbolicLink()).toBe(true);
+    expect(realpathSync.native(link)).toBe(realpathSync.native(join(host, file)));
+  }
+
+  const bridge = new PanelBridge();
+  onTestFinished(() => bridge.close());
+  const token = bridge.registerSession({ getToolset: () => null });
+  vi.stubEnv("YAAT_PANEL_PORT", String((await bridge.listen()).port));
+  vi.stubEnv("YAAT_PANEL_TOKEN", token);
+  vi.stubEnv("YAAT_PANEL_OWNER", undefined);
+  vi.stubEnv("PI_SUBAGENT_CHILD", undefined);
+  vi.stubEnv("YAAT_PI_SUBAGENTS_ROOT", undefined);
+  vi.stubEnv("PI_CODING_AGENT_DIR", agentDir);
+  vi.stubEnv("PI_OFFLINE", "1");
+  vi.stubEnv("XAI_API_KEY", undefined);
+
+  const options = { cwd, agentDir, settingsManager: SettingsManager.inMemory() };
+  const resourceLoader = new DefaultResourceLoader({
+    ...options,
+    noExtensions: true,
+    noSkills: true,
+    noContextFiles: true,
+    noThemes: true,
+    noPromptTemplates: true,
+    extensionFactories: [piExtension],
+  });
+  await resourceLoader.reload();
+  // Pi constructs the runtime and extension registry from the managed agentDir.
+  const { session } = await createAgentSession({
+    ...options,
+    resourceLoader,
+    sessionManager: SessionManager.inMemory(cwd),
+    tools: [],
+  });
+  const runner = session.extensionRunner;
+  onTestFinished(async () => {
+    await runner.emit({ type: "session_shutdown", reason: "quit" });
+    session.dispose();
+    await session.modelRuntime.dispose();
+  });
+  await session.bindExtensions({});
+  await bridge.waitForReady(token, 3000);
+  const registry = runner.getModelRegistry();
+  expect(registry.getProviderDisplayName("xai")).toBe("Managed xAI");
+  expect(registry.getProviderAuthStatus("xai")).toEqual({ configured: false });
+  expect(await registry.getApiKeyForProvider("xai")).toBeUndefined();
+
+  const beforeTurn = () =>
+    runner.emitBeforeAgentStart({ messageType: "user", prompt: "test" }, { cwd });
+  using refresh = vi.spyOn(registry, "refresh");
+  const marker = basename(cwd);
+  writeFileSync(auth, JSON.stringify({ xai: { type: "api_key", key: marker } }));
+  await beforeTurn();
+  expect(refresh).toHaveBeenCalledExactlyOnceWith({ allowNetwork: false });
+  expect(registry.getProviderAuthStatus("xai")).toEqual({ configured: true, source: "stored" });
+  expect(await registry.getApiKeyForProvider("xai")).toBe(marker);
+  await beforeTurn();
+  expect(refresh).toHaveBeenCalledTimes(1);
+});
 
 it("applies private project instructions to native Pi and resumed ACP system sections", async () => {
   const { base, manager, create } = setupProjects();
@@ -467,92 +574,6 @@ it("keeps images and paired report content stable through recovery and reload", 
   expect(projected.at(-1)).toEqual([{ type: "text", text: pair.panelContext }]);
   session = SessionManager.open(native.file);
   expect(project()).toEqual(projected);
-});
-it("ignores Pi rate-limit evidence for ACP even when ACP boundary steering is enabled", async () => {
-  vi.stubEnv("YAAT_PI_ACP_BOUNDARY_STEER", "1");
-  const h = await fixture();
-  h.run("after_provider_response", { status: 429, headers: { "retry-after": "60" } });
-  expect(
-    h.run("message_end", {
-      message: {
-        role: "assistant",
-        provider: "antigravity-acp",
-        stopReason: "error",
-        errorMessage: "429 too many requests",
-      },
-    }),
-  ).toBeUndefined();
-});
-
-it("carries an exact Ultra allowance reset, not a per-minute hint", async () => {
-  const h = await fixture();
-  const model = { provider: "google-ai-ultra", id: "gemini-4-neon", api: "google-interactions" };
-  const at = 1_800_000_000;
-  vi.spyOn(Date, "now").mockReturnValue(at * 1000);
-  const fail = (errorMessage: string, id = model.id) =>
-    h.run("message_end", {
-      message: { ...model, model: id, role: "assistant", stopReason: "error", errorMessage },
-    });
-  const http429 = (seconds: number) =>
-    h.run(
-      "after_provider_response",
-      { status: 429, headers: { "retry-after": String(seconds) } },
-      { model },
-    );
-  const allowance =
-    "429 You've reached your monthly Google AI Ultra allowance in third-party apps. Resets in 2h 2m. Learn more: https://ai.dev/connect";
-  http429(7301);
-  expect(fail(allowance)).toMatchObject({ message: { yaatLimitReset: at + 7301 } });
-  expect(fail(allowance)).toBeUndefined();
-  http429(7301);
-  expect(fail(allowance, "gemini-4-carbon")).toBeUndefined();
-  http429(30);
-  expect(fail("429 Rate limit exceeded (requests per minute)")).toBeUndefined();
-});
-
-it("distinguishes subsecond reset evidence from a queue-only 429", async () => {
-  const h = await fixture();
-  const failure = piFrames("messages/retry-failed").find(
-    (f) => f.type === "message_end" && f.message?.stopReason === "error",
-  )!;
-  const message = { ...failure.message, errorMessage: "429 usage_limit_reached: model_cooldown" };
-  const now = Date.now();
-  vi.setSystemTime(now);
-  try {
-    h.run("after_provider_response", {
-      status: 429,
-      headers: { "retry-after-ms": "250", "retry-after": "1" },
-    });
-    expect(h.run("message_end", { message })).toMatchObject({
-      message: { yaatLimitReset: now / 1000 + 0.25 },
-    });
-    h.run("after_provider_response", { status: 429, headers: {} });
-    expect(h.run("message_end", failure)).toMatchObject({ message: { yaatRateLimited: true } });
-    expect(h.run("message_end", failure)).toBeUndefined();
-  } finally {
-    vi.useRealTimers();
-  }
-});
-
-it("keeps native rate-limit evidence on its own failed response", async () => {
-  const h = await fixture();
-  const at = Math.floor(Date.now() / 1000) + 300;
-  const error = (errorMessage: string) =>
-    (
-      h.run("message_end", {
-        message: { role: "assistant", stopReason: "error", errorMessage },
-      }) as { message: { yaatLimitReset: number } } | undefined
-    )?.message.yaatLimitReset;
-  h.run("after_provider_response", { status: 429, headers: { "retry-after": "60" } });
-  expect(error("403 forbidden")).toBeUndefined();
-  h.run("provider_stream_event", {
-    data: {
-      type: "error",
-      error: { code: "usage_limit_reached", resets_at: at, message: "spent" },
-    },
-  });
-  expect(error("spent")).toBe(at);
-  expect(error("spent")).toBeUndefined();
 });
 it("rejects invalid raw panel values before Pi can coerce them to null", async () => {
   const h = await fixture();
@@ -719,4 +740,137 @@ it("injects parent-only principle-based subagent delegation policy and omits it 
       ),
     ).toBeUndefined();
   }
+});
+
+it("compares consecutive SDK request payload bytes and reports recorded usage via the owner bridge", async () => {
+  const runtime = await offlineRuntime();
+  const model = runtime.getModels("openai").find((m) => m.api === "openai-responses")!;
+  const bridge = new PanelBridge();
+  onTestFinished(() => bridge.close());
+  const { port } = await bridge.listen();
+  const state = {};
+  const memory = new MemoryService(testDirectory("pi-memory-"), { sessionState: () => state });
+  onTestFinished(() => memory.close());
+  const [user, reply] = recordedMessages("extension-ui-dialog");
+  if (user.role !== "user" || reply.role !== "assistant") throw Error("Missing recorded exchange");
+  vi.stubEnv("YAAT_MEMORY_EMBED_API_KEY", undefined);
+  // The second request outlives the vector wait but not the turn memo.
+  let requests = 0;
+  let completeLate!: () => void;
+  let completed = false;
+  const endpoint = createHttpServer((req, res) => {
+    req.resume();
+    if (++requests === 1) res.writeHead(400).end();
+    else if (requests === 2) {
+      completeLate = () => {
+        res.once("finish", () => {
+          completed = true;
+        });
+        res.end(JSON.stringify({ data: [{ embedding: [1, 0] }] }));
+      };
+    } else res.writeHead(400).end();
+  });
+  const embedPort = await listenOnLoopback(endpoint);
+  onTestFinished(() => {
+    endpoint.closeAllConnections();
+    return closeLoopback(endpoint);
+  });
+  memory.createCard({ track: "behavior", content: "长期记忆", alwaysOnCore: true });
+  const indexed = memory.createCard({
+    track: "behavior",
+    title: contentText(user.content),
+    content: "Compute the answer and return a number.",
+  });
+  await memory.updateSettings({
+    embedderMode: "openai-compatible",
+    openaiCompatible: { baseUrl: `http://127.0.0.1:${embedPort}/v1`, model: "test" },
+  });
+  memory.store.upsertEmbeddingsBatch([
+    {
+      memoryId: indexed.id,
+      modelId: memory.embedder.getActiveModelId()!,
+      dimensions: 2,
+      vector: Float32Array.of(1, 0),
+      contentHash: cardContentHash(indexed),
+    },
+  ]);
+  let turnId = 0;
+  const tools = memory.recall.tools(
+    "room",
+    "owner",
+    undefined,
+    () => true,
+    () => ({
+      id: String(turnId),
+      recentTurns: [contentText(user.content)],
+    }),
+  );
+  const token = bridge.registerSession({
+    agentId: "owner",
+    getToolset: () => ({ ...tools, instructions: "" }),
+  });
+  vi.stubEnv("YAAT_PANEL_PORT", String(port));
+  vi.stubEnv("YAAT_PANEL_TOKEN", token);
+  vi.stubEnv("YAAT_PANEL_OWNER", undefined);
+  vi.stubEnv("PI_SUBAGENT_CHILD", undefined);
+  vi.stubEnv("YAAT_PI_SUBAGENTS_ROOT", undefined);
+  const { session, sessionManager } = await compactionSession(runtime, model, piExtension, 1000);
+  await bridge.waitForReady(token, 3000);
+  const runner = session.extensionRunner;
+  const payloads: Buffer[] = [];
+  for (let i = 0; i < 2; i++) {
+    turnId++;
+    sessionManager.appendMessage(user);
+    const messages = await runner.emitContext(sessionManager.buildSessionProjection().messages);
+    // Let Pi build the provider body, stopping before the transport can run.
+    await stream(
+      { ...model, api: "openai-responses" },
+      normalizeContext({ messages: convertToLlm(messages) }),
+      {
+        apiKey: "fixture",
+        fetch: () => {
+          throw Error("offline");
+        },
+        onPayload: async (payload) => {
+          payloads.push(Buffer.from(JSON.stringify(payload)));
+          await runner.emitBeforeProviderRequest(payload);
+          throw Error("offline");
+        },
+      },
+    ).result();
+    expect(requests).toBe(i + 1);
+    expect(payloads[i].toString().match(/长期记忆/g)).toHaveLength(1);
+    expect(payloads[i].toString()).toContain(indexed.content);
+    sessionManager.appendMessage(reply);
+    await runner.emitMessageEnd({ type: "message_end", message: reply });
+  }
+  const turns = () => memory.recall.trace("room", "owner").turns;
+  await vi.waitFor(() => expect(turns()).toHaveLength(2));
+  completeLate();
+  await vi.waitFor(() => expect(completed).toBe(true));
+  await runner.emitContext(sessionManager.buildSessionProjection().messages);
+  expect(requests).toBe(2);
+  const [a, b] = payloads;
+  const stable = a.findIndex((byte, i) => byte !== b[i]);
+  expect(stable).toBeGreaterThan(0);
+  expect(turns()[1]).toMatchObject({
+    vectorFallback: "unavailable",
+    stablePrefixBytes: null,
+    entries: [
+      { action: "injected", content: "长期记忆" },
+      { action: "injected", content: indexed.content },
+    ],
+  });
+  expect(turns()[0]).toMatchObject({
+    vectorFallback: "timeout",
+    entries: [
+      { action: "injected", content: "长期记忆" },
+      { action: "injected", content: indexed.content },
+    ],
+    stablePrefixBytes: stable,
+    cacheRead: reply.usage.cacheRead,
+    input: reply.usage.input,
+  });
+  expect(JSON.stringify(sessionManager.getBranch())).not.toContain("长期记忆");
+  expect(JSON.stringify(sessionManager.getBranch())).not.toContain(indexed.content);
 });

@@ -16,9 +16,9 @@ const authFailure = {
   id: 2,
 };
 
-async function readFiles() {
-  const paths = JSON.parse(readFileSync(file + ".read", "utf8"));
-  unlinkSync(file + ".read");
+async function callTools() {
+  const calls = JSON.parse(readFileSync(file + ".calls", "utf8"));
+  unlinkSync(file + ".calls");
   const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
   const { StreamableHTTPClientTransport } =
     await import("@modelcontextprotocol/sdk/client/streamableHttp.js");
@@ -28,8 +28,8 @@ async function readFiles() {
   });
   await client.connect(transport);
   try {
-    for (const path of paths) {
-      const result = await client.callTool({ name: "pi_read", arguments: { path } });
+    for (const call of calls) {
+      const result = await client.callTool(call);
       record({ result });
       if (result.isError) break;
     }
@@ -55,36 +55,9 @@ for await (const line of createInterface({ input: process.stdin })) {
   if (key === "exit") process.exit(1);
   if (key === "stall") continue;
   if (key === "turn") {
-    if (existsSync(file + ".read")) await readFiles();
+    if (existsSync(file + ".calls")) await callTools();
     send({ ...snap.chunk, params: { ...snap.chunk.params, sessionId: params.sessionId } });
     send({ ...snap.end, id });
-    continue;
-  }
-  // Synthetic frames using wording inspected in agy 1.6.4 binary strings (not recorded wire captures).
-  if (key === "thirdPartyQuotaNotice") {
-    send({
-      jsonrpc: "2.0",
-      method: "session/update",
-      params: {
-        sessionId: params.sessionId,
-        update: {
-          sessionUpdate: "agent_message_chunk",
-          content: { type: "text", text: "third-party quota reached" },
-        },
-      },
-    });
-    send({ jsonrpc: "2.0", result: { stopReason: "refusal" }, id });
-    continue;
-  }
-  if (key === "thirdPartyQuotaRpc") {
-    send({
-      jsonrpc: "2.0",
-      error: {
-        code: -32603,
-        message: "Error 429, Message: third-party quota reached, Status: , Details: []",
-      },
-      id,
-    });
     continue;
   }
   if (key === "missingSession") {
@@ -96,44 +69,13 @@ for await (const line of createInterface({ input: process.stdin })) {
     });
     continue;
   }
-  if (key === "missingSessionOtherApp") {
-    send({
-      jsonrpc: "2.0",
-      error: {
-        code: -32002,
-        message: `Session not found: ${params.sessionId} belongs to another app (app data dir "/other") and cannot be loaded or resumed here`,
-      },
-      id,
-    });
-    continue;
-  }
   const frame = structuredClone(
-    key === "auth"
-      ? authFailure
-      : key === "withoutFork" || key === "withoutLoad"
-        ? snap.init
-        : key === "usageSetup"
-          ? snap.fork
-          : snap[key],
+    key === "auth" ? authFailure : key === "withoutFork" ? snap.init : snap[key],
   );
   if (key === "withoutFork") delete frame.result.agentCapabilities.sessionCapabilities.fork;
-  if (key === "withoutLoad") {
-    frame.result.agentCapabilities.loadSession = false;
-    frame.result.agentCapabilities.load_session = false;
-  }
-  if ((key === "fork" || key === "usageSetup") && method === "session/new" && launch === "1")
+  if (key === "fork" && method === "session/new" && launch === "1")
     frame.result.sessionId = snap.chunk.params.sessionId;
   if (key === "fork" && (method === "session/resume" || method === "session/load"))
     frame.result.sessionId = params.sessionId;
-  if (key === "usageSetup") {
-    send({
-      jsonrpc: "2.0",
-      method: "session/update",
-      params: {
-        sessionId: frame.result.sessionId,
-        update: { sessionUpdate: "usage_update", used: 0, size: 1_048_576 },
-      },
-    });
-  }
   send({ ...frame, id });
 }

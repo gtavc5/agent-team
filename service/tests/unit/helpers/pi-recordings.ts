@@ -14,14 +14,18 @@ export const recordedMessages = (name: string) =>
     )
     .map((f) => f.message as Input);
 
-// The first omission ends the saved branch. Later inputs drive the next sends.
-export function recordedBranch(name: "tool-history" | "html-revisions") {
+// The incident tape includes a Pi header. The other excerpts end at the
+// first context edit, with follow-up inputs recorded after it.
+export function recordedBranch(
+  name: "tool-history" | "html-revisions" | "long-tool-turn-threshold",
+) {
   const file = join(__dirname, "../fixtures", `compact-${name}.jsonl.gz`);
   const rows = gunzipSync(readFileSync(file))
     .toString()
     .trim()
     .split("\n")
     .map((line) => JSON.parse(line) as SessionEntry);
+  if (name === "long-tool-turn-threshold") return { branch: rows.slice(1), pending: [] };
   const end = rows.findIndex((e) => e.type === "context_edit") + 1;
   const pending = rows
     .slice(end)

@@ -1,17 +1,7 @@
 import type { Changes } from "../../src/panels/ChangesView";
 import type { FileView } from "../../src/panels/fileJson";
 
-type Text = Extract<FileView, { kind: "text" }>;
 type Directory = Extract<FileView, { kind: "dir" }>;
-
-export const textFile = (path: string, content = "x\n", fields: Partial<Text> = {}): Text => ({
-  kind: "text",
-  path,
-  content,
-  size: content.length,
-  truncated: false,
-  ...fields,
-});
 
 export const directory = (path: string, entries: Directory["entries"] = []): Directory => ({
   kind: "dir",

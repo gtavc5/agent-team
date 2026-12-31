@@ -102,6 +102,19 @@ enabled = false
 retention_days = 30 # integer 1–365; pruned while enabled (default: 30)
 
 # ---------------------------------------------------------------------------
+# [memory] — Long-term memory and session recall (opt-in, restart required)
+# Session token usage remains available when disabled. Existing cards are kept.
+# Optional retrieval defaults override saved values at each start.
+# ---------------------------------------------------------------------------
+[memory]
+enabled = false
+# budget_chars = 2400              # integer 200–32000
+# max_cards = 6                    # integer 1–30
+# min_score = 0.3                  # 0–1 for both modes; omitted defaults to 0.3 hybrid, 0.08 text
+# fact_recency_half_life_days = 253 # positive days; default 365 × ln(2)
+# mmr_lambda = 0.78                # 0–1, higher favors relevance over diversity
+
+# ---------------------------------------------------------------------------
 # [hosts.<id>] — Execution hosts (optional; defaults to `hosts.local` if omitted; restart required)
 # Currently only `type = "local"` is supported.
 # ---------------------------------------------------------------------------

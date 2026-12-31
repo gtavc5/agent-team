@@ -1,13 +1,20 @@
 import { expect, it, onTestFinished } from "vitest";
 import { LocalHost } from "../../src/session/host";
 import { Workspace, type WorkspaceEvent } from "../../src/workspace/workspace";
-import { FakeHost } from "./fakes";
+import { userMessage } from "./helpers/history";
+import { testDirectory } from "./helpers/temp-directory";
 import { createWorkspace, workspaceRegistry } from "./helpers/workspace-fixture";
 
+function localHost() {
+  const host = new LocalHost("local", "Local");
+  onTestFinished(() => host.close());
+  return host;
+}
+
 it("keeps the newest extension snapshot and resolves each dropped dialog once", async () => {
-  const host = new FakeHost();
-  const { ws, agent } = createWorkspace(host);
-  const session = host.lastSession!;
+  const host = localHost();
+  const { ws, agent } = createWorkspace(host, {}, "model", { backend: "pi" });
+  const session = ws.agents.get(agent.id)!.session;
   const seen: WorkspaceEvent[] = [];
   ws.on((event) => seen.push(event));
   for (const processGeneration of [2, 1]) {
@@ -22,7 +29,7 @@ it("keeps the newest extension snapshot and resolves each dropped dialog once", 
   const request = { processGeneration: 2, requestId: "r1", method: "confirm", title: "Continue?" };
   session.emit("ui_dialog_request", request);
   const second = ws.addAgent("B", "model", "", "#000", { backend: "pi" });
-  host.lastSession!.emit("ui_dialog_request", request);
+  ws.agents.get(second.id)!.session.emit("ui_dialog_request", request);
   expect(ws.getPendingDialogs().map((d) => d.agentId)).toEqual([agent.id, second.id]);
   expect(
     ws.respondToUiDialog(agent.id, 2, "r1", { requestId: "r1", confirmed: true }, "lead"),
@@ -47,14 +54,16 @@ it("keeps the newest extension snapshot and resolves each dropped dialog once", 
   );
 });
 
-it("preserves Aside topic and reply summaries through eviction and restore", async () => {
-  const registry = workspaceRegistry();
+it("preserves Aside topic and reply summaries through eviction and restore", () => {
+  const host = localHost();
+  const registry = workspaceRegistry(host);
+  const cwd = testDirectory("yaat-aside-summary-");
   const ws = new Workspace(
     "aside",
     "Aside",
     "project",
     "local",
-    "/tmp",
+    cwd,
     registry,
     undefined,
     undefined,
@@ -67,7 +76,7 @@ it("preserves Aside topic and reply summaries through eviction and restore", asy
     },
   );
   ws.addAgent("Oracle", "model", "", "#000", { backend: "pi" });
-  await ws.sendMessage("question");
+  ws.setMessages([userMessage("u1", "question", 1)]);
   const summary = ws.getInfo(false).aside;
   expect(summary).toMatchObject({ turnCount: 1, topicPreview: "question" });
   ws.unloadMessages();
@@ -77,7 +86,7 @@ it("preserves Aside topic and reply summaries through eviction and restore", asy
 });
 
 it("unsubscribes from workspace notifications", () => {
-  const { ws, agent } = createWorkspace(new FakeHost());
+  const { ws, agent } = createWorkspace(localHost(), {}, "model", { backend: "pi" });
   const seen: WorkspaceEvent[] = [];
   const off = ws.on((event) => seen.push(event));
   ws.removeAgent(agent.id);
@@ -90,8 +99,7 @@ it("unsubscribes from workspace notifications", () => {
 });
 
 it("rejects writes to restored sealed workspaces and releases their host handles", async () => {
-  const host = new LocalHost("local", "Local");
-  onTestFinished(() => host.close());
+  const host = localHost();
   const { ws, registry } = createWorkspace(host, {}, "openai-codex/gpt-6.2-sol", { backend: "pi" });
   await ws.seal();
   const restored = Workspace.fromState(ws.getState(), registry);

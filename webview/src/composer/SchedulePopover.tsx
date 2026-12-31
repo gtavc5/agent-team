@@ -84,7 +84,12 @@ export function SchedulePopover({
         onClick={() => setOpen(!open)}
       >
         {missedCount ? (
-          tr("scheduleUnsent", { count: missedCount })
+          <span className="clip">
+            {missedCount}
+            <span className="composer-schedule-suffix">
+              {tr("scheduleUnsent", { count: missedCount }).replace(String(missedCount), "")}
+            </span>
+          </span>
         ) : (
           <>
             <Icon name="clock" />

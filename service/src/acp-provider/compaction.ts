@@ -24,6 +24,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { contentText, getCurrentSystemMessage, type Message } from "@earendil-works/pi-ai";
 import { AntigravityAcpError, errorMessage, isAuthFailure } from "./primitives/errors";
+import { ACP_COMPACTION_FAILURE, ACP_REPLAY_BUDGET_FAILURE } from "./primitives/constants";
 import { API_ID, PROVIDER_ID } from "./primitives/models";
 import type { AntigravityRuntime } from "./runtime";
 import { instructionsFor } from "./stream/instructions";
@@ -170,16 +171,21 @@ export function registerCompaction(pi: ExtensionAPI, runtime: AntigravityRuntime
       const continuity = await readContinuity(pi, branch, true, signal);
       signal.throwIfAborted();
       const credentialId = runtime.continuationIdentity(piSessionId, branch);
-      const { proposal, limit } = recoveryCut(event, projection.entries);
+      const { proposal, limit, toolCuts } = recoveryCut(event, projection.entries);
       const systemPrompt = effectiveSystemPrompt(branch, ctx.getSystemPrompt(), !event.willRetry);
       const guidance = summaryGuidance(pi);
       const budget = { continuity, limit };
       let usage: ReturnType<typeof emptyUsage> | undefined;
       const normal = async () => {
-        const span = prepareSpan(proposal, systemPrompt, budget, projection);
+        const span = prepareSpan(proposal, systemPrompt, { ...budget, toolCuts }, projection);
         const deadline = () =>
           AbortSignal.any([signal, AbortSignal.timeout(CHECKPOINT_TIMEOUT_MS)]);
-        const warm = reason !== "overflow" ? warmPrompt(event, span, guidance) : undefined;
+        const instructions =
+          span.end > limit
+            ? guidance +
+              "\nThe cut splits an unfinished tool turn. Preserve the triggering request, subsequent corrections and remaining work explicitly."
+            : guidance;
+        const warm = reason !== "overflow" ? warmPrompt(event, span, instructions) : undefined;
         const warmResult = warm
           ? await runtime
               .summarizeWarmSession(
@@ -207,7 +213,7 @@ export function registerCompaction(pi: ExtensionAPI, runtime: AntigravityRuntime
             span,
             (prompt) =>
               runtime.summarizeFreshSession(model, ctx.cwd, prompt, deadline(), credentialId),
-            guidance,
+            instructions,
           ));
         signal.throwIfAborted();
         usage = result.usage;
@@ -261,7 +267,7 @@ export function registerCompaction(pi: ExtensionAPI, runtime: AntigravityRuntime
         piSessionId,
         signal.aborted
           ? "Antigravity compaction cancelled."
-          : `Antigravity compaction failed: ${errorMessage(error)}`,
+          : ACP_COMPACTION_FAILURE + errorMessage(error),
         "error",
       );
       return { cancel: true };
@@ -290,11 +296,22 @@ function recoveryCut(event: SessionBeforeCompactEvent, entries: ProjectedSession
   const last = visible.at(-1);
   if (!last) throw new Error("No visible context to compact");
   let limit = last.index;
+  // A normal checkpoint may summarize the start of an oversized tool turn.
+  // Scan the suffix backwards so even parallel or late results retain their calls.
+  const toolCuts: number[] = [];
+  const results = new Set<string>();
   let foundUser = false;
   for (let i = visible.length - 1; i >= 0; i--) {
     const { messages, index } = visible[i];
     if (messages.some((m) => m.role === "assistant" && m.stopReason !== "toolUse")) break;
-    if (messages.some((m) => m.role === "assistant" && m.stopReason === "toolUse")) limit = index;
+    for (const message of messages) {
+      if (message.role === "toolResult") results.add(message.toolCallId);
+      if (message.role !== "assistant" || message.stopReason !== "toolUse") continue;
+      limit = index;
+      const calls = message.content.filter((block) => block.type === "toolCall");
+      for (const call of calls) results.delete(call.id);
+      if (calls.length && !results.size) toolCuts.push(index);
+    }
     if (messages.some((m) => m.role === "user")) {
       foundUser = true;
       limit = index;
@@ -328,6 +345,7 @@ function recoveryCut(event: SessionBeforeCompactEvent, entries: ProjectedSession
   };
   return {
     limit,
+    toolCuts: toolCuts.reverse().filter((index) => index > limit),
     proposal: { ...event, preparation: { ...preparation, fileOps, firstKeptEntryId } },
   };
 }
@@ -344,6 +362,7 @@ export interface ChooseCutOptions {
   idealReserveBytes?: number;
   minReserveBytes?: number;
   limit?: number;
+  toolCuts?: number[];
   continuity?: PiContinuity;
 }
 
@@ -411,7 +430,7 @@ export function chooseCut(
         "",
         projection,
       );
-      if (parts.truncatedToolResults && messages.at(-1)?.role !== "toolResult")
+      if (parts.truncatedToolResults)
         throw new AntigravityAcpError(
           "invalid_input",
           "Completed tool results cannot fit in the retained conversation.",
@@ -419,7 +438,13 @@ export function chooseCut(
     };
     // Render the real outstanding request first, including its current-tool
     // framing, then independently validate the next continuation.
-    if (retry || continuity?.pending?.length || messages.at(-1)?.role === "user" || !reserveBytes)
+    if (
+      retry ||
+      continuity?.pending?.length ||
+      messages.at(-1)?.role === "user" ||
+      messages.at(-1)?.role === "toolResult" ||
+      !reserveBytes
+    )
       check();
     if (reserveBytes) {
       messages.push({ role: "user", content: "x".repeat(reserveBytes), timestamp: 0 });
@@ -427,8 +452,12 @@ export function chooseCut(
     }
   };
   // Scan forward because advancing the cut can grow filesForCut(end).
-  const findCut = (rawBody: string, reserveBytes: number): number | undefined => {
-    for (const candidateEnd of cuts) {
+  const findCut = (
+    candidates: number[],
+    rawBody: string,
+    reserveBytes: number,
+  ): number | undefined => {
+    for (const candidateEnd of candidates) {
       const files = filesForCut ? filesForCut(candidateEnd) : { readFiles: [], modifiedFiles: [] };
       const allowance = formatCheckpointSummary(rawBody, files);
       try {
@@ -441,18 +470,19 @@ export function chooseCut(
     return undefined;
   };
   const fullBody = "s".repeat(summaryBudgetBytes);
-  let end = findCut(fullBody, idealReserve);
-  if (end === undefined && minReserve !== idealReserve) {
-    end = findCut(fullBody, minReserve);
-  }
+  // Protect the request down to the minimum reserve. A placeholder alone
+  // cannot establish that the real summary fits, so try full checkpoints first.
+  const fit = (candidates: number[]) =>
+    findCut(candidates, fullBody, idealReserve) ??
+    (minReserve !== idealReserve ? findCut(candidates, fullBody, minReserve) : undefined);
+  const toolCuts = options?.toolCuts ?? [];
+  const end =
+    fit(cuts) ??
+    fit(toolCuts) ??
+    findCut(cuts, "…", minReserve) ??
+    findCut(toolCuts, "…", minReserve);
   if (end === undefined) {
-    end = findCut("…", minReserve);
-  }
-  if (end === undefined) {
-    throw new AntigravityAcpError(
-      "invalid_input",
-      "The retained conversation and continuation cannot fit in the ACP replay budget.",
-    );
+    throw new AntigravityAcpError("invalid_input", ACP_REPLAY_BUDGET_FAILURE);
   }
   return {
     end,

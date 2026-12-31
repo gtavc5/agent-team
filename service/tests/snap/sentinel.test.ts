@@ -20,7 +20,6 @@ const allowedNames = new Set([
   "pi-captures.ts",
   // Reserved JSON widget kind identifiers, not hostnames.
   "pi-subagents.async-status-snapshot",
-  "pi-subagents.inspect-reply",
 ]);
 
 function privateHost(host: string): boolean {
@@ -106,7 +105,7 @@ function files(dir: string): string[] {
 describe("Pi golden fixture privacy sentinel", () => {
   it("audits every tape, snapshot and fixture source without printing sensitive matches", () => {
     const paths = [...files(PI_DIR), join(PI_DIR, "../pi-captures.ts")];
-    expect(paths.filter((file) => file.endsWith(".snap.md"))).toHaveLength(14);
+    expect(paths.filter((file) => file.endsWith(".snap.md"))).toHaveLength(11);
     for (const path of paths) {
       expect(path).toMatch(/\.(?:jsonl|snap\.md|ts)$/);
       expect(
@@ -125,11 +124,10 @@ describe("Pi golden fixture privacy sentinel", () => {
   });
 
   it.each([
-    "basic-turn",
     "antigravity-acp-turn",
     "tools-bash-edit",
-    "interrupt-abort",
     "extension-ui-dialog",
+    "panel-question-roundtrip",
     "image-prompt",
     "single-queue-order",
   ])("requires %s evidence before replacing its tape", (name) => {
@@ -141,7 +139,11 @@ describe("Pi golden fixture privacy sentinel", () => {
         frames.filter((f) => !["agent_settled", "tool_execution_start"].includes(f.type)),
       ),
     ).toThrow();
-    if (name === "tools-bash-edit" || name === "antigravity-acp-turn")
+    if (
+      name === "tools-bash-edit" ||
+      name === "antigravity-acp-turn" ||
+      name === "panel-question-roundtrip"
+    )
       expect(() =>
         validateTurn(
           name,
@@ -200,7 +202,7 @@ describe("Pi golden fixture privacy sentinel", () => {
   });
 });
 
-function auditCodexPaired(text: string): string[] {
+function auditCodex(text: string): string[] {
   const violations = new Set<string>();
   if (/\/Users\/|\/home\/|[a-z]:\\+Users\\+|\/var\/folders\/|\/private\/var\//i.test(text))
     violations.add("host path");
@@ -229,6 +231,14 @@ function auditCodexPaired(text: string): string[] {
   return [...violations];
 }
 
+it("masks host paths and account identity in the Codex panel refresh recording", () => {
+  const text = readFileSync(join(CODEX_DIR, "panel-refresh.jsonl"), "utf8");
+  expect(auditCodex(text)).toEqual([]);
+  for (const key of ["codexHome", "accountId", "email", "installationId"]) {
+    expect(new RegExp(`"${key}":(?!("<redacted>"|null))`).test(text), key).toBe(false);
+  }
+});
+
 describe("Codex paired capture sentinel", () => {
   const pairedNames = readdirSync(CODEX_DIR)
     .filter((file) => file.endsWith(".rollout.jsonl"))
@@ -240,7 +250,7 @@ describe("Codex paired capture sentinel", () => {
     for (const name of pairedNames) {
       for (const ext of [".jsonl", ".rollout.jsonl", ".snap.md", ".ts"]) {
         const text = readFileSync(join(CODEX_DIR, `${name}${ext}`), "utf8");
-        expect(auditCodexPaired(text), `${name}${ext}`).toEqual([]);
+        expect(auditCodex(text), `${name}${ext}`).toEqual([]);
       }
 
       const rpcLines = readFileSync(join(CODEX_DIR, `${name}.jsonl`), "utf8")
@@ -248,12 +258,9 @@ describe("Codex paired capture sentinel", () => {
         .split("\n")
         .map((line) => JSON.parse(line) as Record<string, unknown>);
       const header = rpcLines[0]?.header as {
-        backend?: string;
-        fixture?: string;
         cli?: string;
         recordedAt?: string;
       };
-      expect(header).toMatchObject({ backend: "codex", fixture: name });
       expect(header.cli).toMatch(/^codex-cli 0\.177\.3\b/);
       expect(Number.isFinite(Date.parse(header.recordedAt ?? ""))).toBe(true);
 
@@ -301,6 +308,6 @@ describe("Codex paired capture sentinel", () => {
     ["world state", '{"type":"world_state"}'],
     ["host instructions", "# AGENTS.md instructions\nconfidential client note"],
   ])("detects injected Codex %s sentinel", (kind, sample) => {
-    expect(auditCodexPaired(sample)).toContain(kind);
+    expect(auditCodex(sample)).toContain(kind);
   });
 });

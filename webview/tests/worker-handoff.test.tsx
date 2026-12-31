@@ -1,18 +1,19 @@
-import { act, cleanup, fireEvent, screen } from "@testing-library/react";
-import { afterEach, beforeEach, expect, it } from "vitest";
+import { ServerProvider, useServerClient } from "../src/state/serverContext";
+import { renderHook, act, cleanup, fireEvent, screen } from "@testing-library/react";
+import { vi, afterEach, beforeEach, expect, it } from "vitest";
 import { resetLocaleForTests, setLocaleOverride } from "../src/ui/i18n";
 import type { Workspace } from "../src/domain/client";
-import { initFrame } from "./fakeSocket";
-import { renderAgents } from "./helpers/agentsPanel";
+import { FakeSocket, initFrame } from "./fakeSocket";
+import { renderAgents, agentsActions } from "./helpers/agentsPanel";
 import { agent, workspace } from "./helpers/fixtures";
 import {
   bootProjectApp,
+  receive,
   cliceProject,
   cliceSessions,
   resetProjectApp,
   stubAppSocket,
 } from "./helpers/projectApp";
-import { mountServerHook, receive } from "./helpers/stateTestKit";
 
 const now = 1_800_000_000_000;
 const project = cliceProject(now);
@@ -35,7 +36,11 @@ afterEach(() => {
 });
 
 it("places the actionable question after the folded session brief", () => {
-  const { actions } = renderAgents([lead, waiting], { project, overview: true });
+  const { actions } = renderAgents([lead, waiting], {
+    project,
+    overview: true,
+    actions: agentsActions({ onOpen: vi.fn() }),
+  });
   const tag = screen.getByText("Your review");
   expect(tag.title).toBe(`Your turn: ${prompt}`);
   const preview = screen.getByRole("button", { name: prompt });
@@ -63,7 +68,10 @@ it("does not offer empty, stale, busy or archived questions", () => {
   );
 });
 it("clears the prompt when the authoritative workspace update omits it", () => {
-  const { sock, result } = mountServerHook(initFrame([waiting]));
+  const { result } = renderHook(useServerClient, { wrapper: ServerProvider });
+  const sock = FakeSocket.instances.at(-1)!;
+  act(() => sock.open());
+  receive(sock, initFrame([waiting]));
   const session = () => result.current.getState().workspaces[0];
   expect(session().awaitsUserPrompt).toBe(prompt);
   receive(sock, { type: "workspace_updated", workspace: worker("w1", { awaitsUser: false }) });

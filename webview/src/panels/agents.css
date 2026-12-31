@@ -122,12 +122,12 @@
   background: var(--text-muted);
   &.ss-working {
     background: var(--accent);
-    animation: var(--motion-animation, pulse) 1.5s infinite;
+    animation: var(--idle-animation, pulse) 1.5s infinite;
   }
   &.ss-waiting {
     background: transparent;
     box-shadow: var(--waiting-ring);
-    animation: var(--motion-animation, pulse) 1.5s infinite;
+    animation: var(--idle-animation, pulse) 1.5s infinite;
   }
 }
 .ap-session-name {
@@ -423,7 +423,7 @@
     height: 6px;
     border-radius: 50%;
     background: var(--accent);
-    animation: var(--motion-animation, pulse) 1.5s infinite;
+    animation: var(--idle-animation, pulse) 1.5s infinite;
   }
 }
 @container (max-width: 40ch) {
@@ -853,4 +853,92 @@
   outline: 2px solid var(--focus-ring);
   outline-offset: -2px;
   border-radius: var(--radius-sm);
+}
+/* A review shares the name line with the session cue and hover actions. */
+:is(.task-name, .ap-session-name) > .review-tag {
+  max-width: 46%;
+}
+.task-name:has(.review-tag) {
+  & .task-name-text {
+    min-width: 25%;
+  }
+  & :is(.session-attention, .session-silence) {
+    flex-shrink: 1;
+  }
+}
+.session-reviews {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-1);
+  color: var(--text-secondary);
+  font-size: var(--fs-meta);
+  border-top: 1px solid var(--glass-divider);
+  padding-block: var(--space-2);
+  overflow-wrap: anywhere;
+  .activity-popover & {
+    padding-inline: var(--space-2);
+  }
+}
+.review-toggle {
+  display: grid;
+  width: 100%;
+  text-align: left;
+  grid-template-columns: auto minmax(0, 1fr);
+  color: var(--text-secondary);
+  gap: 2px 6px;
+  padding: 4px 0;
+  & .icon {
+    width: 12px;
+    height: 12px;
+    transition: transform var(--motion-fast) var(--ease-out);
+  }
+  &[aria-expanded="true"] .icon {
+    transform: rotate(90deg);
+  }
+  &[aria-expanded="true"] span {
+    white-space: normal;
+  }
+  & span:last-child {
+    grid-column: 2;
+    color: var(--text-muted);
+  }
+}
+.review-editor {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: var(--space-2);
+  padding-top: var(--space-2);
+  & label {
+    display: grid;
+    gap: 2px;
+    min-width: 0;
+  }
+  & label:first-child,
+  & div {
+    grid-column: 1/-1;
+  }
+  & select {
+    min-width: 0;
+    width: 100%;
+    min-height: var(--hit-control);
+    padding-inline: 4px;
+    border: 1px solid var(--border-strong);
+    background: var(--bg-primary);
+    color: var(--text-primary);
+    border-radius: var(--radius-sm);
+    text-overflow: ellipsis;
+  }
+  & [role="alert"] {
+    color: var(--error);
+  }
+}
+.review-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--space-2);
+}
+@media (max-width: 768px), (max-height: 500px) {
+  .activity-popover[popover]:has(.review-editor) {
+    max-height: min(75dvh, 480px);
+  }
 }

@@ -1,13 +1,11 @@
 import { act } from "@testing-library/react";
 import { afterEach, expect, it } from "vitest";
-import { cdp, page, userEvent } from "vitest/browser";
-import { summarizeSessionPreview, summarizeTurnProgress } from "../../../shared/peek-summary";
-import { FakeSocket, initFrame } from "../fakeSocket";
-import { agent, message, project, workspace } from "../helpers/fixtures";
+import { page, userEvent } from "vitest/browser";
+import { initFrame } from "../fakeSocket";
+import { agent, project, workspace } from "../helpers/fixtures";
 import {
   box,
   cleanupSocketApp,
-  emulateTouch,
   get,
   mountSocketApp,
   socketReceiver,
@@ -15,10 +13,7 @@ import {
 import { themedViewport } from "../helpers/browser";
 import "../../src/styles.css";
 
-afterEach(async () => {
-  await emulateTouch(false);
-  cleanupSocketApp();
-});
+afterEach(cleanupSocketApp);
 
 function mountProjects(
   sidebarWidth?: number,
@@ -295,495 +290,88 @@ it.each([true, false])(
   },
 );
 
-it("maps avatar rings cleanly, hides idle avatars, peeks idle rows via eye, and splits failure ack vs dismiss", async () => {
-  await themedViewport(1280, 800, "light");
-  const idleChat = workspace("ws-idle", {
-    name: "Idle chat",
-    project: "scratch",
-    cwd: "/tmp/idle",
-    agents: [agent("a-idle", { name: "IdleAgent", isDefault: true })],
-    lastMessageAt: 100,
-  });
-  const unreadChat = workspace("ws-unread", {
-    name: "Unread chat",
-    project: "scratch",
-    cwd: "/tmp/unread",
-    agents: [agent("a-unread", { name: "UnreadAgent", isDefault: true })],
-    unread: 2,
-    lastMessageAt: 200,
-  });
-  const workingChat = workspace("ws-work", {
-    name: "Working chat",
-    project: "scratch",
-    cwd: "/tmp/work",
-    agents: [agent("a-work", { name: "WorkAgent", isDefault: true, busy: true, state: "working" })],
-    lastMessageAt: 300,
-  });
-  const waitingChat = workspace("ws-wait", {
-    name: "Subagent wait",
-    project: "scratch",
-    cwd: "/tmp/wait",
-    agents: [
-      agent("a-wait", { name: "WaitAgent", isDefault: true, busy: false, state: "waiting" }),
-    ],
-    lastMessageAt: 400,
-  });
-  const retryChat = workspace("ws-retry", {
-    name: "Retrying chat",
-    project: "scratch",
-    cwd: "/tmp/retry",
-    agents: [
-      agent("a-retry", {
-        name: "RetryAgent",
-        isDefault: true,
-        busy: true,
-        state: "working",
-        retryLabel: "Retrying in 10s (2/5)",
-      }),
-    ],
-    lastMessageAt: 500,
-  });
-  const failedChat = workspace("ws-fail", {
-    name: "Failed chat",
-    project: "scratch",
-    cwd: "/tmp/fail",
-    agents: [agent("a-fail", { name: "FailAgent", isDefault: true })],
-    hasTerminalFailure: true,
-    lastResult: "failed",
-    lastMessageAt: 600,
-  });
-  const asideParent = workspace("ws-aside-parent", {
-    name: "Aside host",
-    project: "scratch",
-    cwd: "/tmp/aside",
-    agents: [agent("a-parent", { name: "ParentAgent", isDefault: true })],
-    lastMessageAt: 700,
-  });
-  const liveAside = workspace("ws-aside-1", {
-    name: "Aside review",
-    project: "scratch",
-    cwd: "/tmp/aside",
-    agents: [agent("a-adv", { name: "Advisor", isDefault: true, busy: true, state: "working" })],
-    aside: {
-      parentWorkspaceId: "ws-aside-parent",
-      anchorMessageId: "m0",
-      anchor: { messageId: "m0", author: "ParentAgent", content: "Check ring design" },
-      advisors: {},
-      turnCount: 1,
-      latestPreview: "",
-      lastReplyByAdvisor: {},
-      lastReplyByModel: {},
-    },
-    lastMessageAt: 750,
-  });
+it("keeps isolated, unreported, and combined worker role icons visible in narrow 216px sidebar and Agents panel", async () => {
+  const ISOLATED_LABEL =
+    "Isolated — sees only its own task: none of the board, notes, issues or other sessions";
+  const UNREPORTED_LABEL = "Not reporting to lead";
+  const COMBINED_LABEL = "Isolated and not reporting to lead — sees only its own task";
 
-  const { sock } = mountSocketApp(
-    idleChat.id,
-    initFrame(
-      [idleChat, unreadChat, workingChat, waitingChat, retryChat, failedChat, asideParent],
-      { asides: [liveAside] },
-    ),
-  );
-  const rx = socketReceiver(sock);
-  rx.historyPage(idleChat.id, [
-    message("u1", { kind: "user", content: "Summarize the sidebar changes", timestamp: 90 }),
-    message("r1", {
-      kind: "agent",
-      agentId: "a-idle",
-      content: "All sidebar rings now follow severity order.",
-      timestamp: 100,
-      replyTo: "u1",
-    }),
-  ]);
+  await themedViewport(1280, 800, "dark");
+  localStorage.setItem("sidebarWidth", "216");
 
-  const sidebar = page.elementLocator(get("#workspace-sidebar"));
-  const rowOf = (name: string) =>
-    [...document.querySelectorAll<HTMLElement>(".task-item")].find((el) =>
-      el.textContent?.includes(name),
-    )!;
-
-  // Idle & read chat shows NO avatar, while desktop hover reveals an eye Peek trigger.
-  expect(rowOf("Idle chat").querySelector(".agent-stack")).toBeNull();
-  await sidebar.getByText("Idle chat", { exact: true }).hover();
-  const peekBtn = sidebar.getByRole("button", { name: "Peek Idle chat" });
-  await expect.element(peekBtn).toBeVisible();
-  await peekBtn.click();
-  const peekRegion = page.getByRole("region", { name: "Peek Idle chat" });
-  await expect.element(peekRegion).toBeVisible();
-  await expect
-    .poll(() => peekRegion.element().textContent)
-    .toContain("Summarize the sidebar changes");
-  expect(peekRegion.element().textContent).toContain(
-    "All sidebar rings now follow severity order.",
-  );
-  await userEvent.keyboard("{Escape}");
-
-  // Verify exact ring classes across every state:
-  expect(rowOf("Unread chat").querySelector(".ring-unread")).not.toBeNull();
-  expect(rowOf("Working chat").querySelector(".ring-working")).not.toBeNull();
-  expect(rowOf("Subagent wait").querySelector(".ring-subagent")).not.toBeNull();
-  expect(rowOf("Aside host").querySelector(".ring-subagent")).not.toBeNull();
-  expect(rowOf("Retrying chat").querySelector(".ring-warn")).not.toBeNull();
-  expect(rowOf("Failed chat").querySelector(".ring-error")).not.toBeNull();
-
-  // Needs you shows Failed chat; visiting Failed chat clears Needs you while keeping the red ring.
-  await expect.element(sidebar.getByRole("button", { name: /Needs you/ })).toBeVisible();
-  await sidebar.getByText("Failed chat", { exact: true }).click();
-  await expect.poll(() => document.querySelector(".needs-trigger")).toBeNull();
-  expect(rowOf("Failed chat").querySelector(".ring-error")).not.toBeNull();
-
-  // Advancing lastMessageAt while hasTerminalFailure stays true must NOT re-surface Needs you.
-  rx.receive({
-    type: "workspace_updated",
-    workspace: { ...failedChat, lastMessageAt: 850, hasTerminalFailure: true },
-  });
-  expect(document.querySelector(".needs-trigger")).toBeNull();
-  expect(rowOf("Failed chat").querySelector(".ring-error")).not.toBeNull();
-
-  // Clearing failure then failing anew creates a new failure occurrence; clicking × Dismiss clears BOTH Needs you and red ring.
-  rx.receive({
-    type: "workspace_updated",
-    workspace: { ...failedChat, lastMessageAt: 880, hasTerminalFailure: false },
-  });
-  rx.receive({
-    type: "workspace_updated",
-    workspace: { ...failedChat, lastMessageAt: 900, hasTerminalFailure: true },
-  });
-  const needsTrigger = sidebar.getByRole("button", { name: /Needs you/ });
-  await expect.element(needsTrigger).toBeVisible();
-  await needsTrigger.click();
-  await page.getByRole("button", { name: "Dismiss Failed chat" }).click();
-  await expect.poll(() => document.querySelector(".needs-trigger")).toBeNull();
-  expect(rowOf("Failed chat").querySelector(".ring-error")).toBeNull();
-
-  // Dismissing a failed child Aside after parent activity advances clears both Needs you and the Aside red ring.
-  rx.receive({
-    type: "workspace_updated",
-    workspace: {
-      ...liveAside,
-      agents: [agent("a-adv", { name: "Advisor", isDefault: true, busy: false, state: "idle" })],
-      hasTerminalFailure: true,
-      lastMessageAt: 910,
-    },
-  });
-  rx.receive({
-    type: "workspace_updated",
-    workspace: { ...asideParent, lastMessageAt: 990 },
-  });
-  expect(rowOf("Aside host").querySelector(".ring-error")).not.toBeNull();
-  await sidebar.getByRole("button", { name: /Needs you/ }).click();
-  await page.getByRole("button", { name: "Dismiss Aside host" }).click();
-  await expect.poll(() => document.querySelector(".needs-trigger")).toBeNull();
-  expect(rowOf("Aside host").querySelector(".ring-error")).toBeNull();
-});
-
-it("previews the last speaker of cold sessions without requesting history", async () => {
-  await themedViewport(1280, 800, "light");
-  const agents = [agent("a", { name: "Lead" }), agent("b", { name: "Perseus", isDefault: false })];
-  const question = message("u", { kind: "user", agentId: null, content: "Review the menu" });
-  const reply = message("r", { agentId: "b", content: "Menu reviewed.", replyTo: question.id });
-  const latest = message("next", { kind: "user", agentId: null, content: "And the sidebar?" });
-  const active = workspace("active", { agents: [agent("other")] });
-  const replied = workspace("Reviewed", { agents, ...summarizeSessionPreview([question, reply]) });
-  const asked = workspace("Follow-up", {
-    agents,
-    ...summarizeSessionPreview([question, reply, latest]),
-  });
-  const { sock } = mountSocketApp(active.id, initFrame([active, replied, asked]));
-  const open = async (name: string) => {
-    await page.getByText(name, { exact: true }).hover();
-    await page.getByRole("button", { name: "Peek " + name, exact: true }).click();
-    return page.getByRole("region", { name: "Peek " + name });
-  };
-  const answered = await open("Reviewed");
-  await expect.element(answered.getByText("Perseus", { exact: true })).toBeVisible();
-  await expect.element(answered.getByText("Review the menu")).toBeVisible();
-  await expect.element(answered.getByText("Menu reviewed.")).toBeVisible();
-  await userEvent.keyboard("{Escape}");
-  const waiting = await open("Follow-up");
-  await expect.element(waiting.getByText("You", { exact: true })).toBeVisible();
-  await expect.element(waiting.getByText("And the sidebar?")).toBeVisible();
-  expect(waiting.element().textContent).not.toContain("Menu reviewed.");
-  expect(
-    sock
-      .frames("load_messages")
-      .filter((f) => f.workspaceId === replied.id || f.workspaceId === asked.id),
-  ).toHaveLength(0);
-});
-
-it("keeps live prompts attributed after reconnect and follows the next streamed reply", async () => {
-  await themedViewport(1280, 800, "light");
-  const question = message("user", {
-    kind: "user",
-    agentId: null,
-    to: "worker",
-    content: "Check the panel",
-  });
-  const turn = message("reply", {
-    agentId: "worker",
-    status: "streaming",
-    replyTo: question.id,
-    content: "",
-  });
-  const tail = [question, turn];
-  const active = workspace("active", { agents: [agent("other")] });
-  const room = workspace("Live", {
-    agents: [
-      agent("worker", {
-        name: "Perseus",
-        busy: true,
-        state: "working",
-        turnProgress: summarizeTurnProgress(tail, "worker"),
-      }),
-    ],
-    ...summarizeSessionPreview(tail),
-  });
-  const { sock } = mountSocketApp(active.id, initFrame([active, room]));
-  await page.getByRole("button", { name: "Agents in Live" }).click();
-  const peek = page.getByRole("region", { name: "Agents in Live" });
-  await expect.element(peek.getByText("Check the panel", { exact: true })).toBeVisible();
-  expect.soft(peek.element().textContent).toContain("You");
-  await expect
-    .poll(() => sock.frames("load_messages").some((f) => f.workspaceId === room.id))
-    .toBe(true);
-  // The first request can be lost before the server sends the live page.
-  act(() => {
-    sock.drop();
-    window.dispatchEvent(new Event("online"));
-  });
-  const next = FakeSocket.instances.at(-1)!;
-  expect(next).not.toBe(sock);
-  act(() => {
-    next.open();
-    next.receive(initFrame([active, room]));
-  });
-  await expect.element(peek.getByText("Check the panel", { exact: true })).toBeVisible();
-  await expect
-    .poll(() => next.frames("load_messages").map((f) => f.workspaceId))
-    .toContain(room.id);
-  const rx = socketReceiver(next, room.id);
-  rx.historyPage(room.id, tail);
-  rx.streamText(turn.id, "The panel is ready.");
-  await expect.element(peek.getByText("The panel is ready.")).toBeVisible();
-  expect(peek.element().textContent).toContain("Check the panel");
-});
-
-it("keeps a missed schedule with its owner when another agent replied last", async () => {
-  await themedViewport(1280, 800, "light");
-  const room = workspace("Reminders", {
-    agents: [agent("a", { name: "Lead" }), agent("b", { name: "Perseus", isDefault: false })],
-    ...summarizeSessionPreview([message("last", { agentId: "b", content: "Menu reviewed." })]),
-    schedules: [
-      {
-        id: "s",
-        workspaceId: "Reminders",
-        agentId: "a",
-        text: "Check reports",
-        trigger: { kind: "once", runAt: 1000 },
-        createdAt: 500,
-        createdBy: "user",
-        status: "missed",
-        triggerId: "t",
-      },
-    ],
-  });
-  mountSocketApp(room.id, initFrame([room]));
-  await page.getByRole("button", { name: "Agents in Reminders" }).click();
-  const peek = page.getByRole("region", { name: "Agents in Reminders" });
-  await expect.element(peek.getByText("Missed: Check reports")).toBeVisible();
-  expect(peek.element().textContent).toContain("Lead");
-  expect(peek.element().textContent).not.toContain("Menu reviewed.");
-});
-
-it("shows the actual sender once in Peek until the agent writes a reply", async () => {
-  await themedViewport(1280, 800, "light");
-  const ws = workspace("room", {
-    name: "Routing",
-    agents: [
-      agent("worker", { name: "Shorekeeper", busy: true, state: "working" }),
-      agent("other", { name: "Ayanami", isDefault: false }),
-    ],
-  });
-  const { sock } = mountSocketApp(ws.id, initFrame([ws]));
-  const rx = socketReceiver(sock);
-  const task = message("task", {
-    kind: "user",
-    agentId: null,
-    to: "worker",
-    timestamp: 1,
-    from: { role: "lead", name: "Project", workspaceId: "lead" },
-    content:
-      "Work on topic branch feat/recipient-routing-ux. Keep changes strictly to the frontend and preserve message history contracts.",
-  });
-  const turn = message("turn", {
-    agentId: "worker",
-    status: "streaming",
-    content: "",
-    timestamp: 2,
-    replyTo: task.id,
-  });
-  rx.historyPage(ws.id, [task, turn]);
-  await page.getByRole("button", { name: "Agents in Routing" }).click();
-  const peek = page.getByRole("region", { name: "Agents in Routing" });
-  await expect.element(peek.getByText(/Work on topic branch/).first()).toBeVisible();
-  expect.soft(peek.element().textContent).toContain("Lead");
-  expect.soft(peek.element().textContent).not.toContain("You");
-  expect.soft(peek.element().textContent?.match(/Work on topic branch/g)).toHaveLength(1);
-  rx.historyPage(ws.id, [
-    task,
-    { ...turn, content: "Checked the composer." },
-    message("another", {
-      kind: "user",
-      agentId: null,
-      to: "other",
-      content: "Other agent request",
-      timestamp: 3,
-    }),
-  ]);
-  await expect.element(peek.getByText("Checked the composer.")).toBeVisible();
-  expect(peek.element().textContent).not.toContain("Other agent request");
-  expect(peek.element().textContent).toContain("Work on topic branch");
-});
-
-it("caps crowded project Peek to 3 entries with Show more and updates live on mobile long-press Peek", async () => {
-  await themedViewport(390, 844, "dark");
-  await emulateTouch(true);
-  const lead1 = workspace("ws-lead-1", {
-    name: "yaat · lead",
+  const lead = workspace("ws-role-lead", {
+    name: "Coordinator",
     project: "yaat",
     cwd: "/repo/yaat",
-    agents: [agent("a1", { name: "Lead", isDefault: true })],
-    projectLink: { projectId: "p1", role: "lead" },
+    agents: [agent("a-lead", { name: "Lead", isDefault: true })],
+    projectLink: { projectId: "p-roles", role: "lead" },
   });
-  const idleChat = workspace("ws-longpress", {
-    name: "Cold idle chat",
-    project: "scratch",
-    cwd: "/tmp/cold",
-    agents: [agent("a-cold", { name: "ColdAgent", isDefault: true })],
-    messagesLoaded: false,
-    lastMessageAt: 50,
+  const normal = workspace("ws-role-normal", {
+    name: "Normal worker",
+    project: "yaat",
+    cwd: "/repo/yaat",
+    agents: [agent("a-normal", { name: "Worker", isDefault: true })],
+    projectLink: { projectId: "p-roles", role: "worker" },
   });
-  const lead2 = workspace("ws-lead-2", {
-    name: "busy · lead",
-    project: "busy-proj",
-    cwd: "/repo/busy",
-    agents: [agent("b0", { name: "B0", isDefault: true, busy: true, state: "working" })],
-    projectLink: { projectId: "p2", role: "lead" },
-    lastMessageAt: 100,
+  const isolated = workspace("ws-role-iso", {
+    name: "Isolated worker",
+    project: "yaat",
+    cwd: "/repo/yaat",
+    agents: [agent("a-iso", { name: "Iso", isDefault: true })],
+    projectLink: { projectId: "p-roles", role: "worker", isolated: true },
   });
-  const workers = Array.from({ length: 5 }, (_, i) =>
-    workspace(`ws-b-${i + 1}`, {
-      name: `Task ${i + 1}`,
-      project: "busy-proj",
-      cwd: "/repo/busy",
-      agents: [
-        agent(`b${i + 1}`, {
-          name: `Agent ${i + 1}`,
-          isDefault: true,
-          busy: true,
-          state: "working",
-        }),
-      ],
-      projectLink: { projectId: "p2", role: "worker" },
-      lastMessageAt: 200 + i * 10,
-    }),
-  );
-  // Four merged Asides of the same model on one session must still cap at 3 clickable entries.
-  const multiAsideChat = workspace("ws-multi-aside", {
-    name: "Multi aside",
-    project: "scratch",
-    cwd: "/tmp/multi",
-    agents: [agent("a-m", { name: "Host", isDefault: true })],
-    lastMessageAt: 150,
+  const unreported = workspace("ws-role-unrep", {
+    name: "Unreported worker",
+    project: "yaat",
+    cwd: "/repo/yaat",
+    agents: [agent("a-unrep", { name: "Own", isDefault: true })],
+    projectLink: { projectId: "p-roles", role: "worker", unreported: true },
   });
-  const mergedAsides = Array.from({ length: 4 }, (_, i) =>
-    workspace(`ws-ma-${i}`, {
-      name: `Aside ${i + 1}`,
-      project: "scratch",
-      cwd: "/tmp/multi",
-      agents: [
-        agent(`adv-${i}`, { name: "SameAdv", isDefault: true, busy: true, state: "working" }),
-      ],
-      aside: {
-        parentWorkspaceId: "ws-multi-aside",
-        anchorMessageId: `m${i}`,
-        anchor: { messageId: `m${i}`, author: "Host", content: `Topic ${i + 1}` },
-        advisors: {},
-        turnCount: 1,
-        latestPreview: "",
-        lastReplyByAdvisor: {},
-        lastReplyByModel: {},
-      },
-      lastMessageAt: 200 + i,
-    }),
-  );
-  const projects = [
-    project("p1", { name: "yaat", root: "/repo/yaat" }),
-    project("p2", { name: "busy-proj", root: "/repo/busy" }),
-  ];
-  const { sock } = mountSocketApp(
-    lead1.id,
-    initFrame([lead1, idleChat, multiAsideChat, lead2, ...workers], {
-      projects,
-      asides: mergedAsides,
-    }),
-  );
-  const rx = socketReceiver(sock);
+  const combined = workspace("ws-role-both", {
+    name: "Isolated private",
+    project: "yaat",
+    cwd: "/repo/yaat",
+    agents: [agent("a-both", { name: "Both", isDefault: true })],
+    projectLink: { projectId: "p-roles", role: "worker", isolated: true, unreported: true },
+  });
+  const proj = project("p-roles", { name: "yaat", root: "/repo/yaat" });
 
-  await userEvent.keyboard("{Control>}b{/Control}");
+  mountSocketApp(
+    lead.id,
+    initFrame([lead, normal, isolated, unreported, combined], { projects: [proj] }),
+  );
+
+  // Confirm sidebar is strictly inside @container sidebar (max-width: 228px).
+  expect(get("#workspace-sidebar").offsetWidth).toBe(216);
+
   const sidebar = page.elementLocator(get("#workspace-sidebar"));
-
-  // Three visible portraits share the same six destinations as the full Peek.
-  const crowded = sidebar.getByRole("button", { name: "Agents in busy-proj" });
-  expect(crowded.element().querySelectorAll(".agent-avatar")).toHaveLength(3);
-  expect(crowded.element().children).toHaveLength(3);
-  await crowded.click();
-  const projectPeek = page.getByRole("region", { name: "Agents in busy-proj" });
-  await projectPeek.getByRole("button", { name: "Show 3 more" }).click();
-  expect(
-    get(".activity-popover:popover-open").querySelectorAll(".activity-agent > button"),
-  ).toHaveLength(6);
-  await userEvent.keyboard("{Escape}");
-
-  // Merged 4-Aside portrait still caps visible destination buttons at 3 + "Show 1 more".
-  await sidebar.getByRole("button", { name: "Agents in Multi aside" }).click();
-  const multiPopover = get(".activity-popover:popover-open");
-  expect(multiPopover.querySelectorAll(".activity-agent > button")).toHaveLength(3);
-  await page.getByRole("button", { name: "Show 1 more" }).click();
-  expect(multiPopover.querySelectorAll(".activity-agent > button")).toHaveLength(4);
-  await userEvent.keyboard("{Escape}");
-
-  // Real touch long-press on an unloaded idle chat opens the mobile Peek sheet and populates live when history arrives.
-  const coldRow = [...document.querySelectorAll<HTMLElement>(".task-item")].find((el) =>
-    el.textContent?.includes("Cold idle chat"),
+  const normalRow = [...document.querySelectorAll<HTMLElement>(".task-item")].find((el) =>
+    el.textContent?.includes("Normal worker"),
   )!;
-  const rect = box(coldRow);
-  const frame = window.frameElement!.getBoundingClientRect();
-  const x = frame.x + ((rect.left + rect.right) / 2) * (frame.width / innerWidth);
-  const y = frame.y + ((rect.top + rect.bottom) / 2) * (frame.height / innerHeight);
-  const session = cdp();
-  await session.send("Input.dispatchTouchEvent", {
-    type: "touchStart",
-    touchPoints: [{ x, y }],
-  });
-  await expect.poll(() => document.querySelector(".mobile-peek-sheet:popover-open")).not.toBeNull();
-  await session.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+  expect(normalRow.querySelector(".task-role-tag")).toBeNull();
 
-  await expect
-    .poll(() => sock.frames("load_messages").some((f) => f.workspaceId === "ws-longpress"))
-    .toBe(true);
-  rx.historyPage("ws-longpress", [
-    message("cu1", { kind: "user", content: "Check cold long-press prompt", timestamp: 40 }),
-    message("cr1", {
-      kind: "agent",
-      agentId: "a-cold",
-      content: "Cold long-press reply loaded live.",
-      timestamp: 50,
-      replyTo: "cu1",
-    }),
-  ]);
-  await expect
-    .poll(() => get(".mobile-peek-sheet").textContent)
-    .toContain("Cold long-press reply loaded live.");
-  expect(get(".mobile-peek-sheet").textContent).toContain("Check cold long-press prompt");
+  for (const label of [ISOLATED_LABEL, UNREPORTED_LABEL, COMBINED_LABEL]) {
+    const icon = sidebar.getByRole("img", { name: label });
+    await expect.element(icon).toBeVisible();
+  }
+  expect(sidebar.getByText("isolated", { exact: true }).query()).toBeNull();
+
+  // Agents panel overview shows Lead text unchanged, normal blank, and all 3 icons.
+  await page.getByRole("button", { name: "Agents and sessions" }).click();
+  const panel = page.getByRole("dialog", { name: "Agents" });
+  const leadRegion = panel.getByRole("region", { name: "Coordinator" });
+  await expect.element(leadRegion.getByText("lead", { exact: true })).toBeVisible();
+  expect(
+    panel.getByRole("region", { name: "Normal worker" }).element().querySelector(".task-role-tag"),
+  ).toBeNull();
+  for (const label of [ISOLATED_LABEL, UNREPORTED_LABEL, COMBINED_LABEL]) {
+    await expect.element(panel.getByRole("img", { name: label })).toBeVisible();
+  }
+
+  // Opening a worker detail shows its role icon inside .ap-header-actions.
+  await sidebar.getByText("Isolated private", { exact: true }).click();
+  await page.getByRole("button", { name: "Agents and sessions" }).click();
+  const detailPanel = page.getByRole("dialog", { name: "Agents" });
+  await expect.element(detailPanel.getByRole("img", { name: COMBINED_LABEL })).toBeVisible();
+  expect(get(".ap-header-actions .task-role-icon")).not.toBeNull();
 });

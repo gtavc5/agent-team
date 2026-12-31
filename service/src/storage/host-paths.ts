@@ -44,7 +44,7 @@ export function isCodexThreadUuid(thread: unknown): thread is string {
 }
 
 // thread/start can precede file creation. Bind only the host-relative name here.
-// The context worker verifies file ownership and header on every read.
+// Reject traversal and require a sessions rollout filename matching the thread ID.
 export function codexRolloutBinding(thread: string, file: unknown): string | undefined {
   if (
     typeof file !== "string" ||

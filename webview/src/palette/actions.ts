@@ -62,7 +62,17 @@ const catalog = {
   context: [
     "live",
     "actionContext",
-    ["Open Session Context", "Session context", "Context", "会话上下文", "上下文"],
+    [
+      "Open Memory",
+      "Memory",
+      "Open Session Context",
+      "Session context",
+      "Context",
+      "记忆",
+      "长期记忆",
+      "会话上下文",
+      "上下文",
+    ],
   ],
   agents: ["ws", "actionAgents", ["Open Agents", "Agents", "智能体", "代理"]],
   archive: [

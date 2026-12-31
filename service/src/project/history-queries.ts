@@ -196,14 +196,18 @@ export function projectQueries(deps: ProjectQueryDeps): QueryTools {
         const dialog = w.hasPendingDialogs ? "; pending dialog waiting for the user" : "";
         const userReview =
           w.isQuiet && w.projectedAttention.needsReview ? "; waiting for user review" : "";
-        const reviewNote =
-          w.reviewStatus?.state === "active"
+        const reviewNote = [
+          w.reviewStatus
             ? `; in review ${w.reviewStatus.round}/${w.reviewStatus.maxRounds} by ${w.reviewStatus.reviewerName}`
-            : w.reviewStatus?.state === "cancelled"
-              ? "; review cancelled (user stepped in), pending Lead review"
-              : w.pendingLeadReview
-                ? "; pending Lead review"
-                : "";
+            : "",
+          ...(w.reviewAssignments ?? []).map(
+            (a) =>
+              `; ${a.queued ? "queued " : ""}assignment_id=${a.assignmentId}${a.reportId ? " report_id=" + a.reportId : ""}${a.review ? " " + a.review.mode + " via " + a.review.sessionId : ""}`,
+          ),
+          ...(w.pendingReviewItems ?? []).map(
+            (r) => `; pending Lead review ${r.reportId} ${[...r.taskIds, ...r.issueIds].join(" ")}`,
+          ),
+        ].join("");
         const tasks = workBySession.get(w.id);
         const linked = tasks?.length ? ` — tasks: ${tasks.join(", ")}` : "";
         const excerpt = last ? ` — last reply: ${oneLine(last.content, 160)}` : "";

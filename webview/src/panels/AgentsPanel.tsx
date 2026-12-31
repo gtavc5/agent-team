@@ -1,6 +1,6 @@
 import { Fragment, memo, useId, useLayoutEffect, useRef, useState } from "react";
+import { SessionReviews } from "./SessionReviews";
 import {
-  reviewTagLabel,
   type AgentInfo,
   type CodexAuthState,
   type ExpiredDialogNotice,
@@ -48,7 +48,7 @@ import { ActionMenu } from "../ui/ActionMenu";
 import { isSelectionOverlayTarget, useManagedPopover } from "../ui/selectionOverlay";
 import { ContextRing, contextPercent } from "../ui/ContextRing";
 import { InlineMd } from "../chat/markdown";
-import { RoleTag } from "../workspace/RoleTag";
+import { ReviewTag, RoleTag } from "../workspace/RoleTag";
 import { ReportSwitch } from "../workspace/ReportSwitch";
 
 export interface AgentsPanelActions extends TaskActions {
@@ -258,7 +258,7 @@ function SessionCard({
   );
   const awaitsPrompt =
     !questions.length && awaits ? w.awaitsUserPrompt?.trim() || undefined : undefined;
-  const reviewTag = reviewTagLabel(w);
+  const reviewTag = w.pendingLeadReview || w.reviewStatus;
   const tagTitle = awaitsPrompt
     ? t("yourTurnWithPrompt", { prompt: awaitsPrompt })
     : t("waitingForReplyTitle");
@@ -274,11 +274,7 @@ function SessionCard({
           {t("reviewTag")}
         </span>
       )}
-      {reviewTag && (
-        <span className="review-tag" title={tagTitle}>
-          {reviewTag}
-        </span>
-      )}
+      <ReviewTag session={w} />
     </>
   );
   function endSessionWork() {
@@ -478,6 +474,7 @@ function SessionCard({
                   ))}
                 </div>
               )}
+              <SessionReviews session={w} />
               <footer className="ap-session-foot">
                 {(w.cwd || branch) && (
                   <CheckoutDetails cwd={w.cwd} branch={branch} dirty={w.git?.dirty} />

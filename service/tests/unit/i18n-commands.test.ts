@@ -244,13 +244,13 @@ describe("service i18n helpers and commands", () => {
         }
       });
 
-    expect(await runLogin("GET")).toContain("<title>Login — Agent Team</title>");
+    expect(await runLogin("GET")).toContain("<title>Login — YaAT</title>");
     expect(await runLogin("POST")).toContain("Incorrect username or password");
     state.lang = "简体中文";
     const zhHtml = await runLogin("GET");
     expect(await runLogin("POST")).toContain("用户名或密码错误");
     expect(zhHtml).toContain('<html lang="zh-CN">');
-    expect(zhHtml).toContain("<title>登录 — Agent Team</title>");
+    expect(zhHtml).toContain("<title>登录 — YaAT</title>");
     expect(zhHtml).toContain("<label>用户名</label>");
   });
 });

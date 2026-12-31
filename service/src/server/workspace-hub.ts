@@ -78,6 +78,7 @@ export interface WorkspaceHubDeps {
   isRecoveryReady: () => boolean;
   observeDeployActivity: () => void;
   track: <T>(work: Promise<T>) => Promise<T>;
+  onUserSubmission?: WorkspaceCallbacks["onUserSubmission"];
   onWorkspaceArchived?: (workspaceId: string) => void;
   cancelPiCompression: (workspaceId: string) => Promise<void>;
 }
@@ -109,6 +110,8 @@ export class WorkspaceHub {
     if (needsReview) info.needsReview = true;
     if (pendingLeadReview) info.pendingLeadReview = true;
     if (reviewStatus) info.reviewStatus = reviewStatus;
+    if (w.reviewAssignments) info.reviewAssignments = w.reviewAssignments;
+    if (w.pendingReviewItems) info.pendingReviewItems = w.pendingReviewItems;
     return info;
   }
 
@@ -557,6 +560,7 @@ export class WorkspaceHub {
     rounds?: DiscussionRounds,
     files?: Array<{ name: string; url: string; path: string }>,
     requestId?: string,
+    authored?: { text: string; timeZone: string },
   ): Promise<void> {
     const block = this.sendBlock(workspaceId);
     if (block) throw new Error(block.message);
@@ -579,6 +583,7 @@ export class WorkspaceHub {
       rounds,
       files,
       requestId,
+      authored,
     );
     this.deps.residency.schedule(workspaceId);
   }
@@ -1120,7 +1125,6 @@ export class WorkspaceHub {
       case "lead_stop":
         if (!event.workspace.aside) {
           this.deps.projects().recovery.stop(event.workspace, event.agentId);
-          this.deps.projects().userStopped(event.workspace);
         }
         return;
     }
@@ -1149,6 +1153,7 @@ export class WorkspaceHub {
     );
     return {
       ...transcriptCallbacks,
+      onUserSubmission: this.deps.onUserSubmission,
       globalFast: this.deps.globalFast,
       onMessageDone: (...args) => {
         transcriptCallbacks.onMessageDone(...args);

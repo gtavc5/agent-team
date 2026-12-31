@@ -30,7 +30,9 @@ import {
 } from "../storage/layout";
 import { RunGate } from "../storage/run-gate";
 import { TelemetryStore } from "../storage/telemetry";
-import { recordUsage } from "../usage/ledger";
+import { providerCapabilities } from "../session/acp/capabilities";
+import { MemoryService } from "../memory/service";
+import { createMemoryUsageSink, recordUsage } from "../usage/ledger";
 import { HistoryResidency } from "../workspace/history-residency";
 import { mirrorScheduleRow } from "../workspace/schedule-handoff";
 import { ScheduleStore } from "../workspace/schedule-store";
@@ -89,6 +91,7 @@ export class Server {
   private readonly registry = new WorkspaceRegistry();
   private config: AppConfig;
   private readonly telemetry: TelemetryStore;
+  private readonly memory?: MemoryService;
   private baseDir: string;
   private statusTimer: ReturnType<typeof setInterval> | null = null;
   private branchTimer: ReturnType<typeof setInterval> | null = null;
@@ -146,13 +149,23 @@ export class Server {
     }
     this.listenHost = host;
     this.browserBridge = new BrowserBridgeController(this.config.browser, repoDir);
-    initializePrivateStorage(layout);
+    initializePrivateStorage(layout, this.config.memory.enabled);
     recoverAttach(baseDir);
     this.baseDir = baseDir;
     this.uploadsDir = layout.uploadsDir;
     ensurePrivateDir(this.uploadsDir, layout.root);
     ensurePrivateDir(layout.runDir, layout.root);
     this.telemetry = new TelemetryStore(baseDir, this.config.telemetry);
+    if (this.config.memory.enabled)
+      this.memory = new MemoryService(baseDir, {
+        config: this.config.memory,
+        sessionState: (workspaceId, agentId) => this.registry.any(workspaceId)?.agents.get(agentId),
+        persistSession: (workspaceId) => this.residency.schedule(workspaceId),
+        onTurnSettled: (workspaceId, agentId, summary, owner, detail) =>
+          this.registry.any(workspaceId)?.recordMemory(agentId, summary, owner, detail),
+        onEvent: (event) => this.wsHub.broadcastUI({ type: "memory_event", event }),
+        usageSink: createMemoryUsageSink(baseDir),
+      });
     applyRuntimeEnvironment(this.config.server.proxy);
     process.env.YAAT_ACP_PERMISSIONS = this.config.pi.acp?.permissions ?? "yolo";
     if (this.config.pi.acp?.exclude_builtin_skills !== undefined) {
@@ -267,6 +280,7 @@ export class Server {
         }),
     );
     this.workspaceHub = new WorkspaceHub({
+      onUserSubmission: this.memory?.capture,
       baseDir,
       uploadsDir: this.uploadsDir,
       registry: this.registry,
@@ -301,7 +315,23 @@ export class Server {
       },
       cancelPiCompression: (id) => this.apfsCompressor.cancel(id),
     });
-    this.projects = new ProjectManager(baseDir, this.workspaceHub.projectHost());
+    const supportsRecall = (workspace: Workspace, agentId: string) =>
+      !workspace.aside && !workspace.projectLink?.isolated && workspace.agents.has(agentId);
+    const projectHost = this.workspaceHub.projectHost();
+    const memory = this.memory;
+    if (memory)
+      projectHost.memoryFor = (workspace, agentId) =>
+        supportsRecall(workspace, agentId)
+          ? memory.recall.tools(
+              workspace.id,
+              agentId,
+              workspace.projectLink?.projectId,
+              () =>
+                supportsRecall(workspace, agentId) && !workspace.isArchived && this.dispatchAllowed,
+              () => workspace.memoryQuery(agentId),
+            )
+          : undefined;
+    this.projects = new ProjectManager(baseDir, projectHost);
     this.asideHub = new AsideHub({
       hydrateAsideQuote: (quote, target) => this.workspaceHub.hydrateAsideQuote(quote, target),
       baseDir,
@@ -404,7 +434,7 @@ export class Server {
       cwdOf: (id) => this.registry.root(id)?.cwd,
       prBaseOf: (id) => this.registry.root(id)?.pr?.base,
       projectOf: (id) => this.projects.paths(id),
-      projectActivity: (id, target) => this.projects.activity(id, target),
+      projects: this.projects,
       notesOf: (id) => {
         const project = this.registry.root(id)?.projectLink?.projectId;
         return project && this.projects.paths(project)?.notesDir;
@@ -423,16 +453,31 @@ export class Server {
       browserBridge: this.browserBridge,
       telemetry: this.telemetry,
       push: this.push,
-      contextWindowsOf: (id) => {
-        const info = this.registry.root(id)?.getInfo(false);
-        if (!info) return undefined;
-        const windows: Record<string, number> = {};
-        for (const agent of info.agents) {
-          if (agent.context?.window && agent.context.window > 0) {
-            windows[agent.id] = agent.context.window;
-          }
-        }
-        return windows;
+      memory: {
+        baseDir,
+        memory: this.memory,
+        workspaceSummaryOf: (id) => {
+          const ws = this.registry.any(id);
+          if (!ws) return null;
+          const state = ws.getState();
+          const info = ws.getInfo(false);
+          const ctxByAgent = new Map(info.agents.map((a) => [a.id, a.context]));
+          return {
+            id: state.id,
+            name: state.name,
+            archived: ws.isArchived,
+            defaultAgentId: state.agents[0]?.id,
+            projectScope: ws.projectLink?.projectId,
+            agents: state.agents.map((agentState) => ({
+              state: agentState,
+              liveContext: ctxByAgent.get(agentState.id),
+              recallSupported: supportsRecall(ws, agentState.id),
+              stateful:
+                agentState.session.config.backend === "codex" ||
+                providerCapabilities(agentState.session.config.model?.split("/")[0]).stateful,
+            })),
+          };
+        },
       },
       onSettingsUpdated: () => this.applySettingsUpdate(),
       previews: new Previews(repoDir),
@@ -553,7 +598,7 @@ export class Server {
       await once(this.httpServer, "listening");
       const bound = (this.httpServer.address() as AddressInfo).port;
       if (sharedPort && !this.runGate.isClosed) await this.startBridge();
-      console.log(`Agent Team server listening on http://${this.listenHost}:${bound}`);
+      console.log(`Yet another Agent Team server listening on http://${this.listenHost}:${bound}`);
       return bound;
     });
     this.controlReady = this.listening.then(() => this.deploy?.listen());
@@ -726,6 +771,7 @@ export class Server {
     try {
       const next = loadConfig(this.baseDir);
       // Service-level environment is fixed for file-watched reloads.
+      next.memory = this.config.memory;
       next.browser = this.config.browser;
       next.preview = this.config.preview;
       if (updateProxy) {
@@ -976,6 +1022,7 @@ export class Server {
     this.catalog.close();
     this.projects.recovery.close();
     this.telemetry.close();
+    await this.memory?.close();
     await this.quotaService.close();
     const retiring = this.deploy?.close();
     if (retiring) await retiring;

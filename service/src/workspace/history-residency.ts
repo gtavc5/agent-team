@@ -13,16 +13,20 @@ import {
   saveWorkspace,
 } from "./state";
 import { normalizeEvents } from "./stream-projection";
-import type { Message } from "./types";
+import type { AgentEntry, Message } from "./types";
 import type { Workspace } from "./workspace";
 
+// Live Pi foreground children are process-local and never written to asyncTasks.
+function activeTasks(entry: AgentEntry) {
+  const { session } = entry;
+  return new Set([
+    ...(session.getState().asyncTasks ?? []).map((task) => task.taskId),
+    ...(session.backgroundTaskList ?? []).map((task) => task.id),
+  ]);
+}
+
 function activeTasksForWorkspace(ws: Workspace): Map<string, ReadonlySet<string>> {
-  return new Map(
-    [...ws.agents].map(([id, entry]) => [
-      id,
-      new Set(entry.session.getState().asyncTasks?.map((task) => task.taskId)),
-    ]),
-  );
+  return new Map([...ws.agents].map(([id, entry]) => [id, activeTasks(entry)]));
 }
 
 function pinnedReplyIds(ws: Workspace): Set<string> {
@@ -139,9 +143,7 @@ export class HistoryResidency {
       if (!full) return undefined;
       if (full.events) {
         const entry = full.agentId ? ws.agents.get(full.agentId) : undefined;
-        const active = entry
-          ? new Set(entry.session.getState().asyncTasks?.map((task) => task.taskId))
-          : undefined;
+        const active = entry ? activeTasks(entry) : undefined;
         normalizeEvents(full.events, active);
       }
       return full;

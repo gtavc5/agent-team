@@ -1446,6 +1446,7 @@ export class ClientStore {
                 ...(events && { events }),
                 ...(context !== undefined && { context }),
                 ...(outputSpeed !== undefined && { outputSpeed }),
+                ...(msg.memory && { memory: msg.memory }),
                 ...(effort && { effort }),
                 ...(thinking && { thinking }),
                 ...("discussion" in msg && msg.discussion

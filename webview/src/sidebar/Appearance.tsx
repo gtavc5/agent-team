@@ -88,7 +88,12 @@ function LocalWallpaper() {
   const input = useRef<HTMLInputElement>(null);
   const [dragging, setDragging] = useState(false);
   const [pending, setPending] = useState<"read" | "choose" | "clear" | null>("read");
-  const [error, setError] = useState("");
+  const [error, setError] = useState<
+    | "wallpaperStorageUnavailable"
+    | "wallpaperReadError"
+    | "wallpaperSaveError"
+    | "wallpaperClearError"
+  >();
 
   useEffect(() => {
     let current = true;
@@ -100,7 +105,7 @@ function LocalWallpaper() {
       },
       () => {
         if (!current) return;
-        setError("Wallpaper storage unavailable.");
+        setError("wallpaperStorageUnavailable");
         setPending(null);
       },
     );
@@ -124,7 +129,7 @@ function LocalWallpaper() {
   async function change(file: File | null) {
     if (pending) return;
     setPending(file ? "choose" : "clear");
-    setError("");
+    setError(undefined);
     let failure: "wallpaperReadError" | "wallpaperSaveError" | "wallpaperClearError" =
       "wallpaperReadError";
     try {
@@ -282,7 +287,7 @@ function LocalWallpaper() {
       </div>
       {(pending === "read" || error) && (
         <span className="appearance-status" role="status">
-          {pending === "read" ? tr("loadingWallpaper") : error}
+          {tr(error ?? "loadingWallpaper")}
         </span>
       )}
     </>

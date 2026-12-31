@@ -40,7 +40,6 @@ import { MessageBoundary, MessageItem } from "../chat/messages";
 import { SubagentTraceContext } from "../chat/subagentTrace";
 import { TranscriptChoiceScope, type TranscriptChoices } from "../chat/transcriptChoices";
 import { ChatComposer } from "../composer/ChatComposer";
-import { ScheduleDialog } from "../composer/ScheduleDialog";
 import { formatScheduleTime } from "../composer/scheduleTime";
 import { mainDraftTarget, type QuotedComposerMessage } from "../composer/draftStore";
 import { useComposerDraftController } from "../composer/useComposerDraft";
@@ -56,9 +55,8 @@ import type { AgentsPanelActions } from "../panels/AgentsPanel";
 import { fileRoots } from "../panels/fileRoots";
 import type { FilesPanel } from "../panels/FilesPanel";
 import * as filesPanelLoader from "../panels/loadFilesPanel";
-import * as sessionContextLoader from "../panels/loadSessionContext";
 import * as settingsPanelLoader from "../panels/loadSettingsPanel";
-import { clearSessionContextForWorkspace } from "../panels/session-context/snapshotCache";
+import { loadMemoryPanel } from "../memory/loadMemoryPanel";
 import { Rail } from "../panels/Rail";
 import { PanelSpinner, SidePanel } from "../panels/SidePanel";
 import { scopeSessions, scopeSummary, stateSummary } from "../workspace/agents";
@@ -70,6 +68,9 @@ const LazyVerificationPanel = lazy(() =>
 );
 const LazyRawTextPanel = lazy(() =>
   import("../panels/RawTextPanel").then((m) => ({ default: m.RawTextPanel })),
+);
+const LazyScheduleDialog = lazy(() =>
+  import("../composer/ScheduleDialog").then((m) => ({ default: m.ScheduleDialog })),
 );
 import {
   shallowEqual,
@@ -245,10 +246,9 @@ function sameAgentsPanelSessions(a: Workspace[], b: Workspace[]): boolean {
           w.pendingDecision === other.pendingDecision &&
           w.needsReview === other.needsReview &&
           w.pendingLeadReview === other.pendingLeadReview &&
-          w.reviewStatus?.state === other.reviewStatus?.state &&
-          w.reviewStatus?.round === other.reviewStatus?.round &&
-          w.reviewStatus?.maxRounds === other.reviewStatus?.maxRounds &&
-          w.reviewStatus?.reviewerName === other.reviewStatus?.reviewerName &&
+          w.reviewAssignments === other.reviewAssignments &&
+          w.pendingReviewItems === other.pendingReviewItems &&
+          w.reviewStatus === other.reviewStatus &&
           w.lastMessageAt === other.lastMessageAt &&
           w.createdAt === other.createdAt &&
           (w.agents === other.agents ||
@@ -268,6 +268,27 @@ function agentsPanelSessions(
   const active = workspaces.find((w) => w.id === workspaceId);
   const overview = active?.projectLink?.role === "lead";
   return scopeSessions(active, workspaces, overview ? project : undefined);
+}
+
+const loadPerformanceNotice = () => import("./PerformanceNotice");
+function subscribeWallpaper(sync: () => void) {
+  const observer = new MutationObserver(sync);
+  observer.observe(document.body, { attributeFilter: ["data-wallpaper"] });
+  return () => observer.disconnect();
+}
+
+function WallpaperMonitor({ scroller }: { scroller: RefObject<HTMLDivElement | null> }) {
+  const enabled = useSyncExternalStore(subscribeWallpaper, () =>
+    document.body.hasAttribute("data-wallpaper"),
+  );
+  return enabled ? (
+    <LazyOverlay
+      loader={loadPerformanceNotice}
+      properties={{ scroller }}
+      loading={null}
+      error={() => null}
+    />
+  ) : null;
 }
 
 const loadAgentsPanel = () =>
@@ -493,6 +514,7 @@ function SettingsPanelHost({ onSaved }: { onSaved: (message: string) => void }) 
 
 function ToolSidePanel({
   openPanel,
+  memoryAgentId,
   workspace,
   project,
   connected,
@@ -504,6 +526,7 @@ function ToolSidePanel({
   chrome,
 }: {
   openPanel: "files" | "changes" | "stats";
+  memoryAgentId?: string;
   workspace: Workspace;
   project: Project | undefined;
   connected: boolean;
@@ -535,11 +558,7 @@ function ToolSidePanel({
     [workspace.id],
   );
   const title =
-    openPanel === "files"
-      ? tr("files")
-      : openPanel === "changes"
-        ? tr("changes")
-        : tr("sessionContext");
+    openPanel === "files" ? tr("files") : openPanel === "changes" ? tr("changes") : tr("memory");
   const subtitle = openPanel === "files" ? (project?.name ?? workspace.name) : workspace.name;
   const actions =
     openPanel === "stats" ? (
@@ -568,7 +587,7 @@ function ToolSidePanel({
         />
       </button>
     ) : undefined;
-  // Share one SidePanel shell across Files, Changes, and Session context so tab switches
+  // Share one SidePanel shell across Files, Changes, and Memory so tab switches
   // never stack exitPanel's vertical drop under @starting-style's horizontal slide.
   return (
     <SidePanel title={title} subtitle={subtitle} {...chrome} actions={actions} focusKey={openPanel}>
@@ -598,23 +617,24 @@ function ToolSidePanel({
       {openPanel === "stats" && (
         <LazyOverlay
           key={workspace.id}
-          loader={sessionContextLoader.loadSessionContext}
+          loader={loadMemoryPanel}
           properties={{
             workspaceId: workspace.id,
             connected,
             agents: workspace.agents,
             maximized: chrome.maximized,
+            initialAgentId: memoryAgentId,
             refreshToken: currentContext.refreshToken,
             onLoadingChange: setContextLoading,
           }}
           loading={
             <div className="bp-empty">
-              <p role="status">{tr("loadingSessionContext")}</p>
+              <p role="status">{tr("loadingMemory")}</p>
             </div>
           }
           error={(retry) => (
             <div className="bp-empty">
-              <p role="alert">{tr("sessionContextLoadFailed")}</p>
+              <p role="alert">{tr("memoryLoadFailed")}</p>
               <button type="button" className="panel-btn" onClick={retry}>
                 {tr("retry")}
               </button>
@@ -937,7 +957,18 @@ export const WorkspaceView = memo(function WorkspaceView({
     textareaRef,
     hasComposer: !!activeWs,
     sealed: projectSealed,
-    sendMessage: (id, content, target, images, quote, source, discussionRounds, files) => {
+    sendMessage: (
+      id,
+      content,
+      target,
+      images,
+      quote,
+      source,
+      discussionRounds,
+      files,
+      _,
+      authoredStart,
+    ) => {
       if (activeWsRef.current?.id === id) {
         if (activeWsRef.current.hasNewer) jumpToLatest();
         else cancelPendingJump();
@@ -952,6 +983,7 @@ export const WorkspaceView = memo(function WorkspaceView({
         discussionRounds,
         files,
         onSubmit(id),
+        authoredStart,
       );
     },
     sendAside: client.sendAside,
@@ -1246,6 +1278,7 @@ export const WorkspaceView = memo(function WorkspaceView({
     openRawView,
     closeRawView,
     openContext,
+    memoryAgentId,
     hidePanel,
     hidePanelOnPhone,
     panelStyle,
@@ -1324,10 +1357,7 @@ export const WorkspaceView = memo(function WorkspaceView({
         closeAgents();
         openAddAgent(id);
       },
-      onClearContext: (id, agentId) => {
-        clearSessionContextForWorkspace(id, agentId);
-        client.clearContext(id, agentId);
-      },
+      onClearContext: client.clearContext,
       onRemoveAgent: client.removeAgent,
       onSetDefaultAgent: client.setDefaultAgent,
       // Through the chat, so the switch shows where it happened.
@@ -1472,7 +1502,7 @@ export const WorkspaceView = memo(function WorkspaceView({
                   >
                     <span className="agents-chip-avatars">
                       {activeWs.agents.slice(0, 3).map((a) => (
-                        <AgentAvatar key={a.id} agent={a} size={20} />
+                        <AgentAvatar key={a.id} agent={a} size={24} />
                       ))}
                     </span>
                     <span
@@ -1584,6 +1614,7 @@ export const WorkspaceView = memo(function WorkspaceView({
                     columnRef={chatColumnRef}
                     laneRef={chatLaneRef}
                   />
+                  <WallpaperMonitor scroller={messagesContainerRef} />
                   <div
                     className="messages"
                     data-transcript-scroller
@@ -1919,6 +1950,7 @@ export const WorkspaceView = memo(function WorkspaceView({
                 openPanel === "changes" ||
                 openPanel === "stats") && (
                 <ToolSidePanel
+                  memoryAgentId={memoryAgentId}
                   openPanel={openPanel}
                   workspace={activeWs}
                   project={activeProject}
@@ -1978,30 +2010,33 @@ export const WorkspaceView = memo(function WorkspaceView({
       {activeWs && <Rail className="side-rail" items={railItems} />}
 
       {scheduleDialog && activeWs?.id === scheduleDialog.workspaceId && scheduleAvailable && (
-        <ScheduleDialog
-          agents={activeWs.agents}
-          defaultAgentId={scheduleDialog.agentId}
-          initialText={scheduleDialog.initialText}
-          connected={connected}
-          onClose={() =>
-            setScheduleDialog((current) => (current === scheduleDialog ? null : current))
-          }
-          onCreate={async (text, runAt, agentId) => {
-            const result = await client.createSchedule(activeWs.id, text, runAt, agentId);
-            if (result.kind === "created") {
-              if (scheduleDialog.sourceDraft !== undefined) {
-                draftStore.clearTextIfMatches(
-                  scheduleDialog.workspaceId,
-                  scheduleDialog.sourceDraft,
-                );
-              }
-              setNotice({
-                title: tr("messageScheduledFor", { time: formatScheduleTime(result.runAt) }),
-              });
+        <Suspense fallback={null}>
+          <LazyScheduleDialog
+            agents={activeWs.agents}
+            defaultAgentId={scheduleDialog.agentId}
+            initialText={scheduleDialog.initialText}
+            connected={connected}
+            onClose={() =>
+              setScheduleDialog((current) => (current === scheduleDialog ? null : current))
             }
-            return result;
-          }}
-        />
+            onCreate={async (text, runAt, agentId) => {
+              const result = await client.createSchedule(activeWs.id, text, runAt, agentId);
+              if (result.kind === "created") {
+                if (scheduleDialog.sourceDraft !== undefined) {
+                  draftStore.clearTextIfMatches(
+                    scheduleDialog.workspaceId,
+                    scheduleDialog.sourceDraft,
+                  );
+                }
+                setNotice({
+                  tone: "success",
+                  title: tr("messageScheduledFor", { time: formatScheduleTime(result.runAt) }),
+                });
+              }
+              return result;
+            }}
+          />
+        </Suspense>
       )}
     </>
   );

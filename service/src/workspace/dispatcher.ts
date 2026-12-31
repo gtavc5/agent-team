@@ -94,6 +94,7 @@ type ManualInput = Pick<
   "images" | "files" | "forwardRef" | "quote" | "aside" | "clientRequestId"
 > & {
   attachmentIds?: string[];
+  authored?: { text: string; timeZone: string };
 };
 
 interface DispatchWorkspace {
@@ -135,6 +136,11 @@ interface DispatchPort {
   replaceSteeredReply(entry: AgentEntry, msg: Message): void;
   stopRoomTurn(entry: AgentEntry): void;
   recordAdmission(msg: Message): void;
+  recordSubmission(
+    msg: Message,
+    submission: NonNullable<Message["pendingSubmission"]>,
+    first: boolean,
+  ): void;
 }
 
 export function makeUserMessage(
@@ -567,13 +573,32 @@ export class WorkspaceDispatcher {
     return dropped;
   }
 
+  private attachSubmission(msg: Message, authored: ManualInput["authored"]): void {
+    if (
+      this.cb?.onUserSubmission &&
+      authored?.text &&
+      !this.workspace.aside &&
+      !this.workspace.projectLink?.isolated
+    )
+      msg.pendingSubmission = { ...authored, projectId: this.workspace.projectLink?.projectId };
+  }
+
   // A busy agent queues manual input, behind a pending retry but ahead of an
   // automatic carry-on. A paired outage continuation has its own priority.
   startManual(
     agent: AgentEntry,
     content: string,
     prompt: string,
-    { images, files, forwardRef, quote, aside, attachmentIds, clientRequestId }: ManualInput,
+    {
+      images,
+      files,
+      forwardRef,
+      quote,
+      aside,
+      attachmentIds,
+      clientRequestId,
+      authored,
+    }: ManualInput,
     allowPair: boolean,
     onAccepted?: () => void,
   ): Promise<void> | undefined {
@@ -596,6 +621,7 @@ export class WorkspaceDispatcher {
     });
     if (allowPair && !admission?.panelContext && this.workspace.agents.size > 1)
       msg.roomRecipients = [agent.info.id];
+    if (!aside) this.attachSubmission(msg, authored);
     this.enqueueManualInput(
       msg,
       agent.info.id,
@@ -630,7 +656,7 @@ export class WorkspaceDispatcher {
 
   async admitRoom(
     content: string,
-    fields: Omit<ManualInput, "attachmentIds">,
+    { authored, ...fields }: Omit<ManualInput, "attachmentIds">,
     deliveries: Array<{ agent: AgentEntry; text: string; attachmentIds?: string[] }>,
     rounds: DiscussionRounds,
     proposal: string,
@@ -650,6 +676,7 @@ export class WorkspaceDispatcher {
         roomParent: parent.id,
         roomThrough: through,
       });
+      this.attachSubmission(slot, authored);
       this.queue.admit(slot, agent.info.id, { inputId, text, attachmentIds }, "queued");
       return slot;
     });
@@ -1576,9 +1603,14 @@ export class WorkspaceDispatcher {
     this.forgetSteeringContext(msg);
     this.workspace.touch([msg.id]);
     const link = this.workspace.projectLink;
+    // @all delivery slots disappear when the room drains. Record the first
+    // confirmed delivery on the visible input so review gets one correction.
+    const visibleInput = parent ?? msg;
     if (
       status === "done" &&
       msg.queuedFor &&
+      !msg.roomAutomatic &&
+      !parent?.workerInput &&
       link?.role === "worker" &&
       !link.unreported &&
       !this.workspace.aside &&
@@ -1598,12 +1630,14 @@ export class WorkspaceDispatcher {
         !scope.workerInput?.finished &&
         !scope.assignment?.stopped &&
         (!msg.from || scope.from);
-      msg.workerInput = {
+      visibleInput.workerInput = {
         agentId: msg.queuedFor,
         order: (latest?.order ?? 0) + 1,
-        scopeId: !msg.assignment && inherit ? scope.id : msg.id,
+        scopeId: !visibleInput.assignment && inherit ? scope.id : visibleInput.id,
       };
     }
+    const submission = msg.pendingSubmission;
+    const firstDelivery = !parent?.roomSequence;
     const { quote, reportId } = this.queue.settle(msg, status);
     if (msg.roomAutomatic) {
       this.automaticInputs.delete(msg.id);
@@ -1615,6 +1649,7 @@ export class WorkspaceDispatcher {
     if (status === "done" && visible?.roomRecipients && !visible.roomSequence)
       visible.roomSequence = ++this.roomClock;
     this.cb?.onSaveNow?.();
+    if (status === "done" && submission) this.port.recordSubmission(msg, submission, firstDelivery);
     if (msg.assignment) this.cb?.onAssignmentSettled?.(this.workspace.id);
     if (msg.triggerId && this.cb?.schedules)
       mirrorScheduleRow(this.cb.schedules, this.workspace.id, msg);

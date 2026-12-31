@@ -44,6 +44,52 @@ export function registerContinuity(
   });
 }
 
+// Native session identity is only known after ACP acquires its final binding.
+// A preflight or compaction projection must not consume a delivery.
+export interface AcpMemory {
+  plan(
+    epoch: `acp:${string}`,
+    signal?: AbortSignal,
+  ): Promise<
+    | {
+        traceId: string;
+        prefix: string;
+        tail: string;
+        invalidations?: { id: string; text: string }[];
+      }
+    | undefined
+  >;
+  delivered(receipt: {
+    epoch: `acp:${string}`;
+    traceId: string;
+    injected: boolean;
+    invalidationsOnly?: string[];
+    stablePrefixBytes: number | null;
+    cacheRead: number | null;
+    uncachedInput: number | null;
+  }): Promise<void>;
+  searchResult(callId: string): string | undefined;
+}
+
+const memoryChannel = "yaat:acp-memory";
+type MemoryRequest = { id: string; memory?: AcpMemory };
+export function registerAcpMemory(
+  pi: ExtensionAPI,
+  id: string,
+  owner: () => AcpMemory | undefined,
+) {
+  return pi.events.on(memoryChannel, (data) => {
+    const request = data as MemoryRequest;
+    if (request.id === id) request.memory = owner();
+  });
+}
+
+export function acpMemory(pi: ExtensionAPI, id: string) {
+  const request: MemoryRequest = { id };
+  pi.events.emit(memoryChannel, request);
+  return request.memory;
+}
+
 export const bodyDigest = (text: string) => createHash("sha256").update(text, "utf8").digest("hex");
 
 export function summaryGuidance(pi: ExtensionAPI) {

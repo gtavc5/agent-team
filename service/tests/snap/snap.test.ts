@@ -36,7 +36,9 @@ for (const backend of ["codex", "pi"] as Backend[]) {
         const file = recordingPath(backend, name);
         if (!fs.existsSync(file)) {
           throw new Error(
-            `${backend}/${name} has no recording; run: npm run capture -- ${backend} ${name}`,
+            backend === "pi"
+              ? `Missing ${file}. Restore the recording or see service/tests/snap/PI-CAPTURE.md for available captures.`
+              : `Missing ${file}. Run npm run capture -- codex ${name}`,
           );
         }
         const rec = readRecording(file);

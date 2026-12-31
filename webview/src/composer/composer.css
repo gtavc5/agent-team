@@ -855,7 +855,7 @@
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  height: 34px;
+  height: var(--composer-control);
   max-width: 150px;
   padding: 0 8px;
   border: 1px solid var(--border);
@@ -1020,8 +1020,14 @@
 
 @media (max-width: 768px), (max-height: 500px) {
   .input-row .target-select-btn {
-    min-width: 40px;
-    min-height: 40px;
+    min-width: var(--composer-control);
+    min-height: var(--composer-control);
+    position: relative;
+    &::after {
+      content: "";
+      position: absolute;
+      inset: -4px 0;
+    }
   }
 }
 
@@ -1116,7 +1122,7 @@
       inset-inline: -10px;
     }
   }
-  .input-row:has(.recipient-chip) {
+  .input-row:has(:is(.recipient-chip, .target-select)) {
     column-gap: 4px;
     & .chat-input {
       padding-inline: 2px;
@@ -1125,7 +1131,7 @@
   .recipient-chip.ghost {
     border-color: var(--accent-action-text);
   }
-  .input-row:has(.recipient-chip):has(.composer-schedule) {
+  .input-row:has(:is(.recipient-chip, .target-select)):has(.composer-schedule) {
     flex-wrap: nowrap;
     & .composer-schedule {
       order: 0;
@@ -1157,8 +1163,8 @@
   border: 1px solid var(--island-border);
   border-radius: var(--composer-radius);
   box-shadow: var(--island-shadow);
+  /* The lane already blurs the wallpaper underneath this inset surface. */
   background: var(--island-strong);
-  backdrop-filter: var(--glass-filter);
   transition:
     border-color var(--motion-fast) var(--ease-out),
     box-shadow var(--motion-fast) var(--ease-out);

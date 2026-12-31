@@ -9,9 +9,9 @@ import { closeLoopback, listenOnLoopback } from "./http-test-scenarios";
 export async function proxyFixture(
   handler:
     TlsServer | ((req: http.IncomingMessage, res: http.ServerResponse) => void | Promise<void>),
-  opts: Partial<CcpaProxyOptions> = {},
+  opts: Partial<Omit<CcpaProxyOptions, "baseDir">> = {},
 ) {
-  const baseDir = opts.baseDir ?? testDirectory("ccpa-proxy-");
+  const baseDir = testDirectory("ccpa-proxy-");
   const origin =
     typeof handler === "function"
       ? http.createServer((req, res) => {

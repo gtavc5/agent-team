@@ -1,5 +1,3 @@
-import { vi } from "vitest";
-import * as path from "node:path";
 import type { Workspace } from "../../../src/workspace/workspace";
 import type { FakeSession } from "../fakes";
 import { setupProjects } from "../projectHarness";
@@ -13,7 +11,6 @@ export function setupLeadProject(name: string) {
     ...harness,
     project,
     lead,
-    projectDir: path.join(harness.base, "projects", project.id),
     leadTool: (tool: string, args?: Record<string, unknown>) => harness.call(lead, tool, args),
   };
 }
@@ -31,15 +28,4 @@ export function endSessionTurn(session: FakeSession, result: { interrupted?: tru
 export function failSessionTurn(session: FakeSession, content: string) {
   session.isRunning = false;
   session.emit("event", { kind: "error", content });
-}
-
-export async function withProjectWatchClock(run: () => Promise<void>) {
-  vi.useFakeTimers({
-    toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"],
-  });
-  try {
-    await run();
-  } finally {
-    vi.useRealTimers();
-  }
 }

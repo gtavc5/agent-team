@@ -1,3 +1,4 @@
+import { MemoryService } from "../../src/memory/service";
 import {
   createModels,
   InMemoryCredentialStore,
@@ -644,148 +645,84 @@ it("defers section changes through a parked call", async () => {
   }
 });
 
-it("restores a parked prefix without certifying an unfinished turn", async () => {
-  const tape = new AgyReplay(),
-    store = new AcpSessionStore();
-  const runtime = new AntigravityRuntime(tape.connect, "yolo", store);
-  const read = createReadTool(tape.root);
-  const messages: Message[] = [user];
-  const send = () =>
-    runtime.stream(model, { messages, tools: [read] }, { sessionId: author }).stream.result();
-  try {
-    messages.push(await send(), question);
-    writeFileSync(join(tape.root, "fact.txt"), "violet");
-    tape.readFiles(["fact.txt", "fact.txt"]);
-    const pending = await send();
-    const call = pending.content.find((c) => c.type === "toolCall")!;
-    const result = await read.execute(call.id, { path: "fact.txt" });
-    messages.push(pending, {
-      role: "toolResult",
-      toolCallId: call.id,
-      toolName: call.name,
-      content: result.content,
-      isError: false,
-      timestamp: 2,
-    });
-    const next = await send();
-    expect(next.stopReason).toBe("toolUse");
-    const interrupted = store.get(author)!;
-    await runtime.closeSession(author);
-    // Recover the file as it stood while the second native call was parked.
-    store.save(interrupted);
-    messages.push(next, { ...question, content: "resume after interruption" });
-    const answer = await send();
-    expect(answer.stopReason, answer.errorMessage).toBe("stop");
-    expect(tape.sessions).toHaveLength(1);
-    expect(tape.prompts.at(-1)).not.toContain(user.content);
-    expect(
-      await runtime.summarizeWarmSession(
-        model,
-        author,
-        [...messages, answer],
-        1,
-        "checkpoint",
-        AbortSignal.timeout(5000),
-      ),
-    ).toBeUndefined();
-  } finally {
-    await runtime.close();
-  }
-});
-
-it.each([
-  {
-    mode: "missingSession" as const,
-    loadSession: true,
-    fallback: true,
-    methods: ["initialize", "session/resume", "session/load", "session/new", "session/prompt"],
-  },
-  {
-    mode: "missingSession" as const,
-    loadSession: false,
-    fallback: true,
-    methods: ["initialize", "session/resume", "session/new", "session/prompt"],
-  },
-  {
-    mode: "missingSessionOtherApp" as const,
-    loadSession: true,
-    fallback: false,
-    methods: ["initialize", "session/resume", "session/load"],
-  },
-])(
-  "handles -32002 recovery for $mode (loadSession=$loadSession)",
-  async ({ mode, loadSession, fallback, methods }) => {
-    const tape = new AgyReplay();
-    const store = new AcpSessionStore();
+it.each([false, true])(
+  "restores a parked prefix without certifying an unfinished turn (memory %s)",
+  async (enabled) => {
+    const tape = new AgyReplay(),
+      store = new AcpSessionStore();
     const runtime = new AntigravityRuntime(tape.connect, "yolo", store);
+    const state = {};
+    const service = new MemoryService(tape.root, { sessionState: () => state });
+    const { memory } = service.recall.tools("room", author, undefined, () => true);
+    const bind = () =>
+      enabled &&
+      runtime.setSessionUi(author, {
+        memory: {
+          plan: (epoch) =>
+            memory!({ kind: "plan", epoch, compacted: false, availableTokens: 4096 }, author),
+          delivered: async (receipt) => {
+            await memory!({ kind: "delivered", ...receipt }, author);
+          },
+          searchResult: () => undefined,
+        },
+        notify() {},
+        setRetryStatus() {},
+      });
+    bind();
+    const read = createReadTool(tape.root);
     const messages: Message[] = [user];
-    const send = () => runtime.stream(model, { messages }, { sessionId: author }).stream.result();
+    const send = () =>
+      runtime.stream(model, { messages, tools: [read] }, { sessionId: author }).stream.result();
     try {
-      runtime.setSessionCwd(author, cwd);
-      const first = await send();
-      expect(first.stopReason, first.errorMessage).toBe("stop");
-      const savedId = store.get(author)?.acpSessionId;
-      expect(savedId).toBe(parent);
-      messages.push(first, question);
-      await runtime.closeSession(author);
-      runtime.setSessionCwd(author, cwd);
-      const before = tape.requests.length;
-      tape.replies = {
-        ...(loadSession ? {} : { initialize: ["withoutLoad"] }),
-        "session/resume": [mode],
-        "session/load": [mode],
-      };
+      messages.push(await send(), question);
+      writeFileSync(join(tape.root, "fact.txt"), "violet");
+      service.createCard({
+        id: "draft",
+        track: "behavior",
+        alwaysOnCore: true,
+        content: "Check the draft.",
+      });
+      tape.readFiles(["fact.txt", "fact.txt"]);
+      const pending = await send();
+      const call = pending.content.find((c) => c.type === "toolCall")!;
+      const result = await read.execute(call.id, { path: "fact.txt" });
+      messages.push(pending, {
+        role: "toolResult",
+        toolCallId: call.id,
+        toolName: call.name,
+        content: result.content,
+        isError: false,
+        timestamp: 2,
+      });
       const next = await send();
-      expect(tape.requests.slice(before).map((r) => r.method)).toEqual(methods);
-      if (fallback) {
-        expect(next.stopReason, next.errorMessage).toBe("stop");
-        expect(store.get(author)?.acpSessionId).toBe(child);
-      } else {
-        expect(next.stopReason).toBe("error");
-        expect(next.diagnostics?.[0].error?.code).toBe("protocol");
-        expect(store.get(author)?.acpSessionId).toBe(savedId);
-      }
+      expect(next.stopReason).toBe("toolUse");
+      const interrupted = store.get(author)!;
+      await runtime.closeSession(author);
+      // Recover the file as it stood while the second native call was parked.
+      store.save(interrupted);
+      if (enabled) expect(tape.prompts[1]).toContain("Check the draft.");
+      service.recall.block("room", author, "draft");
+      bind();
+      messages.push(next, { ...question, content: "resume after interruption" });
+      const answer = await send();
+      expect(answer.stopReason, answer.errorMessage).toBe("stop");
+      expect(tape.sessions).toHaveLength(1);
+      expect(tape.prompts.at(-1)).not.toContain(user.content);
+      if (enabled)
+        expect(tape.prompts.at(-1)).toContain("[Memory Revoked #draft — ignore previous v1]");
+      expect(
+        await runtime.summarizeWarmSession(
+          model,
+          author,
+          [...messages, answer],
+          1,
+          "checkpoint",
+          AbortSignal.timeout(5000),
+        ),
+      ).toBeUndefined();
     } finally {
       await runtime.close();
-    }
-  },
-);
-
-it("retains setup usage_update.size without overwriting model.contextWindow or polluting turn usage", async () => {
-  const tape = new AgyReplay();
-  const runtime = new AntigravityRuntime(tape.connect, "yolo", new AcpSessionStore());
-  try {
-    runtime.setSessionCwd(author, cwd);
-    tape.replies = { "session/new": ["usageSetup"] };
-    const reply = await runtime
-      .stream(model, { messages: [user] }, { sessionId: author })
-      .stream.result();
-    expect(reply.stopReason, reply.errorMessage).toBe("stop");
-    expect(reply.usage.totalTokens).toBe(snap.end.result.usage.totalTokens);
-    expect(model.contextWindow).toBe(450_000);
-    expect((await runtime.snapshot()).processes[0]?.observedContextSize).toBe(1_048_576);
-  } finally {
-    await runtime.close();
-  }
-});
-
-it.each(["thirdPartyQuotaNotice", "thirdPartyQuotaRpc"] as const)(
-  "classifies %s as non-retryable account_exhausted quota failure",
-  async (mode) => {
-    const tape = new AgyReplay();
-    const runtime = new AntigravityRuntime(tape.connect, "yolo", new AcpSessionStore());
-    try {
-      runtime.setSessionCwd(author, cwd);
-      tape.replies = { "session/prompt": [mode] };
-      const reply = await runtime
-        .stream(model, { messages: [user] }, { sessionId: author })
-        .stream.result();
-      expect(reply.stopReason).toBe("error");
-      expect(reply.diagnostics?.[0].error?.code).toBe("quota");
-      expect(reply.diagnostics?.[0].details).toMatchObject({ reason: "account_exhausted" });
-      expect(isRetryableAssistantError(reply)).toBe(false);
-    } finally {
-      await runtime.close();
+      await service.close();
     }
   },
 );

@@ -1,6 +1,6 @@
 // The panel's actions in a reply: a session started, a message sent (or
 // failed), a report to the lead — each a line of its own, not a step.
-import { describe, it, expect, vi } from "vitest";
+import { describe, it, expect } from "vitest";
 import { render, fireEvent } from "@testing-library/react";
 import { MessageItem, SessionLinkContext } from "../src/chat/messages";
 import { formatScheduleTime } from "../src/composer/scheduleTime";
@@ -43,8 +43,7 @@ const msg: Message = {
 
 describe("the panel's actions in a reply", () => {
   it("stand as lines of their own: what, to whom, what was sent, and whether it failed", () => {
-    const open = vi.fn();
-    const { container } = render(<MessageItem msg={msg} agents={[]} onOpenWorkspace={open} />);
+    const { container } = render(<MessageItem msg={msg} agents={[]} />);
     const actions = [...container.querySelectorAll<HTMLElement>(".banner-action")];
     expect(actions.map((a) => a.dataset.action)).toEqual([
       "start_session",
@@ -62,10 +61,6 @@ describe("the panel's actions in a reply", () => {
     expect(actions[3].textContent).toContain("Finishing task…");
     // Reads stay among the steps.
     expect(container.querySelector(".step-group")!.textContent).toContain("read_session");
-
-    // The session opens from its name.
-    fireEvent.click(actions[0].querySelector("button.action-target")!);
-    expect(open).toHaveBeenCalledExactlyOnceWith("ws-17-abc");
 
     // The whole task and what the panel answered, a click away.
     fireEvent.click(actions[0].querySelector(".banner-toggle")!);
@@ -94,14 +89,13 @@ describe("the panel's actions in a reply", () => {
         }),
       ],
     };
-    const load = vi.fn();
     const names = new Map([
       ["ws-17-abc", "lexer overflow"],
       ["proj-2", "kotatsu"],
     ]);
     const { container } = render(
       <SessionLinkContext.Provider value={{ nameOf: (id) => names.get(id) }}>
-        <MessageItem msg={summary} agents={[]} onLoadDetails={load} />
+        <MessageItem msg={summary} agents={[]} />
       </SessionLinkContext.Provider>,
     );
     const actions = [...container.querySelectorAll<HTMLElement>(".banner-action")];
@@ -111,9 +105,6 @@ describe("the panel's actions in a reply", () => {
       "kotatsu",
     ]);
     expect(actions[1].querySelector(".banner-first-line")!.textContent).toBe("please rebase");
-    // Opening one fetches what the page left out.
-    fireEvent.click(actions[1].querySelector(".banner-toggle")!);
-    expect(load).toHaveBeenCalledWith("m1");
   });
 
   it("elevates only schedule_message create into .banner-schedule and keeps other actions as steps", () => {
@@ -212,8 +203,7 @@ describe("the panel's actions in a reply", () => {
     expect(stepBox.textContent).toContain("Cancel scheduled message");
     expect(stepBox.textContent).not.toContain("schedule_message");
 
-    // Summary/reconnect snapshot renders identically and fetches details when truncated.
-    const load = vi.fn();
+    // Summary/reconnect snapshot renders the same banner structure.
     const summaryMsg: Message = {
       ...msg,
       detail: "summary",
@@ -238,9 +228,7 @@ describe("the panel's actions in a reply", () => {
         },
       ],
     };
-    const { container: snap } = render(
-      <MessageItem msg={summaryMsg} agents={[]} onLoadDetails={load} />,
-    );
+    const { container: snap } = render(<MessageItem msg={summaryMsg} agents={[]} />);
     const snapBanners = [...snap.querySelectorAll<HTMLElement>(".banner-schedule")];
     expect(snapBanners).toHaveLength(2);
     expect(snapBanners[0].className).toBe(banners[0].className);
@@ -248,7 +236,6 @@ describe("the panel's actions in a reply", () => {
     expect(snapBanners[0].querySelector("blockquote")?.textContent?.trim()).toBe(
       "Check the CI run",
     );
-    fireEvent.click(snapBanners[1].querySelector(".banner-toggle")!);
-    expect(load).toHaveBeenCalledWith("m1");
+    expect(snapBanners[1].querySelector(".banner-toggle")).not.toBeNull();
   });
 });

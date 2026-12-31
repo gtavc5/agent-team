@@ -96,10 +96,10 @@ describe("Sidebar and groups localization", () => {
     fireEvent.change(select, { target: { value: "en" } });
     act(() => setServerLanguage("zh-CN"));
     expect(select.value).toBe("en");
-    expect(screen.getByTitle("New session")).toBeTruthy();
+    expect(screen.getByTitle("New chat (⌘N)")).toBeTruthy();
     fireEvent.change(select, { target: { value: "" } });
     expect(screen.getByRole("combobox", { name: "显示语言" })).toBe(select);
-    expect(screen.getByTitle("新建会话")).toBeTruthy();
+    expect(screen.getByTitle("新建聊天（⌘N）")).toBeTruthy();
   });
 });
 
@@ -393,7 +393,9 @@ describe("Workspace controls localization", () => {
       </>,
     );
     expect(role.getByText("Lead")).toBeTruthy();
-    expect(role.getByText("隔离").getAttribute("title")).toContain("仅可见自身任务");
+    expect(role.getByRole("img", { name: /隔离会话/ }).getAttribute("title")).toContain(
+      "仅可见自身任务",
+    );
     role.unmount();
 
     const dialogReq: UiDialogRequest = {

@@ -288,20 +288,27 @@ it("renders circular upgraded avatars without clipping or overflow across deskto
     (item) => item.querySelector(".task-name-text .clip")?.textContent === "Group chat",
   )!;
   const stackTrigger = get(".activity-trigger", chatRow);
-  expectCircularAvatar(get(".agent-avatar", stackTrigger), 22);
-  expect(Math.round(box(get(".activity-more", stackTrigger)).height)).toBe(22);
+  const stackAvatars = stackTrigger.querySelectorAll<HTMLElement>(".agent-avatar");
+  expect(stackAvatars).toHaveLength(3);
+  for (const avatar of stackAvatars) expectCircularAvatar(avatar, 16);
   fireEvent.click(stackTrigger);
   await settleAnimations();
-  expectCircularAvatar(get(".activity-popover .activity-agent .agent-avatar"), 30);
+  await button("Show 1 more").click();
+  await expect
+    .poll(() => document.querySelectorAll(".activity-popover .activity-agent .agent-avatar").length)
+    .toBe(4);
+  expectCircularAvatar(get(".activity-popover .activity-agent .agent-avatar"), 24);
   fireEvent.click(stackTrigger);
 
   expectCircularAvatar(get(".needs-trigger .agent-avatar"), 22);
   await button("Needs you").click();
   await settleAnimations();
-  expectCircularAvatar(get(".needs-popover .needs-row .agent-avatar"), 30);
+  expectCircularAvatar(get(".needs-popover .needs-row .agent-avatar"), 26);
   await button("Needs you").click();
 
   await page.getByRole("button", { name: /^Archive/ }).click();
+  await expect.poll(() => get(".archive-tabs")).toBeTruthy();
+  await button(/^All/).click();
   await expect.poll(() => get(".archive-row .agent-avatar")).toBeTruthy();
   await settleAnimations();
   expectCircularAvatar(get(".archive-row .agent-avatar"), 22);

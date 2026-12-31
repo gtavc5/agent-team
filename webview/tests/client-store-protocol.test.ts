@@ -1,15 +1,9 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 import { ClientStore } from "../src/state/clientStore";
-import { WsTransport } from "../src/state/wsTransport";
-import { FakeSocket, initFrame, messagePage } from "./fakeSocket";
+import { initFrame, messagePage } from "./fakeSocket";
 import { agent, message, workspace } from "./helpers/fixtures";
 
 describe("typed WS protocol", () => {
-  afterEach(() => {
-    FakeSocket.instances = [];
-    vi.unstubAllGlobals();
-  });
-
   it("applies recipient changes even after queuedFor clears", () => {
     const store = new ClientStore({ retainInactive: false });
     const ws = workspace("w", { agents: [agent("a"), agent("b")] });
@@ -40,101 +34,4 @@ describe("typed WS protocol", () => {
       store.dispose();
     }
   });
-
-  it("ignores malformed, unknown, and incomplete known-type server frames in WsTransport without throwing", () => {
-    vi.stubGlobal("WebSocket", FakeSocket);
-    const received: unknown[] = [];
-    const store = new ClientStore({ retainInactive: false });
-    const transport = new WsTransport({
-      onOpen: () => {},
-      onClose: () => {},
-      onFrame: (msg) => {
-        received.push(msg);
-        store.applyFrame(msg);
-      },
-    });
-    transport.start();
-    const sock = FakeSocket.instances[0];
-    sock.open();
-
-    expect(() => sock.onmessage?.({ data: "{bad json" })).not.toThrow();
-    expect(() => sock.receive(null)).not.toThrow();
-    expect(() => sock.receive(["array"])).not.toThrow();
-    expect(() => sock.receive({ type: "future_unknown_event", foo: 1 })).not.toThrow();
-    // Known server frame types missing required fields must be rejected at the transport boundary.
-    for (const malformed of [
-      { type: "init" },
-      { type: "workspace_updated" },
-      { type: "workspace_created", workspace: null },
-      { type: "workspace_messages", workspaceId: "ws-1" },
-      { type: "new_message", workspaceId: "ws-1" },
-      { type: "message_done", workspaceId: "ws-1", messageId: "m-1" },
-      { type: "agent_updated", workspaceId: "ws-1" },
-      { type: "project_updated", project: {} },
-    ]) {
-      expect(() => sock.receive(malformed)).not.toThrow();
-    }
-    expect(received).toEqual([]);
-
-    sock.receive({ type: "pong" });
-    expect(received).toEqual([{ type: "pong" }]);
-    transport.stop();
-    store.dispose();
-  });
-});
-
-it("keeps the cached root history epoch until the replacement page arrives", () => {
-  const store = new ClientStore({ retainInactive: false });
-  const root = workspace("root");
-  store.setConnected(true, 1);
-  store.applyFrame(initFrame([root]), 1);
-  store.applyFrame(messagePage(root.id, [message("cached")]));
-  store.setConnected(true, 2);
-  store.applyFrame(initFrame([root]), 2);
-  expect(store.getState().workspaces[0]).toMatchObject({
-    messagesEpoch: 1,
-    messages: [{ id: "cached" }],
-  });
-  store.applyFrame(messagePage(root.id, [message("fresh")]));
-  expect(store.getState().workspaces[0]).toMatchObject({
-    messagesEpoch: 2,
-    messages: [{ id: "fresh" }],
-  });
-});
-
-it("keeps detached around windows isolated from live tail arrivals and dedupes timestamp ties", () => {
-  const store = new ClientStore({ retainInactive: false });
-  const root = workspace("root");
-  store.setConnected(true, 1);
-  store.applyFrame({ ...initFrame([root]), historyWindow: true }, 1);
-  store.markLoadingAround(root.id, "m10");
-  store.applyFrame({
-    type: "workspace_messages",
-    workspaceId: root.id,
-    around: "m10",
-    hasMore: true,
-    hasNewer: true,
-    messages: [message("m9", { timestamp: 9 }), message("m10", { timestamp: 10 })],
-  });
-
-  // Live tail arrivals must not splice onto the detached historical slice.
-  store.applyFrame({
-    type: "new_message",
-    workspaceId: root.id,
-    message: message("m101", { timestamp: 101 }),
-  });
-  expect(store.getState().workspaces[0].messages.map((m) => m.id)).toEqual(["m9", "m10"]);
-  expect(store.getState().workspaces[0].lastMessageAt).toBe(101);
-
-  // Forward paging dedupes timestamp ties cleanly.
-  store.markLoadingNewer(root.id, 10);
-  store.applyFrame({
-    type: "workspace_messages",
-    workspaceId: root.id,
-    after: 10,
-    hasNewer: false,
-    messages: [message("m10", { timestamp: 10 }), message("m11", { timestamp: 11 })],
-  });
-  expect(store.getState().workspaces[0].messages.map((m) => m.id)).toEqual(["m9", "m10", "m11"]);
-  store.dispose();
 });

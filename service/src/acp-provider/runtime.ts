@@ -32,6 +32,7 @@ import {
   unsupportedPermissionMode,
 } from "./acp/permission-policy";
 import type { DeliveredSystem } from "./primitives/delivery";
+import type { AcpMemory } from "./primitives/continuity";
 import { CheckpointReader, instructionsFor } from "./stream/instructions";
 import {
   AcpSessionStore,
@@ -108,6 +109,7 @@ interface Replay {
 }
 
 interface SessionUi {
+  readonly memory?: AcpMemory;
   projection?(messages: Message[], signal?: AbortSignal): Promise<PromptProjectionOptions>;
   notify(message: string, level: "warning" | "error"): void;
   setRetryStatus(status: string | undefined): void;
@@ -160,6 +162,9 @@ interface Binding {
   mode: PermissionMode;
   modeId: string;
   delivered: DeliveredSystem | undefined;
+  privateMemory?: boolean;
+  previousPrompt?: Buffer;
+  confirmMemory?: () => void;
   checkpoints: CheckpointReader;
   modelId: string;
   cursor: ConversationCursor;
@@ -498,7 +503,7 @@ export class AntigravityRuntime {
     model: AntigravityModel,
     modelId: string,
     projected: Message[],
-    signal?: AbortSignal,
+    restoreSignal?: AbortSignal,
   ) {
     const key = `sid:${piSessionId}`;
     const instructions = instructionsFor(projected);
@@ -510,9 +515,10 @@ export class AntigravityRuntime {
     const sessionEpoch = this.sessionEpoch(key);
     this.retainBusyKey(key);
     try {
-      signal?.throwIfAborted();
+      restoreSignal?.throwIfAborted();
       let binding = await this.bindings.get(key)?.catch(() => undefined);
       if (!binding || isConnectionDead(binding.connection)) {
+        if (!restoreSignal) return;
         const saved = !this.discardedSessions.has(piSessionId)
           ? this.sessionStore?.get(piSessionId)
           : undefined;
@@ -534,7 +540,7 @@ export class AntigravityRuntime {
             modelId,
             undefined,
             instructions.tools,
-            signal,
+            restoreSignal,
             { restoreOnly: saved },
           );
         } catch (error) {
@@ -672,6 +678,7 @@ export class AntigravityRuntime {
           !saved ||
           !hasCursor(saved) ||
           saved.trust !== "exact" ||
+          saved.privateMemory ||
           saved.credentialId !== credentialId ||
           !matchesCompletedHistory(saved, history)
         )
@@ -686,6 +693,10 @@ export class AntigravityRuntime {
         this.bindings.get(key) !== this.bindingPromises.get(binding) ||
         binding.checkpoint ||
         binding.credentialId !== credentialId ||
+        // A native summary could copy private recall into the durable Pi
+        // checkpoint (and future Asides). Pay for a cold Pi-only summary
+        // here, while normal requests keep their warm cursor and binding.
+        binding.privateMemory ||
         binding.trust !== "exact" ||
         !samePathOrId(binding.cwd, this.sessionCwds.get(piSessionId) ?? process.cwd()) ||
         binding.mode !== this.permissionMode ||
@@ -724,7 +735,15 @@ export class AntigravityRuntime {
         signal.throwIfAborted();
         this.assertSessionEpoch(key, epoch, sessionEpoch);
         const lowModelId = resolveAcpModelId(model, "low");
-        const hasLow = model.thinkingLevelMap?.low === lowModelId;
+        // Pi's offline catalog can advertise low even when the resumed session
+        // only offers its current effort. Check before changing either selector.
+        const { currentModelId, availableModels } = sessionModels(
+          binding.connection.getSessionState(binding.session.sessionId),
+        );
+        if (currentModelId !== binding.modelId) return;
+        const hasLow =
+          model.thinkingLevelMap?.low === lowModelId &&
+          availableModels.some(({ modelId }) => modelId === lowModelId);
         if (lowModelId !== binding.modelId && hasLow) {
           // A failed split selection can leave the model partially changed. Let
           // the caller retry once on a fresh session rather than trust that state.
@@ -943,10 +962,17 @@ export class AntigravityRuntime {
         const permissionResult = permission
           ? findPermissionResult(context, permission.id)
           : undefined;
-        const results = [...binding.pendingTools.values()].map((pending) => ({
-          pending,
-          message: findToolResult(context, pending.invocation.id, pending.invocation.name),
-        }));
+        const results = [...binding.pendingTools.values()].map((pending) => {
+          const { id, name } = pending.invocation;
+          const message = findToolResult(context, id, name);
+          // Only the parked MCP call gets the live result. Pi stores and
+          // fingerprints a placeholder so a branch cannot replay the hits.
+          const text =
+            name === "memory_search" && message && !message.isError
+              ? ui?.memory?.searchResult(id)
+              : undefined;
+          return { pending, message, text };
+        });
         if (
           (permission && !permissionResult) ||
           results.some((result) => result.message === undefined)
@@ -963,10 +989,15 @@ export class AntigravityRuntime {
           delete binding.messageId;
           this.touchBinding(binding);
           binding.pending = cursorFor(context.messages);
+          if (results.some((result) => result.text)) binding.privateMemory = true;
           this.commitProgress(binding);
-          for (const { pending, message } of results) {
+          for (const { pending, message, text } of results) {
             binding.pendingTools.delete(pending.invocation.id);
-            pending.resolve(toMcpToolResult(message as ToolResultMessage));
+            pending.resolve(
+              text
+                ? { content: [{ type: "text", text }] }
+                : toMcpToolResult(message as ToolResultMessage),
+            );
           }
           if (permission && permissionResult) {
             binding.permission = undefined;
@@ -1043,8 +1074,13 @@ export class AntigravityRuntime {
           fresh ? undefined : binding.delivered,
           fresh ? "" : binding.checkpoints.read(binding.home, binding.session.sessionId),
         );
+        const memory = ui?.memory;
+        const memoryEpoch = `acp:${binding.session.sessionId}` as const;
+        const plan = memory && (await memory.plan(memoryEpoch, options.signal));
+        if (memory) this.assertSessionEpoch(key, epoch, sessionEpoch);
+        const delta = plan && [plan.prefix, plan.tail].filter(Boolean).join("\n\n");
         const parts = adaptPromptToCapabilities(
-          fresh && binding.forkPrefix === undefined
+          fresh && binding.forkPrefix === undefined && !delta
             ? replay.fresh()
             : buildPromptParts(
                 context,
@@ -1053,7 +1089,9 @@ export class AntigravityRuntime {
                 replayFrom,
                 binding.forkPrefix,
                 delivery.text,
-                projection,
+                delta
+                  ? { ...projection, memory: delta, invalidations: plan.invalidations }
+                  : projection,
               ),
           binding.initialize,
         );
@@ -1127,12 +1165,39 @@ export class AntigravityRuntime {
           options.signal.addEventListener("abort", onTurnAbort, { once: true });
           if (options.signal.aborted) onTurnAbort();
         }
-        if (binding.delivered !== delivery.unconfirmed) {
+        if (
+          binding.delivered !== delivery.unconfirmed ||
+          (parts.memoryInjected && !binding.privateMemory)
+        ) {
+          if (parts.memoryInjected) binding.privateMemory = true;
           binding.delivered = delivery.unconfirmed;
           if (!fresh) this.persistBinding(binding, true);
         }
+        const request = { sessionId: binding.session.sessionId, prompt: parts.prompt };
+        // A rejected or interrupted request breaks the comparison. Never
+        // retain media payloads merely to measure a logical text prefix.
+        const previous = binding.previousPrompt;
+        delete binding.previousPrompt;
+        // A parked tool, permission or partial answer proves exposure even
+        // if steering/Stop prevents a terminal response. A resumed cursor
+        // must still be able to revoke this prompt's cards.
+        if (plan && memory && parts.memoryInjected) {
+          const owner = binding;
+          binding.confirmMemory = () => {
+            delete owner.confirmMemory;
+            void memory.delivered({
+              epoch: memoryEpoch,
+              traceId: plan.traceId,
+              invalidationsOnly: parts.invalidationsOnly,
+              injected: true,
+              stablePrefixBytes: null,
+              cacheRead: null,
+              uncachedInput: null,
+            });
+          };
+        }
         const response = await binding.connection.prompt(
-          { sessionId: binding.session.sessionId, prompt: parts.prompt },
+          request,
           options.signal,
           ui &&
             ((status) => {
@@ -1175,8 +1240,33 @@ export class AntigravityRuntime {
         activeWriter.message.usage = binding.slices.terminal(usage);
         activeWriter.message.rawStopReason = response.stopReason;
         binding.cursor = binding.pending;
-        if (response.stopReason !== "cancelled" && response.stopReason !== "refusal")
+        if (response.stopReason !== "cancelled" && response.stopReason !== "refusal") {
           binding.delivered = delivery.delivered;
+          if (plan && memory) {
+            let stablePrefixBytes = null;
+            if (!parts.prompt.some((block) => block.type === "image")) {
+              const bytes = Buffer.from(JSON.stringify(request));
+              if (previous) {
+                stablePrefixBytes = 0;
+                while (
+                  stablePrefixBytes < bytes.length &&
+                  bytes[stablePrefixBytes] === previous[stablePrefixBytes]
+                )
+                  stablePrefixBytes++;
+              }
+              binding.previousPrompt = bytes;
+            }
+            await memory.delivered({
+              epoch: memoryEpoch,
+              traceId: plan.traceId,
+              invalidationsOnly: parts.invalidationsOnly,
+              injected: !!parts.memoryInjected,
+              stablePrefixBytes,
+              cacheRead: response.usage?.cachedReadTokens != null ? usage.cacheRead : null,
+              uncachedInput: response.usage?.inputTokens != null ? usage.input : null,
+            });
+          }
+        }
         if (response.stopReason !== "end_turn") interrupt(binding);
         binding.expectedAssistant =
           response.stopReason === "cancelled"
@@ -1249,6 +1339,7 @@ export class AntigravityRuntime {
         // ACP can time out before Pi's tool finishes; replay late results in a new prompt, not a dead continuation.
         cancelPermission(binding);
         cancelPiTools(binding, "Antigravity prompt ended before Pi returned the tool result");
+        delete binding.confirmMemory;
         binding.turnCompletion = undefined;
         binding.abortRequested = false;
         binding.nativeTools = undefined;
@@ -1646,6 +1737,7 @@ export class AntigravityRuntime {
         mode,
         modeId,
         delivered: prior?.delivered,
+        privateMemory: prior?.privateMemory,
         checkpoints: new CheckpointReader(),
         readOnly,
         toolsFenced: false,
@@ -1731,6 +1823,7 @@ export class AntigravityRuntime {
     this.sessionStore?.save({
       piSessionId: binding.piSessionId,
       acpSessionId: binding.session.sessionId,
+      ...(binding.privateMemory && { privateMemory: true }),
       ...(binding.anchors.length && { anchors: binding.anchors }),
       ...(binding.inheritedThrough !== undefined && { inheritedThrough: binding.inheritedThrough }),
       acpModelId: binding.modelId,
@@ -1791,6 +1884,7 @@ export class AntigravityRuntime {
         });
         // End the slice that received this call; by the time the timer fires Pi may already
         // be streaming the continuation through a newer writer.
+        binding.confirmMemory?.();
         batchWriter.toolCall(invocation.id, invocation.name, invocation.arguments);
         if (binding.toolBatchTimer) clearTimeout(binding.toolBatchTimer);
         const batchTimer = setTimeout(() => {
@@ -1839,6 +1933,7 @@ export class AntigravityRuntime {
       timer.unref();
       binding.permission = { id, request, resolve, timer };
       try {
+        binding.confirmMemory?.();
         binding.writer?.toolCall(id, PERMISSION_TOOL_NAME, { requestId: id });
         // This ends the slice, including any Pi tool calls still in the batching window.
         if (binding.toolBatchTimer) clearTimeout(binding.toolBatchTimer);
@@ -1883,6 +1978,12 @@ export class AntigravityRuntime {
     // load replays history before the first live prompt on the new process.
     if (!binding.turnCompletion || !binding.writer) return;
     const update = notification.update;
+    if (
+      update.sessionUpdate === "agent_message_chunk" ||
+      update.sessionUpdate === "agent_thought_chunk" ||
+      update.sessionUpdate === "tool_call"
+    )
+      binding.confirmMemory?.();
     if (update.sessionUpdate === "agent_message_chunk") {
       const id = update.messageId;
       binding.messageId =

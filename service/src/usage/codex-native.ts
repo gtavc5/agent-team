@@ -2,18 +2,11 @@ import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { codexRolloutBinding, hostPaths, isCodexThreadUuid } from "../storage/host-paths";
 import { withReadOnlySqliteUnderRoot } from "../storage/regular";
-import { isRecord, nonEmptyTrimmedString as trimmed, scanCompleteLines } from "./context-shared";
+import { isRecord, nonEmptyTrimmedString as trimmed, scanCompleteLines } from "./line-scanner";
 
 type ThreadState = { rollout?: string; model?: string; provider?: string };
 type Resolved = { model: string | null; channel: string | null };
 type Resolver = (turnId: string | null) => Resolved;
-
-export function lookupCodexRollout(root: string, thread: string): string | undefined {
-  return withReadOnlySqliteUnderRoot(root, join(root, "state_5.sqlite"), (db) => {
-    const rows = db.prepare("SELECT rollout_path FROM threads WHERE id = ? LIMIT 2").all(thread);
-    if (rows.length === 1) return codexRolloutBinding(thread, rows[0].rollout_path);
-  });
-}
 
 function readThreadStates(root: string, ids: readonly string[]): Map<string, ThreadState> {
   const out = new Map<string, ThreadState>();

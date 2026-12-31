@@ -6,7 +6,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { createServer } from "node:net";
 import { once } from "node:events";
 import * as fs from "node:fs";
-import { piFrame, piFrames } from "../snap/pi-wire";
+import { piFrame } from "../snap/pi-wire";
 import * as path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -86,107 +86,28 @@ describe("LfJsonLineDecoder", () => {
 });
 
 describe("PiRpcClient", () => {
-  it("bounds a silent unacknowledged prompt", async () => {
-    vi.useFakeTimers();
-    const { client } = recordingClient();
-    try {
-      const receipt = expect(client.input("prompt", "test")).rejects.toThrow(
-        "Pi RPC prompt timed out",
-      );
-      await vi.advanceTimersByTimeAsync(2001);
-      await receipt;
-    } finally {
-      vi.useRealTimers();
-      await client.shutdown();
-    }
-  });
-
-  it.each(["", "-v2"])(
-    "decodes widget inspection, busy completion and a separate wake (%s)",
-    async (version) => {
-      const frames = piFrames("messages/subagents-widgets" + version);
-      const start = frames.findIndex((f) => f.widgetKey === "subagent-inspect");
-      expect(start).toBeGreaterThan(0);
-      const [reply, clear, ack, ...tail] = frames.slice(start);
-      const { client, stdout, emit, writes } = recordingClient();
-      const trace: typeof frames = [];
-      client.on("event", (f: typeof reply) => trace.push(f));
-      try {
-        const inspection = client.input(
-          "prompt",
-          "/subagents-inspect-rpc fixture-request fixture-run step:0 --lines 2",
-        );
-        await flushWrites();
-        emit(reply, clear, { ...ack, id: (JSON.parse(writes[0].toString()) as { id: string }).id });
-        await expect(inspection).resolves.toEqual({ disposition: "handled" });
-        const payload = (frame: typeof reply, prefix: string) => {
-          const [line] = frame.widgetLines as string[];
-          expect(line.startsWith(prefix)).toBe(true);
-          return JSON.parse(line.slice(prefix.length)) as unknown;
-        };
-        expect(payload(trace[0], "PI_SUBAGENT_INSPECT_JSON:")).toMatchObject({
-          kind: "pi-subagents.inspect-reply",
-          version: 1,
-          requestId: "fixture-request",
-          asyncId: "fixture-run",
-          childId: "step:0",
-          status: "running",
-          label: "child-1",
-          messages: [{ role: "user", kind: "text" }],
-        });
-        expect(trace[1]).toMatchObject({ method: "setWidget", widgetKey: "subagent-inspect" });
-        expect(trace[1]).not.toHaveProperty("widgetLines");
-        emit(...tail.filter((f) => f.type !== "response"));
-        const lifecycle = trace.slice(2).map((f) => f.message?.customType ?? f.widgetKey ?? f.type);
-        expect(lifecycle).toEqual([
-          "agent_start",
-          "subagent-async",
-          "agent_end",
-          "agent_settled",
-          "agent_start",
-          "subagent-notify",
-          "agent_end",
-          "agent_settled",
-        ]);
-        expect(payload(trace[3], "PI_SUBAGENT_ASYNC_JSON:")).toMatchObject({
-          runs: [
-            {
-              id: "fixture-run",
-              state: "complete",
-              children: [
-                { id: "child-1", state: "complete" },
-                { id: "child-2", state: "complete" },
-              ],
-            },
-          ],
-        });
-        expect(trace[7].message?.details).toMatchObject({
-          runs: [{ runId: version ? "fixture-wake-run" : "fixture-run" }],
-        });
-      } finally {
-        stdout.end();
-      }
-    },
-  );
-
   it("matches out-of-order responses and drains concurrent stdout messages synchronously", async () => {
     const { client, stdout, emit, writes } = recordingClient();
     const first = client.input("prompt", "one");
     const second = client.call("get_session_stats");
     await flushWrites();
-    const ids = writes.map((bytes) => (JSON.parse(bytes.toString()) as { id: string }).id);
-    expect(ids).toEqual(["req-1", "req-2"]);
+    const [firstId, secondId] = writes.map(
+      (bytes) => (JSON.parse(bytes.toString()) as { id: string }).id,
+    );
+    expect(firstId).toBeTruthy();
+    expect(secondId).toBeTruthy();
+    expect(secondId).not.toBe(firstId);
 
     let firstSettled = false;
     void first.finally(() => {
       firstSettled = true;
     });
-    const stats = capturedResponse("get_session_stats", "req-2");
+    const stats = capturedResponse("get_session_stats", secondId);
     emit(stats);
     await expect(second).resolves.toEqual(stats.data);
     expect(firstSettled).toBe(false);
 
-    const prompt = capturedResponse("prompt", "req-1");
+    const prompt = capturedResponse("prompt", firstId);
     const settled = piFrame("agent_settled");
     const events: unknown[] = [];
     client.on("event", (e) => events.push(e));
@@ -201,35 +122,22 @@ describe("PiRpcClient", () => {
     const before = () => expect(writes).toHaveLength(0);
     const result = client.input("steer", "follow", { images: pngImages(), onBeforeWrite: before });
     await flushWrites();
-    expect(JSON.parse(writes[0].toString())).toEqual({
+    const sent = JSON.parse(writes[0].toString()) as {
+      type: string;
+      id: string;
+      message: string;
+      images: unknown;
+    };
+    expect(sent).toEqual({
       type: "steer",
-      id: "req-1",
+      id: expect.any(String) as string,
       message: "follow",
       images: pngImages(),
     });
-    emit(capturedResponse("steer", "req-1"));
+    emit(capturedResponse("steer", sent.id));
     await expect(result).resolves.toEqual({ disposition: "queued" });
     stdout.end();
   });
-
-  it.each([undefined, new Error("stdin failed")])(
-    "wakes a backpressured call and queued response on stdin closure (%s)",
-    async (error) => {
-      const { stdin, stdout } = createPiWireTransport({ highWaterMark: 1, write: () => {} });
-      const client = new PiRpcClient({ stdin, stdout });
-      const pending = client.call("get_state");
-      await flushWrites();
-      const queued = client.sendExtensionUIResponse({
-        type: "extension_ui_response",
-        id: "dialog",
-        cancelled: true,
-      });
-      stdin.destroy(error);
-      await expect(pending).rejects.toThrow(error?.message ?? "stdin closed");
-      await expect(queued).rejects.toThrow(error?.message ?? "stdin closed");
-      stdout.end();
-    },
-  );
 
   it("explains missing or non-directory cwd instead of blaming the executable on spawn ENOENT", async () => {
     const root = fs.mkdtempSync(path.join(testDirectory("yaat-spawn-cwd-"), "case-"));

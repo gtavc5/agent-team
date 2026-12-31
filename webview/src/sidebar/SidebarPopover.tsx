@@ -129,6 +129,15 @@ export function SidebarPopover({
           aria-label={label}
           onPointerEnter={hoverPreview ? () => clearTimeout(timer.current) : undefined}
           onPointerLeave={hoverPreview ? leavePreview : undefined}
+          onPointerDown={
+            hoverPreview
+              ? () => {
+                  // Keep a hover preview open while interacting with native selects.
+                  clearTimeout(timer.current);
+                  previewing.current = false;
+                }
+              : undefined
+          }
           onToggle={(event) => {
             const visible = event.newState === "open";
             if (!visible) {

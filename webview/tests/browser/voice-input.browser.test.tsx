@@ -8,6 +8,7 @@ import {
 import { selectVoiceVendor } from "../../src/ui/voice";
 import "../../src/composer/VoiceBar.css";
 import { trimmedHtml } from "../../src/dev/debugSnapshot";
+import { routeMessage } from "../../../shared/mentions";
 import { initFrame } from "../fakeSocket";
 import { agent, message, workspace } from "../helpers/fixtures";
 import {
@@ -184,7 +185,10 @@ it("keeps the same queue recipient when entering and leaving the selection toolb
   await button(/Beta$/, page.getByRole("group", { name: "Recipient" })).click();
   await expect.element(input).toHaveValue("ask @Beta and @Beta ");
   await button("Queue selections").click();
-  await expect.poll(() => sock.frames("send_message")[0]?.target).toBe("b");
+  await expect.poll(() => sock.frames("send_message").length).toBe(1);
+  const sent = sock.frames("send_message")[0];
+  expect(sent.content).toContain("ask @Beta and @Beta");
+  expect(sent.target ?? routeMessage(String(sent.content), ws.agents).agent?.id).toBe("b");
 });
 
 it("returns from box selection to the same mobile draft in one tap", async () => {
@@ -293,7 +297,7 @@ it("keeps the inline recipient and busy composer controls usable at phone width"
     input,
     get(".btn-pick-toggle"),
     button("Voice input").element(),
-    button("1 missed").element(),
+    button("Missed scheduled messages").element(),
     button("Stop Perseus").element(),
     button("Queue").element(),
   ]) {

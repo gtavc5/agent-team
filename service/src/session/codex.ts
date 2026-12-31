@@ -15,6 +15,13 @@ import type {
   BackendSessionEvents,
   ManagedBackend,
 } from "./backend-lifecycle";
+import {
+  legacyPanelNames,
+  panelContext,
+  panelInvocation,
+  panelInvoke,
+  resumedPanelInstructions,
+} from "./codex-panel";
 import { CodexObservation, type UsageThreadModel } from "./codex-observation";
 import {
   codexProcessEnv,
@@ -50,7 +57,7 @@ import { applyBrowserBridgeEnv } from "./browser-env";
 import { CODEX_CAPABILITIES, CODEX_COMPACT_ARGS_ERROR, hasCompactArguments } from "./handle";
 import { parsePanelToolArgs } from "./panel-dispatch";
 import { panelToolJsonSchema } from "./panel-schema";
-import type { PanelToolset } from "./panel-tools";
+import type { PanelToolset, MemoryPlan, MemoryRequest } from "./panel-tools";
 import { QuestionDialogs, questionTool } from "./questions";
 import { HostSessionBase } from "./session-base";
 import {
@@ -78,7 +85,16 @@ export { codexProcessEnv, type CodexAuthState, type CodexAuthStatus };
 const questionGuidance =
   "In YAAT, use panel.ask_questions when the next step needs a user decision or authorization. Do not use request_user_input_async: YAAT renders it as plain chat text which subsequent tool steps can bury. If functions.exec yields, wait on the same cell until the answer arrives. Do not repeat the question or take dependent actions without an answer. If the tool is unavailable, ask clearly in plain text and end the turn. Optional clarifications may stay in plain text.";
 
+// Older sessions could declare direct tools with or without panelToolsDeclared.
+// Only an explicit gateway declaration proves subsequent grants can be routed.
+type CodexSessionState = SessionState & { panelGateway?: true };
+
 type OpenThreadResponse = UsageThreadModel & { thread: CodexThread };
+
+// Codex has one slot for each delivery, regardless of Pi's layout setting.
+function memoryText(plan?: MemoryPlan) {
+  return plan && [plan.prefix, plan.tail].filter(Boolean).join("\n\n");
+}
 
 // "no rollout found for thread id …" (codex 0.153): the thread is gone from
 // ~/.codex/sessions.
@@ -112,6 +128,7 @@ const CODEX_TOOL_ITEM_TYPES = new Set([
 class CodexActiveTurn {
   readonly startedAt = Date.now();
   readonly compactionItems = new Set<string>();
+  panelNames?: Set<string>;
   readonly toolAbort = new AbortController();
   readonly speed = new TurnOutputSpeed();
   private stepStartAt?: number;
@@ -302,6 +319,9 @@ export class CodexSession extends HostSessionBase implements ManagedBackend {
   private launched: string | null = null;
   private panelTools: PanelToolset | null = null;
   private panelToolsDeclared = false;
+  private panelGateway = false;
+  private legacyTools?: Set<string>;
+  private refreshPanel = false;
 
   private turn: CodexActiveTurn | null = null;
   private lastCompacting = false;
@@ -591,10 +611,11 @@ export class CodexSession extends HostSessionBase implements ManagedBackend {
     this.refreshIdleState();
   }
 
-  // Codex retains tool declarations in the thread. Refresh panel
-  // instructions on start/resume, without mutating an active turn.
+  // Revocations take effect at call time. New grants and role instructions
+  // travel with the next turn, without recycling a live app-server.
   setPanelTools(tools: PanelToolset | null): void {
     this.panelTools = tools;
+    if (this.sessionId || this.client) this.refreshPanel = true;
   }
 
   private launchKey(): string {
@@ -686,23 +707,61 @@ export class CodexSession extends HostSessionBase implements ManagedBackend {
       : tools;
   }
 
-  private threadParams(resuming = false): Record<string, unknown> {
-    const model = this.config.model;
-    const window = model ? codexContextWindow(model) : null;
+  private panelSettings(resuming: boolean) {
     const readOnly = !!this.config.readOnly;
-    // Codex retains tool declarations from thread/start; a pre-upgrade read-only
-    // thread resumed without panelToolsDeclared cannot call newly granted tools,
-    // so do not advertise them in developerInstructions.
-    const advertisePanel =
-      !readOnly || !resuming || this.panelToolsDeclared || this.panelTools?.tools.length === 0;
-    const panelInstructions = advertisePanel ? this.panelTools?.instructions : undefined;
+    const tools = this.allowedPanelTools();
+    const legacy = resuming ? this.legacyTools : undefined;
+    const names = tools.map((t) => t.name).filter((name) => !legacy || legacy.has(name));
+    const missing = legacy ? tools.filter((t) => !legacy.has(t.name)).map((t) => t.name) : [];
+    const unavailable =
+      resuming &&
+      !this.panelGateway &&
+      (legacy ? !names.length : !this.panelToolsDeclared) &&
+      tools.length > 0;
+    const panelInstructions = unavailable ? undefined : this.panelTools?.instructions;
     const instructions = readOnly
       ? panelInstructions?.includes(READ_ONLY_ADVISOR_INSTRUCTIONS)
         ? panelInstructions
         : [READ_ONLY_ADVISOR_INSTRUCTIONS, panelInstructions].filter(Boolean).join("\n\n")
       : panelInstructions;
-    const hasQuestion =
-      !readOnly && !!this.panelTools?.tools.some((t) => t.name === questionTool.name);
+    const text =
+      instructions && names.includes(questionTool.name)
+        ? instructions + "\n\n" + questionGuidance
+        : (instructions ?? "");
+    return { text, names, missing, gateway: this.panelGateway };
+  }
+
+  private async requestMemory(request: MemoryRequest) {
+    const owner = this.config.agentId;
+    const memory = this.panelTools?.memory;
+    if (!owner || !memory) return;
+    try {
+      const plan = await memory(request, owner);
+      if (this.panelTools?.memory === memory) return plan;
+    } catch {
+      // An unavailable side panel must not turn an accepted RPC into a failed send.
+      console.warn(`[codex] Session memory ${request.kind} unavailable`);
+    }
+  }
+
+  private memoryDelivered(traceId: string, threadId: string) {
+    return this.requestMemory({
+      kind: "delivered",
+      traceId,
+      epoch: `codex:${threadId}`,
+      injected: true,
+    });
+  }
+
+  private threadParams(resuming = false, core?: string): Record<string, unknown> {
+    const model = this.config.model;
+    const window = model ? codexContextWindow(model) : null;
+    const readOnly = !!this.config.readOnly;
+    const { text, names, gateway } = this.panelSettings(resuming);
+    const instructions =
+      resuming && this.panelToolsDeclared
+        ? resumedPanelInstructions(text, names, gateway)
+        : [text, core].filter(Boolean).join("\n\n");
     return {
       cwd: this.config.cwd,
       ...(model && { model: codexModelId(model) }),
@@ -715,11 +774,7 @@ export class CodexSession extends HostSessionBase implements ManagedBackend {
         "features.apps": false,
         "features.sleep_tool": false,
       },
-      ...(instructions && {
-        developerInstructions: hasQuestion
-          ? instructions + "\n\n" + questionGuidance
-          : instructions,
-      }),
+      ...(instructions && { developerInstructions: instructions }),
     };
   }
 
@@ -730,6 +785,7 @@ export class CodexSession extends HostSessionBase implements ManagedBackend {
     const threadId = this.sessionId;
     if (threadId) {
       try {
+        this.refreshPanel = !!this.panelTools || this.panelToolsDeclared;
         const res = await client.request<OpenThreadResponse>("thread/resume", {
           threadId,
           ...this.threadParams(true),
@@ -737,6 +793,16 @@ export class CodexSession extends HostSessionBase implements ManagedBackend {
         });
         if (requireExistingThread && res?.thread?.id !== threadId)
           throw new Error("Could not verify the resumed Codex thread for recovery");
+        if (!this.panelGateway) {
+          // Pre-binding sessions only learn the rollout path from resume.
+          const path = codexRolloutBinding(threadId, res.thread.path) ?? this.codexRollout;
+          const declarations = legacyPanelNames(threadId, path);
+          if (declarations) {
+            this.panelToolsDeclared = declarations.size > 0;
+            this.panelGateway = declarations.has(panelInvoke.name);
+            this.legacyTools = this.panelGateway ? undefined : declarations;
+          }
+        }
         return {
           resumed: true,
           threadId: res?.thread?.id ?? threadId,
@@ -758,14 +824,25 @@ export class CodexSession extends HostSessionBase implements ManagedBackend {
       }
     }
     if (requireExistingThread) throw new Error("Missing Codex thread for recovery");
+    // Developer instructions persist on the native thread, including after a
+    // process restart. Only a genuinely new thread can consume initial Core.
+    const core = this.panelTools?.memory ? await this.requestMemory({ kind: "core" }) : undefined;
+    if (client !== this.client) throw new Error("Codex thread creation cancelled");
     const tools = this.allowedPanelTools();
+    this.refreshPanel = false;
+    this.legacyTools = undefined;
+    const declare = !this.config.readOnly || tools.length > 0;
     const res = await client.request<OpenThreadResponse>("thread/start", {
-      ...this.threadParams(false),
-      ...(tools.length && {
+      ...this.threadParams(false, memoryText(core)),
+      ...(declare && {
         dynamicTools: [this.panelNamespace(tools)],
       }),
     });
-    this.panelToolsDeclared = tools.length > 0;
+    if (client !== this.client) throw new Error("Codex thread creation cancelled");
+    this.panelGateway = declare;
+    this.panelToolsDeclared = declare;
+    if (!declare) this.legacyTools = new Set();
+    if (core) await this.memoryDelivered(core.traceId, res.thread.id);
     return {
       resumed: false,
       threadId: res.thread.id,
@@ -780,13 +857,16 @@ export class CodexSession extends HostSessionBase implements ManagedBackend {
       type: "namespace",
       name: PANEL_NAMESPACE,
       description: "The agent-team panel: its projects, sessions and board.",
-      tools: tools.map((t) => ({
-        type: "function",
-        name: t.name,
-        description: t.description,
-        inputSchema: panelToolJsonSchema(t),
-        ...(t.tier === "deferred" && { deferLoading: true }),
-      })),
+      tools: [
+        ...tools.map((t) => ({
+          type: "function",
+          name: t.name,
+          description: t.description,
+          inputSchema: panelToolJsonSchema(t),
+          ...(t.tier === "deferred" && { deferLoading: true }),
+        })),
+        panelInvoke,
+      ],
     };
   }
 
@@ -808,6 +888,18 @@ export class CodexSession extends HostSessionBase implements ManagedBackend {
       // gpt-6 models default to no reasoning summary at all.
       summary: "detailed",
     };
+  }
+
+  private planMemory() {
+    if (!this.sessionId || !this.panelTools?.memory) return;
+    return this.requestMemory({
+      kind: "plan",
+      compacted: false,
+      // Native Codex manages its own replay window. Recall still enforces
+      // the configured Core and dynamic character budgets.
+      availableTokens: Infinity,
+      epoch: `codex:${this.sessionId}`,
+    });
   }
 
   async send(input: string | PromptEnvelope, hooks?: SendHooks): Promise<SendReceipt | void> {
@@ -845,6 +937,23 @@ export class CodexSession extends HostSessionBase implements ManagedBackend {
       const client = await this.connect(!!previous);
       if (generation !== this.generation)
         return { disposition: "rejected", error: "Codex dispatch cancelled" };
+      // Recall may wait on an embedder. Keep it before the durable write
+      // claim and re-check Stop, replacement and native goal continuation.
+      const planning = compact ? undefined : this.planMemory();
+      const memory = planning ? await planning : undefined;
+      if (planning) {
+        const active = this.currentTurn();
+        if (
+          generation !== this.generation ||
+          client !== this.client ||
+          !active ||
+          active.turnId ||
+          active.interruptRequested
+        ) {
+          if (generation === this.generation && active && !active.turnId) this.endTurn();
+          return { disposition: "rejected", error: "Codex dispatch cancelled" };
+        }
+      }
       if (previous) {
         const safe = await this.recovery.isLastFailed(client, previous).catch(() => false);
         const active = this.currentTurn();
@@ -881,7 +990,7 @@ export class CodexSession extends HostSessionBase implements ManagedBackend {
       } else {
         const evidence =
           recovery && this.recovery.beginAttempt(recovery.outageId, prompt.inputId, texts[0]);
-        await this.startTurn(client, texts, generation, evidence);
+        await this.startTurn(client, texts, generation, memory, evidence);
       }
     } catch (e) {
       if (previous) this.recovery.discardProof(previous);
@@ -908,18 +1017,46 @@ export class CodexSession extends HostSessionBase implements ManagedBackend {
     client: AppServerClient,
     texts: string[],
     generation: number,
+    memory?: MemoryPlan,
     evidence?: RecoveryTurnStart,
   ) {
     // Admission can follow a slow thread open, a queued send or a capacity retry.
     const params = this.turnParams();
     if (this.turn) this.turn.model = this.config.model;
     this.emit("turn_fast", params.serviceTier !== "default");
+    // In 0.179 a resume can accept developerInstructions without inserting
+    // a developer message. Application context does insert it (panel-refresh).
+    const panel = this.refreshPanel ? this.panelSettings(true) : undefined;
+    // Metadata only guides discovery. A native call itself proves the
+    // declaration, even if a pre-upgrade rollout could not be read.
+    if (this.turn) this.turn.panelNames = new Set(this.allowedPanelTools().map((t) => t.name));
+    if (panel?.missing.length) {
+      this.notice(
+        "warning",
+        `This Codex thread predates panel tool refresh. Start a new session to use ${panel.missing.join(", ")}.`,
+      );
+    } else if (panel?.names.length && !panel.gateway && !this.legacyTools) {
+      this.notice(
+        "warning",
+        `Cannot verify this Codex thread's original panel tools. If any of ${panel.names.join(", ")} are missing, start a new session.`,
+      );
+    }
+    const tools = this.panelTools;
+    const delta = memoryText(memory);
+    const additionalContext = {
+      ...(panel && panelContext(panel.text, panel.names, panel.gateway)),
+      ...(delta && { yaat_memory: { kind: "application", value: delta } }),
+    };
     const res = await client.request<{ turn: CodexTurn }>("turn/start", {
+      ...((panel || delta) && { additionalContext }),
       threadId: this.sessionId,
       ...evidence?.params,
       input: texts.map((text) => ({ type: "text", text, text_elements: [] })),
       ...params,
     });
+    if (memory && generation === this.generation && client === this.client && this.sessionId)
+      void this.memoryDelivered(memory.traceId, this.sessionId);
+    if (generation === this.generation && tools === this.panelTools) this.refreshPanel = false;
     evidence?.acknowledge(res);
     const turn = this.turn;
     if (
@@ -966,10 +1103,21 @@ export class CodexSession extends HostSessionBase implements ManagedBackend {
     turn.awaitingPrompt = true;
     try {
       const client = await this.connect();
+      const planning = this.planMemory();
+      const memory = planning ? await planning : undefined;
       // Not when codex carried on by itself meanwhile.
-      if (generation === this.generation && this.turn === turn && !turn.turnId) {
+      if (
+        generation === this.generation &&
+        this.turn === turn &&
+        !turn.turnId &&
+        client === this.client
+      ) {
+        if (turn.interruptRequested) {
+          this.endTurn(this.resultEvent(turn, true));
+          return;
+        }
         this.observation.setTrigger("retry");
-        await this.startTurn(client, [CAPACITY_CONTINUE], generation);
+        await this.startTurn(client, [CAPACITY_CONTINUE], generation, memory);
       }
     } catch (e) {
       if (generation === this.generation && this.turn) {
@@ -1124,6 +1272,9 @@ export class CodexSession extends HostSessionBase implements ManagedBackend {
     this.seenUsageCheckpoints.clear();
     this.recovery.discardProof();
     this.panelToolsDeclared = false;
+    this.panelGateway = false;
+    this.legacyTools = undefined;
+    this.refreshPanel = false;
   }
 
   get deployBusy(): boolean {
@@ -1202,6 +1353,7 @@ export class CodexSession extends HostSessionBase implements ManagedBackend {
     this.advanceGeneration();
     this.questionInterrupt = undefined;
     this.turn = new CodexActiveTurn(withPrompt, compacting, roomDiscussion, this.config.model);
+    if (!withPrompt) this.turn.panelNames = new Set(this.allowedPanelTools().map((t) => t.name));
     this.refreshIdleState();
     this.observation.resetTurnAttempt();
     this.recovery.discardAttempt();
@@ -1327,17 +1479,27 @@ export class CodexSession extends HostSessionBase implements ManagedBackend {
       contentItems: [{ type: "inputText", text }],
       success,
     });
+    const turn = this.turn;
+    if (!turn || turn.interruptRequested || (turn.turnId && call.turnId !== turn.turnId))
+      return reply("Turn ended", false);
+    const target = panelInvocation(call.tool, call.arguments);
     const tool =
-      call.namespace === PANEL_NAMESPACE && call.threadId === this.sessionId
-        ? this.allowedPanelTools().find((t) => t.name === call.tool)
+      call.namespace === PANEL_NAMESPACE &&
+      call.threadId === this.sessionId &&
+      target &&
+      turn.panelNames?.has(target.name)
+        ? this.allowedPanelTools().find((t) => t.name === target.name)
         : undefined;
-    if (!tool) return reply(`${call.tool} is not available to this session.`, false);
-    const args = parsePanelToolArgs(tool, call.arguments);
+    if (!tool || !target)
+      return reply(`${target?.name ?? call.tool} is not available to this session.`, false);
+    if (target.describe)
+      return reply(
+        JSON.stringify({ description: tool.description, inputSchema: panelToolJsonSchema(tool) }),
+        true,
+      );
+    const args = parsePanelToolArgs(tool, target.args);
     if (!args.success) return reply(z.prettifyError(args.error), false);
     try {
-      const turn = this.turn;
-      if (!turn || turn.interruptRequested || (turn.turnId && call.turnId !== turn.turnId))
-        return reply("Turn ended", false);
       return reply(
         await tool.handler(args.data, turn.toolAbort.signal, call.callId, this.questions),
         true,
@@ -1681,7 +1843,7 @@ export class CodexSession extends HostSessionBase implements ManagedBackend {
     return { rate_limits, ...(limits.planType && { subscription_type: limits.planType }) };
   }
 
-  getState(): SessionState {
+  getState(): CodexSessionState {
     const proof = this.recovery.snapshot();
     return {
       sessionId: this.sessionId,
@@ -1689,12 +1851,13 @@ export class CodexSession extends HostSessionBase implements ManagedBackend {
       usage: { ...this.usage },
       ...(this.codexRollout && { codexRollout: this.codexRollout }),
       ...(this.panelToolsDeclared && { panelToolsDeclared: true }),
+      ...(this.panelGateway && { panelGateway: true }),
       ...(proof && { codexRecoveryProof: proof }),
     };
   }
 
   static fromState(
-    state: SessionState,
+    state: CodexSessionState,
     usageRecorder?: UsageRecorder,
     sessionEnv?: () => Record<string, string>,
   ): CodexSession {
@@ -1702,6 +1865,7 @@ export class CodexSession extends HostSessionBase implements ManagedBackend {
     session.sessionId = state.sessionId;
     session.codexRollout = state.codexRollout;
     session.panelToolsDeclared = state.panelToolsDeclared === true;
+    session.panelGateway = state.panelGateway === true;
     session.usage = { ...state.usage };
     session.recovery.restore(state.codexRecoveryProof, state.sessionId);
     return session;

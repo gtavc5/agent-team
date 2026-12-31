@@ -1,3 +1,4 @@
+import type { MemoryPlan, MemoryRequest } from "./panel-tools";
 import { arrangeModelContext, projectVerifiedReferences } from "../../../shared/context-continuity";
 import { bodyDigest, verifiedProjection, type PiContinuity } from "./acp/capabilities";
 import {
@@ -126,6 +127,21 @@ export function replayNeedsCompaction(
     currentSystem ? 12 + replayTextTokens(getSystemMessageText(currentSystem)) : 0,
     restored ? 12 + replayTextTokens(restored) : 0,
   );
+  estimate = replayEstimate(projected, model, estimate, budget);
+  if (estimate < budget) return false;
+  // A persisted checkpoint may still retain an oversized tail. The same
+  // check protects both the current send and a later retry or cold resume.
+  if (!assistant)
+    throw new Error("The retained Pi context exceeds the replay budget after compaction");
+  return true;
+}
+
+function replayEstimate(
+  projected: Messages,
+  model: NonNullable<ExtensionContext["model"]>,
+  estimate: number,
+  budget: number,
+) {
   const messages = convertToLlm(projected);
   for (const message of messages) {
     if (estimate >= budget) break;
@@ -149,10 +165,48 @@ export function replayNeedsCompaction(
           estimate += replayTextTokens(block.thinking);
       }
   }
-  if (estimate < budget) return false;
-  // A persisted checkpoint may still retain an oversized tail. The same
-  // check protects both the current send and a later retry or cold resume.
-  if (!assistant)
-    throw new Error("The retained Pi context exceeds the replay budget after compaction");
-  return true;
+  return estimate;
+}
+
+const MEMORY = "yaat-memory";
+
+// Project only on the SDK's request copy. A fresh plan also replaces any
+// previous injection if another context pass sees our projected messages.
+export async function projectPiMemory(
+  messages: Messages,
+  model: NonNullable<ExtensionContext["model"]>,
+  systemPrompt: string,
+  plan: (request: Extract<MemoryRequest, { kind: "plan" }>) => Promise<MemoryPlan | undefined>,
+): Promise<{ messages: Messages; traceId?: string; injected: boolean }> {
+  const current = messages.filter((m) => m.role !== "custom" || m.customType !== MEMORY);
+  // User-role history can contain quotes, paths, and framework-generated work.
+  // Only the owning workspace can supply the original authored query.
+  let lastUser = current.length - 1;
+  while (lastUser >= 0 && current[lastUser].role !== "user") lastUser--;
+  const budget = Math.floor(model.contextWindow * 0.83);
+  const estimate = replayEstimate(current, model, 12 + replayTextTokens(systemPrompt), budget);
+  // Reserve framing for both optional messages, matching replay estimation.
+  const availableTokens = Math.max(0, budget - estimate - 24);
+  const result = await plan({
+    kind: "plan",
+    compacted: current.some((m) => m.role === "compactionSummary"),
+    availableTokens,
+  });
+  const output = { messages: current, traceId: result?.traceId, injected: false };
+  if (!result) return output;
+  const { prefix, tail } = result;
+  if (replayTextTokens(prefix) + replayTextTokens(tail) > availableTokens) return output;
+  const memory = (content: string) => ({
+    role: "custom" as const,
+    customType: MEMORY,
+    content,
+    display: false,
+    timestamp: 0,
+  });
+  // Keep the user prompt last and don't split assistant/tool result pairs.
+  if (tail && tail !== prefix)
+    current.splice(lastUser < 0 ? current.length : lastUser, 0, memory(tail));
+  if (prefix) current.unshift(memory(prefix));
+  output.injected = !!(prefix || tail);
+  return output;
 }

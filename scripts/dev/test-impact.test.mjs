@@ -54,11 +54,13 @@ test("real import chains and overlapping journey tags select only affected files
   const selected = new Map(plan.selected.map((test) => [test.file, test.reasons]));
   const expectReason = (file, reason) =>
     assert.ok(selected.get(file)?.includes(reason), file + " " + reason);
-  expectReason("webview/tests/sidebar-diagnostics.test.tsx", `imports: ${sidebar}`);
-  expectReason("webview/tests/app.test.tsx", `imports: ${sidebar}`);
+  const actions = "webview/tests/browser/sidebar-project-actions.browser.test.tsx";
+  expectReason(actions, `sidebar: ${sidebar}`);
+  expectReason("webview/tests/pi-project-ui.test.tsx", `imports: ${sidebar}`);
   assert.ok(!selected.has("service/tests/e2e/demo-browser.test.ts"));
-  expectReason("service/tests/unit/web-push.test.ts", `imports: ${push}`);
-  expectReason("webview/tests/push-worker.test.ts", `push: ${push}`);
+  expectReason("service/tests/unit/server-projects.test.ts", `imports: ${push}`);
+  expectReason("service/tests/unit/web-push.test.ts", `push: ${push}`);
+  expectReason(actions, `push: ${push}`);
   expectReason("webview/tests/voice-input.test.tsx", `imports: ${voice}`);
   expectReason("webview/tests/browser/voice-input.browser.test.tsx", `voice: ${voice}`);
   assert.ok(!selected.has("service/tests/e2e/journey-mermaid.test.ts"));
@@ -163,8 +165,10 @@ test("global edits explain full Slow and preserve its Fast and CI exclusions", (
     assert.equal(plan.mode, "full");
     assert.ok(plan.reasons.some((reason) => reason.includes(file)));
     const files = plan.selected.map((test) => test.file);
-    assert.ok(files.includes("webview/tests/app.test.tsx"));
+    assert.ok(files.includes("service/tests/unit/server-projects.test.ts"));
+    assert.ok(files.includes("webview/tests/pi-project-ui.test.tsx"));
     assert.ok(!files.includes("webview/tests/liveness.test.tsx"));
+    assert.ok(!files.includes("webview/tests/aside.test.tsx"));
     for (const file of offlinePiJourneys) assert.ok(!files.includes(`service/${file}`));
   }
 });

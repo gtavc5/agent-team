@@ -32,6 +32,18 @@ it.runIf(process.platform === "win32").each(["exe", "cmd", "bat"])(
   },
 );
 
+it.each([
+  'enabled = "false"',
+  "max_cards = 1.2",
+  "max_cards = 31",
+  "budget_chars = 199",
+  "min_score = -1",
+  "fact_recency_half_life_days = 0",
+  "mmr_lambda = 1.1",
+])("rejects invalid memory setting %s", (line) => {
+  expect(() => loadConfig(base(`[memory]\n${line}`))).toThrow(`memory.${line.split(" ")[0]}`);
+});
+
 it("accepts ACP proxy enabled and upstream_url settings and ignores unknown keys", () => {
   const dir = base(
     '[pi.acp]\nexclude_builtin_skills = ["antigravity_guide", "conversations", "antigravity_guide"]\n[pi.acp.proxy]\nenabled = false\nupstream_url = "http://[::1]:9876/"\nport = 0\nmax_retries = 1\nunexpected = 0',

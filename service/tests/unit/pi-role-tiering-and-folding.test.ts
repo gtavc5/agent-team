@@ -138,6 +138,7 @@ async function harness(options?: {
 
   vi.stubEnv("YAAT_PANEL_PORT", String((server.address() as AddressInfo).port));
   vi.stubEnv("YAAT_PANEL_TOKEN", "offline");
+  vi.stubEnv("YAAT_PANEL_OWNER", undefined);
   vi.stubEnv("YAAT_READ_ONLY", options?.readOnly ? "1" : undefined);
   vi.stubEnv("PI_SUBAGENT_CHILD", undefined);
   vi.stubEnv("PI_CODING_AGENT_DIR", options?.agentDir);

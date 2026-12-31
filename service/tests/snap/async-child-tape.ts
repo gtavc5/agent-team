@@ -6,95 +6,45 @@ import { PiRpcPlayer, readRecording, recordingPath, type PiFrame } from "./harne
 import { piFrames } from "./pi-wire";
 import { writeSession } from "../unit/helpers/pi-wire-harness";
 
-export function asyncChildTape(root: string, label = "Alpha") {
+export function asyncChildTape(root: string) {
   const player = new PiRpcPlayer(root, "pi-e2e/scenario", 100000);
   vi.spyOn(PiRpcClient, "spawn").mockImplementation((options) => player.connect(options!));
-  const { entries } = readRecording(recordingPath("pi", "pi-subagents-async"));
-  const cut = entries.findIndex((e) => "panel" in e);
+  const { entries } = readRecording(recordingPath("pi", "pi-journey-collaboration"));
+  const launchStart = entries.findIndex(
+    (e) => "step" in e && e.step.op === "send" && e.step.text === "journey-step:async",
+  );
+  const cut = entries.findIndex(
+    (e, i) => i > launchStart && "panel" in e && e.panel.kind === "status",
+  );
   const status = entries[cut];
-  const completion = entries.find((e) => "panel" in e && e.panel.kind === "jobs_changed");
-  if (
-    !("panel" in status) ||
-    status.panel.kind !== "status" ||
-    !completion ||
-    !("panel" in completion) ||
-    completion.panel.kind !== "jobs_changed" ||
-    !completion.panel.completion
-  )
-    throw new Error("Missing async Pi status or completion");
+  if (launchStart < 0 || cut < 0 || !("panel" in status) || status.panel.kind !== "status")
+    throw Error("Missing Pi async status");
   const result = status.panel.result as {
-    asyncSnapshot: { runs: { children: Record<string, unknown>[] }[] };
+    asyncSnapshot: { runs: { id: string; children: Record<string, unknown>[] }[] };
   };
-  const children = result.asyncSnapshot.runs[0].children;
+  const run = result.asyncSnapshot.runs[0];
+  const children = run.children;
   const file = join(root, "session", "child.jsonl");
   mkdirSync(join(root, "session"));
-  Object.assign(children[0], {
-    label,
-    thinking: "high",
-    durationMs: 4200,
-    model: "claude-opus-5-5",
-    sessionFile: file,
-    context: "fresh",
-    toolCount: 1,
-    progressText: "Checking",
-  });
-  Object.assign(children[1], {
-    label: "Beta",
-    tokens: 0,
-    toolCount: 2,
-    progressText: "Checking",
-    thinking: "high",
-  });
-  const terminal = completion.panel.completion;
-  const play = async (from: number, to: number, provisional = false) => {
-    for (const e of entries.slice(from, to)) {
-      if ("sent" in e) await player.expect(e.sent as PiFrame);
-      else if ("frame" in e) player.play(e.frame as PiFrame);
-      else if ("panel" in e) {
-        if (provisional && e === completion)
-          player.panel({
-            kind: "jobs_changed",
-            completion: {
-              ...terminal,
-              results: terminal.results.map((r) => ({ ...r, finalOutput: undefined })),
-            },
-          });
-        else player.panel(e.panel);
-      }
-    }
-  };
+  Object.assign(children[0], { label: "Alpha", sessionFile: file, context: "fresh" });
+  children[1].label = "Beta";
+  const slice = entries.slice(launchStart, cut + 1);
   return {
     player,
-    prompt: "pi-e2e-launch:reconcile",
-    start: () => play(0, cut + 1),
-    finish: (provisional = false) => play(cut + 1, entries.length, provisional),
-    complete: () => player.panel(completion.panel),
-    completeSibling(output: string) {
-      player.panel({
-        kind: "jobs_changed",
-        completion: {
-          ...terminal,
-          results: [
-            { ...terminal.results[0], status: "running", finalOutput: undefined },
-            { ...terminal.results[1], finalOutput: output },
-          ],
-        },
-      });
+    prompt: "journey-step:async",
+    taskIds: [`pi:${run.id}/task-1`, `pi:${run.id}/task-2`] as const,
+    async start() {
+      for (const e of slice) {
+        if ("sent" in e) await player.expect(e.sent as PiFrame);
+        else if ("frame" in e) player.play(e.frame as PiFrame);
+        else if ("panel" in e) player.panel(e.panel);
+      }
     },
-    writeTrace(tool: boolean) {
+    writeTrace() {
       const messages = piFrames("tools-bash-edit")
         .filter((f) => f.type === "message_end")
         .map((f) => f.message!);
-      const selected = tool
-        ? messages.slice(-3, -1)
-        : piFrames("pi-subagents-async")
-            .filter(
-              (f) =>
-                f.type === "message_end" &&
-                f.message?.role === "assistant" &&
-                f.message.stopReason === "stop",
-            )
-            .map((f) => f.message!);
+      const selected = messages.slice(-3, -1);
       writeSession(
         file,
         "child",
@@ -106,16 +56,12 @@ export function asyncChildTape(root: string, label = "Alpha") {
       await player.expect({ type: "prompt", message });
       for (const frame of piFrames("messages/subagent-status-midrun")) player.play(frame);
       await player.expect({ type: "get_session_stats" });
-      for (const entry of entries) {
+      for (const entry of slice) {
         if ("frame" in entry && (entry.frame as PiFrame).command === "get_session_stats") {
           player.play(entry.frame as PiFrame);
           break;
         }
       }
-    },
-    update(measured = false) {
-      if (measured) Object.assign(children[0], { tokens: 42 });
-      player.panel(status.panel);
     },
   };
 }

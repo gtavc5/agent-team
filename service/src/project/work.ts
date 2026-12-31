@@ -53,12 +53,23 @@ export function describeWork(scope: WorkScope): string {
   return [scope.objectiveId, ...scope.taskIds, ...scope.issueIds].filter(Boolean).join(" ");
 }
 
+// Rework keeps the original job type even when the new input references
+// the inspection result instead of repeating its evidence grant.
+export function isInspection(a: Assignment | undefined, journal: ReportJournalStore): boolean {
+  while (a) {
+    if (a.inspectReportId || a.reviewRoute) return true;
+    a = a.reviewedReportId ? journal.getByReportId(a.reviewedReportId)?.assignment : undefined;
+  }
+  return false;
+}
+
 // Only positive delivery evidence can supply a default. A later supplement can
 // replace turns.delivered, so use input rows and subtract durable submissions.
 export function outstandingAssignments(
   worker: Workspace,
   leadId: string,
   journal: ReportJournalStore,
+  editable = false,
 ): Assignment[] {
   const reports = journal.list().filter((r) => r.workerWsId === worker.id && r.assignment);
   const choices: Assignment[] = [];
@@ -70,17 +81,33 @@ export function outstandingAssignments(
       a.assignmentId !== m.id ||
       m.from?.role !== "lead" ||
       m.from.workspaceId !== leadId ||
-      m.status !== "done" ||
-      (!hasItems(a) && !a.inspectReportId && !a.objectiveId && !a.review && !a.reviewRoute)
+      (editable
+        ? m.status === "error" || m.workerInput?.finished || isInspection(a, journal)
+        : m.status !== "done") ||
+      (!editable &&
+        !hasItems(a) &&
+        !a.inspectReportId &&
+        !a.objectiveId &&
+        !a.review &&
+        !a.reviewRoute)
     )
       continue;
+    if (a.reviewRoute) {
+      const target = journal.getByReportId(a.reviewRoute.reportId);
+      if (
+        target?.leadDelivery.state !== "held_for_review" ||
+        target.reviewRoute?.inspectInputId !== a.assignmentId
+      )
+        continue;
+    }
     const used = reports.flatMap((r) =>
       r.assignment?.assignmentId === m.id ? [r.assignment] : [],
     );
     const rest = remaining(a, used);
     if (
       hasItems(rest) ||
-      (!used.length && (a.inspectReportId || a.objectiveId || a.review || a.reviewRoute))
+      (!used.length &&
+        (editable || a.inspectReportId || a.objectiveId || a.review || a.reviewRoute))
     )
       choices.push({ ...a, ...rest });
   }

@@ -291,7 +291,19 @@ const previewSchema = z.strictObject({
     .optional(),
 });
 
+const memorySchema = tomlTableSchema().pipe(
+  z.strictObject({
+    enabled: z.boolean().default(false),
+    budget_chars: z.int().min(200).max(32000).optional(),
+    max_cards: z.int().min(1).max(30).optional(),
+    min_score: z.number().min(0).max(1).optional(),
+    fact_recency_half_life_days: z.number().positive().optional(),
+    mmr_lambda: z.number().min(0).max(1).optional(),
+  }),
+);
+
 export interface AppConfig {
+  memory: z.infer<typeof memorySchema>;
   voice?: z.infer<typeof voiceSchema>;
   browser?: BrowserConfig;
   preview?: z.infer<typeof previewSchema>;
@@ -452,6 +464,7 @@ export function loadConfig(baseDir: string): AppConfig {
 
   const user = userSchema.parse(parsed.user);
   return {
+    memory: readSection(memorySchema, parsed.memory ?? {}, "memory"),
     voice: readSection(voiceSchema.optional(), parsed.voice, "voice"),
     browser: readSection(browserSchema.optional(), parsed.browser, "browser"),
     preview: readSection(previewSchema.optional(), parsed.preview, "preview"),

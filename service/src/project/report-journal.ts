@@ -37,6 +37,9 @@ export interface ReviewGitSnapshot {
 
 export interface ReviewRouteMeta {
   role: "author" | "reviewer";
+  candidate?: NonNullable<Assignment["reviewRoute"]>["candidate"];
+  commissionId?: string;
+  settlement?: "accepted" | "returned" | "escalated";
   binding: ReviewBinding;
   round: number;
   // On author reports: durable inspect inputId once routed to the reviewer.
@@ -399,11 +402,27 @@ export class ReportJournalStore {
   completeReviewRound(
     reviewerReportId: string,
     authorReportId: string,
-    authorTransition: { kind: "settle" } | { kind: "release"; leadDigest: string },
+    authorTransition:
+      { kind: "settle" } | { kind: "release"; leadDigest: string; accepted: boolean },
   ): void {
     const now = Date.now();
     const entries = this.entries.map((entry) => {
-      if (entry.reportId === reviewerReportId) return settleInternally(entry, now);
+      if (entry.reportId === reviewerReportId && entry.reviewRoute)
+        return settleInternally(
+          {
+            ...entry,
+            reviewRoute: {
+              ...entry.reviewRoute,
+              settlement:
+                authorTransition.kind === "settle"
+                  ? "returned"
+                  : authorTransition.accepted
+                    ? "accepted"
+                    : "escalated",
+            },
+          },
+          now,
+        );
       if (entry.reportId !== authorReportId) return entry;
       return authorTransition.kind === "settle"
         ? settleInternally(entry, now)

@@ -228,7 +228,8 @@ it("inspects and interacts through the CLI with an existing HTTP tab and cleans 
 it.skipIf(process.platform === "win32")(
   "closes explicitly selected active and pinned tabs in a batch of more than 200 IDs",
   async () => {
-    const home = testDirectory("bridge-tabs-");
+    // Leave room for the native host socket under the long macOS temp directory.
+    const home = testDirectory("bt-");
     const userDataDir = join(home, "profile");
     const env = { ...process.env, HOME: home };
     await exec(

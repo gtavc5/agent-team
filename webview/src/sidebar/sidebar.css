@@ -968,19 +968,19 @@
   &.running {
     background: var(--accent);
     opacity: 1;
-    animation: var(--motion-animation, pulse) 1.5s infinite;
+    animation: var(--idle-animation, pulse) 1.5s infinite;
   }
   &.waiting {
     background: transparent;
     box-shadow: var(--waiting-ring);
     opacity: 1;
-    animation: var(--motion-animation, pulse) 1.5s infinite;
+    animation: var(--idle-animation, pulse) 1.5s infinite;
   }
   &.aside {
     background: color-mix(in srgb, var(--accent) 32%, transparent);
     box-shadow: inset 0 0 0 1.5px var(--accent);
     opacity: 0.9;
-    animation: var(--motion-animation, pulse) 1.5s infinite;
+    animation: var(--idle-animation, pulse) 1.5s infinite;
   }
 }
 .task-info {
@@ -1120,6 +1120,20 @@
   flex-shrink: 0;
   color: var(--text-muted);
 }
+.task-role-icon {
+  width: 17px;
+  height: 17px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: var(--text-muted);
+  & svg {
+    width: 100%;
+    height: 100%;
+    display: block;
+  }
+}
 @container sidebar (max-width: 268px) {
   .ws-group-header:is(:hover, :focus-visible, :has(:focus-visible, [aria-expanded="true"])):has(
       .ws-group-actions
@@ -1157,7 +1171,6 @@
   .sidebar-debug-action {
     width: 18px;
   }
-  .task-name-text .task-role-isolated,
   .status-full {
     display: none;
   }
@@ -1375,7 +1388,7 @@
     border-radius: 50%;
     border: 1.5px solid var(--ring-color);
     pointer-events: none;
-    animation: ring-breathe 2.1s var(--ease-out) infinite;
+    animation: var(--idle-animation, ring-breathe) 2.1s var(--ease-out) infinite;
   }
   & > .ring-error::after {
     animation-duration: 2.3s;

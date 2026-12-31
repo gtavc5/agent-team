@@ -1,0 +1,45 @@
+.mem-archive-root {
+  font-family: var(--font-ui);
+  min-width: 0;
+  overflow-wrap: anywhere;
+  & .mem-sample-row {
+    display: grid;
+    gap: var(--space-1);
+  }
+  & .mem-pill {
+    white-space: normal;
+  }
+}
+.mem-tab-cards .mem-cards-toolbar {
+  flex-wrap: wrap;
+  min-width: 0;
+  & .mem-search-box {
+    flex: 1 1 9rem;
+  }
+  & .mem-archive-actions {
+    display: inline-flex;
+    flex-wrap: nowrap;
+    align-items: center;
+    gap: var(--space-1);
+    font-family: var(--font-ui);
+  }
+  & .mem-archive-toggle[aria-expanded="true"] {
+    background: var(--accent-soft);
+    color: var(--accent-text);
+  }
+}
+
+.mem-root .mem-archive-actions .panel-btn.mem-archive-toggle {
+  padding-inline: var(--space-1);
+  & .mem-caret {
+    width: 10px;
+    transition: transform var(--motion-fast) var(--ease-out);
+  }
+  &[aria-expanded="true"] .mem-caret {
+    transform: rotate(90deg);
+  }
+}
+.mem-inactive-list > h4 {
+  color: var(--text-secondary);
+  font-size: var(--fs-meta);
+}

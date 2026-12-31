@@ -194,7 +194,7 @@ export const chatCatalog = {
     "zh-CN": "封存会停止其所有会话，并使其历史记录、看板和笔记永久只读。",
   },
   deleteProject: { en: "Delete project", "zh-CN": "删除项目" },
-  deleteProjectTitle: { en: "Delete project {name}", "zh-CN": "删除项目 {name}" },
+  deleteProjectTitle: { en: "Delete project {name}?", "zh-CN": "删除项目 {name}？" },
   deleteProjectBody: {
     en: "Deletes its lead session, objectives and notes.{kept}",
     "zh-CN": "将删除其主会话、目标和笔记。{kept}",
@@ -297,23 +297,22 @@ export const chatCatalog = {
   effortTitle: { en: "Effort: {effort}", "zh-CN": "推理强度：{effort}" },
   fastMode: { en: "Fast mode", "zh-CN": "快速模式" },
   fastChip: { en: "⚡ fast", "zh-CN": "⚡ 快速" },
-  context: {
-    en: "Context: {tokens} / {window} tokens",
-    "zh-CN": "上下文：{tokens} / {window} tokens",
+  context: { en: "Context: {usage}", "zh-CN": "上下文：{usage}" },
+  contextEstimate: { en: "Context estimate: {usage}", "zh-CN": "上下文估算：{usage}" },
+  contextUsage: {
+    en: "{tokens} / {window} tokens (exact)",
+    "zh-CN": "{tokens} / {window} tokens（精确）",
   },
+  contextUsageEstimate: {
+    en: "{tokens} / {window} tokens (estimated)",
+    "zh-CN": "{tokens} / {window} tokens（估算）",
+  },
+  contextUsageUnknown: { en: "Unknown", "zh-CN": "未知" },
   contextUnknown: { en: "ctx unknown", "zh-CN": "上下文占用未知" },
-  contextEstimate: {
-    en: "Context estimate: {tokens} / {window} tokens",
-    "zh-CN": "上下文估算：{tokens} / {window} tokens",
-  },
-  contextChip: {
-    en: "ctx {tokens} / {window} ({pct}%)",
-    "zh-CN": "上下文 {tokens} / {window}（{pct}%）",
-  },
-  openContext: {
-    en: "Open session context, {pct}% / {window}",
-    "zh-CN": "打开会话上下文，{pct}% / {window}",
-  },
+  activeMemories: { en: "Active memories: {count}", "zh-CN": "生效记忆：{count}" },
+  memoryTextOnly: { en: "text search only", "zh-CN": "仅文本搜索" },
+  replyContext: { en: "Reply context and memory", "zh-CN": "回复上下文与记忆" },
+  replyContextLoadFailed: { en: "Could not load reply context.", "zh-CN": "无法加载回复上下文。" },
   outputSpeedChip: { en: "{tps} tok/s", "zh-CN": "{tps} tok/s" },
   outputSpeedBasisDecode: { en: "output / decode", "zh-CN": "输出 / 解码耗时" },
   outputSpeedBasisModel: { en: "output / model", "zh-CN": "输出 / 模型耗时" },
@@ -432,11 +431,11 @@ export const chatCatalog = {
   close: { en: "Close", "zh-CN": "关闭" },
   retry: { en: "Retry", "zh-CN": "重试" },
   sessionStats: { en: "Session stats", "zh-CN": "会话统计" },
-  sessionContext: { en: "Session context", "zh-CN": "会话上下文" },
-  loadingSessionContext: { en: "Loading session context…", "zh-CN": "正在加载会话上下文…" },
-  sessionContextLoadFailed: {
-    en: "Could not load session context.",
-    "zh-CN": "无法加载会话上下文。",
+  memory: { en: "Memory", "zh-CN": "记忆" },
+  loadingMemory: { en: "Loading memory…", "zh-CN": "正在加载记忆…" },
+  memoryLoadFailed: {
+    en: "Could not load memory panel.",
+    "zh-CN": "无法加载记忆面板。",
   },
   settingsTitle: { en: "Channels & Config", "zh-CN": "渠道与配置" },
   settingsSubtitle: { en: "Providers, models & presets", "zh-CN": "模型渠道、预设与运行配置" },

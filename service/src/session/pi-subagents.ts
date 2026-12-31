@@ -104,7 +104,8 @@ type Card = {
   provisional?: boolean;
 };
 
-type ToolOutcome = { isError?: boolean; content?: string };
+const parentStop = "Stopped with the parent turn (user Stop).";
+type ToolOutcome = { userStop?: boolean; isError?: boolean; content?: string };
 
 type CallMode = "ignore" | "launch" | "foreground";
 type Run = {
@@ -122,6 +123,8 @@ export class PiSubagents {
   private calls = new Map<string, CallMode>();
   private seeds = new Map<string, Map<string, Seed>>();
   private hints = new Map<string, Map<string, TerminalHint>>();
+  // Unlike async runners these controls live only in this Pi process.
+  private detached = new Map<string, { runId: string; metadataPath?: string }>();
   private active: Map<string, Target>;
   private dirty = false;
   private wantSnapshot = false;
@@ -188,17 +191,47 @@ export class PiSubagents {
     if (byChild.size) this.hints.set(completion.runId, byChild);
   }
 
-  // Non-cancellable cards belong to synchronous foreground tool calls and die with the parent process.
-  endForeground() {
+  get hasBackgroundWork() {
+    return this.active.size > 0 || this.detached.size > 0;
+  }
+
+  onForegroundComplete(event: Row) {
+    const run = text(event.runId),
+      status = statusOf(event.state);
+    if (!run || !status || isLive(status)) return;
+    // A workflow card uses the outer call and workflow key, but the bus
+    // reports the inner single run. A single receipt uses step:index.
+    const id =
+      Array.from(this.detached).find(([, d]) => d.runId === run)?.[0] ??
+      key(run, `step:${count(event.taskIndex) ?? 0}`);
+    const card = this.cards.get(id);
+    if (!card?.foreground || !isLive(card.info.status)) return;
+    const { run: group, child } = card.foreground;
+    const meta = foregroundMetadata(this.owner(), run, this.detached.get(id)?.metadataPath);
+    this.project(
+      group,
+      child,
+      { ...meta, runId: run, sessionFile: event.sessionFile },
+      status,
+      text(event.summary),
+    );
+  }
+
+  endForeground({ processExit = false, userStop = false } = {}) {
     this.calls.clear();
     this.seeds.clear();
     for (const card of this.cards.values()) {
-      const { info } = card;
-      if (isLive(info.status) && !info.cancellable) {
-        card.info = { ...info, status: "stopped" };
-        card.trace = undefined;
-        this.show("subagent_done", card.info);
-      }
+      const { info, foreground } = card;
+      if (!foreground || !isLive(info.status)) continue;
+      const detached = this.detached.has(info.taskId);
+      if (detached && !processExit) continue;
+      this.project(
+        foreground.run,
+        foreground.child,
+        {},
+        "stopped",
+        detached ? "Pi process ended." : userStop ? parentStop : undefined,
+      );
     }
   }
 
@@ -302,8 +335,26 @@ export class PiSubagents {
       count(usage.toolUses ?? data.toolUses ?? data.toolCount ?? activity.toolCount) ??
       trace?.toolUses;
     const duration = count(data.durationMs ?? activity.durationMs);
-    const since = card?.since ?? (count(data.startedAt) || Date.now());
-    const elapsed = duration ?? previous?.usage?.durationMs;
+    const since = card?.since ?? (count(data.startedAt) || Date.now() - (duration ?? 0));
+    const observedMs = Date.now() - since;
+    const elapsed =
+      duration ??
+      (!live && !background && card && observedMs > 0
+        ? Math.max(previous?.durationMs ?? 0, observedMs)
+        : previous?.durationMs);
+    if (!live) this.detached.delete(taskId);
+    const detached = this.detached.has(taskId);
+    if (status === "failed") {
+      const blocker =
+        trace?.blocker ??
+        [output, text(data.error), trace?.finalText]
+          .map((v) => v?.match(/^(?:Supervisor unavailable|Acceptance rejected):[^\n]*/m)?.[0])
+          .find(Boolean);
+      if (blocker) {
+        status = "rejected";
+        output = blocker;
+      }
+    }
     const provisional = !output || output.startsWith("Transcript tail:\n");
     const parsedModel = splitModelThinking(text(data.model) ?? previous?.model);
     const normalizedModel = normalizeSubagentModel(
@@ -322,23 +373,25 @@ export class PiSubagents {
       effort: normalizedModel.effort ?? previous?.effort,
       lastTool:
         trace?.lastTool ?? text(activity.currentTool ?? data.currentTool) ?? previous?.lastTool,
-      summary: live
-        ? (text(data.progressText) ?? text(data.summary) ?? activityText ?? previous?.summary)
-        : ((provisional ? trace?.finalText : output) ??
-          output ??
-          text(data.summary) ??
-          previous?.summary),
+      summary: detached
+        ? "Detached · running in background"
+        : live
+          ? (text(data.progressText) ?? text(data.summary) ?? activityText ?? previous?.summary)
+          : ((provisional ? trace?.finalText : output) ??
+            output ??
+            text(data.summary) ??
+            previous?.summary),
       usage:
         tokens == null && toolUses == null && !previous?.usage
           ? undefined
           : {
               totalTokens: tokens,
               toolUses: toolUses ?? previous?.usage?.toolUses ?? 0,
-              durationMs: elapsed ?? previous?.usage?.durationMs ?? 0,
+              durationMs: elapsed,
             },
-      durationMs: live && background ? undefined : (duration ?? previous?.durationMs),
+      durationMs: live && background ? undefined : elapsed,
       status,
-      cancellable: !!background && live,
+      cancellable: (!!background || detached) && live,
     };
 
     const events = live ? updatedTrace : trace?.withoutFinalAnswer(info.summary, updatedTrace);
@@ -387,8 +440,8 @@ export class PiSubagents {
   private settleCall(callId: string, outcome?: ToolOutcome, seeds?: Map<string, Seed>) {
     // pi-subagents throws on foreground tool errors (finalizeToolResult), so Pi emits
     // tool_execution_end with details: {}. Settle any live foreground cards bound to this call.
-    const status: Status = outcome?.isError ? "failed" : "stopped";
-    const output = text(outcome?.content)?.trim();
+    const status: Status = outcome?.isError && !outcome.userStop ? "failed" : "stopped";
+    const output = outcome?.userStop ? parentStop : text(outcome?.content)?.trim();
     for (const card of this.cards.values()) {
       const fg = card.foreground;
       if (fg?.callId !== callId || !isLive(card.info.status) || card.info.cancellable) continue;
@@ -472,29 +525,34 @@ export class PiSubagents {
     else progress.forEach(merge);
     results.forEach(merge);
     for (const entry of rows(row(details.workflow).trace)) {
-      if (entry.operation !== "run" || !text(entry.runId) || count(entry.durationMs) == null)
-        continue;
+      if (entry.operation !== "run") continue;
       const child = children.get(text(entry.key) ?? "");
-      if (child && child.runId === entry.runId) child.durationMs = entry.durationMs;
+      if (!child || child.runId !== entry.runId) continue;
+      if (count(entry.durationMs) != null) child.durationMs = entry.durationMs;
+      if (text(entry.error)) child.error = entry.error;
     }
 
     for (const [child, data] of children) {
       const exec = row(data.execution);
       const execStatus = text(exec.status);
       const output = text(data.finalOutput) ?? text(data.error) ?? text(exec.error);
-      if (execStatus === "detached" || data.detached === true) {
-        const existing = this.cards.get(key(run, child));
-        if (done && existing && isLive(existing.info.status) && !existing.info.cancellable) {
-          this.project(
-            run,
-            child,
-            data,
-            "stopped",
-            output,
-            callId,
-            seeds?.get(child) ?? seeds?.get(""),
-          );
-        }
+      if (execStatus === "detached" || data.detached === true || data.state === "detached") {
+        const id = key(run, child),
+          existing = this.cards.get(id);
+        if (existing && !isLive(existing.info.status)) continue;
+        this.detached.set(id, {
+          runId: text(data.runId) ?? run,
+          metadataPath: text(row(data.artifactPaths).metadataPath),
+        });
+        this.project(
+          run,
+          child,
+          data,
+          "running",
+          undefined,
+          callId,
+          seeds?.get(child) ?? seeds?.get(""),
+        );
         continue;
       }
       const mapped = statusOf(execStatus) ?? statusOf(data.status) ?? statusOf(data.state);
@@ -517,12 +575,15 @@ export class PiSubagents {
               ? "queued"
               : "running";
       if (!status) continue;
+      const stopped =
+        outcome?.userStop &&
+        (status === "stopped" || (status === "failed" && output === "This operation was aborted"));
       this.project(
         run,
         child,
         data,
-        status,
-        done ? output : undefined,
+        stopped ? "stopped" : status,
+        stopped ? parentStop : done || status === "failed" ? output : undefined,
         callId,
         seeds?.get(child) ?? seeds?.get(""),
       );
@@ -774,6 +835,8 @@ export class PiSubagents {
   }
 
   async stop(taskId: string, owner: string | null, root?: string, live = true) {
+    const foreground = this.detached.get(taskId);
+    if (foreground && live) return this.request("interrupt", { id: foreground.runId });
     const target = this.active.get(taskId);
     if (!target) throw new Error("Subagent is not cancellable");
     if (live) {
@@ -930,5 +993,22 @@ function artifact(dir: string, name: unknown): string | undefined {
     }
     const { bytes, truncated } = readBounded(cur, 120 * 1024);
     return bytes.toString() + (truncated ? "\n[output truncated]" : "");
+  });
+}
+
+// The foreground-complete bus event carries output and the child file, but
+// no counters. The receipt points at metadata rewritten on actual exit.
+function foregroundMetadata(owner: string | null, run: string, file?: string) {
+  if (!owner || !file || !path.isAbsolute(owner)) return;
+  const dir = path.join(path.dirname(owner), "subagent-artifacts");
+  if (path.dirname(file) !== dir) return;
+  return optional(() => {
+    const meta = row(
+      JSON.parse(
+        readBounded(file, 1024 * 1024, "Oversized subagent metadata", dir).bytes.toString(),
+      ),
+    );
+    if (meta.runId !== run || meta.exitCode === -2) return;
+    return { durationMs: meta.durationMs, toolCount: meta.toolCount, usage: meta.usage };
   });
 }

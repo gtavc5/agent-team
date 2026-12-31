@@ -140,6 +140,8 @@ export interface ReviewBinding {
 }
 
 export interface ReviewRouteContext {
+  candidate?: { cwd: string; branch?: string; headSha?: string; trackedClean?: boolean };
+  priorEvidenceReportId?: string;
   reportId: string;
   authorWsId: string;
   authorName: string;
@@ -165,7 +167,8 @@ export interface Assignment extends WorkScope, WorkReferences {
   assignmentId: string;
   reviewedReportId?: string;
   review?: ReviewBinding;
-  reviewCancelled?: string;
+  startSha?: string;
+  reviewProxy?: WireMessage["reviewProxy"];
   reviewRoute?: ReviewRouteContext;
   reviewRound?: number;
   stopped?: true;
@@ -186,6 +189,8 @@ export interface Message extends Omit<WireMessage, "events" | "localCommand"> {
   asideQuote?: { fromAgent: string; content: string };
   // Queued-message bookkeeping: the fully built prompt to dispatch (kept on the message so queues survive restarts).
   queuedEnvelope?: PromptEnvelope;
+  // Capture original prose before queue persistence. Only confirmed delivery can submit it.
+  pendingSubmission?: Pick<UserSubmission, "text" | "timeZone" | "projectId">;
   dispatchAttempt?: DispatchAttempt;
   assignment?: Assignment;
   // Captured at confirmed delivery, before queuedFor is cleared. Admission
@@ -220,11 +225,22 @@ export interface RetiredAgentSession {
   lastPromptTokens: number | null;
 }
 
+export interface DeliveredMemory {
+  version: number;
+  digest: string;
+}
+interface MemoryDelivery {
+  epoch: string;
+  cards: [string, DeliveredMemory][];
+}
+
 export interface AgentState extends AgentInfo {
   roomCursor?: number;
   session: SessionState;
-  /** Total successful clear operations, independent of the retired history cap. */
   codexHandoff?: true;
+  memoryBlockedIds?: string[];
+  memoryDelivery?: MemoryDelivery;
+  /** Total successful clear operations, independent of the retired history cap. */
   clearCount?: number;
   /** Materialized retired sessions, newest first, capped at MAX_RETIRED_SESSIONS. */
   retiredSessions?: RetiredAgentSession[];
@@ -345,6 +361,7 @@ export type AgentDispatchPhase =
       replied: boolean;
       roomThrough?: number;
       replyTo?: string;
+      memory?: Message["memory"];
       deliveryTimer?: ReturnType<typeof setTimeout>;
     }
   | { readonly kind: "probing_recovery" };
@@ -413,6 +430,8 @@ export interface AgentEntry {
   info: AgentInfo;
   session: HostSessionHandle;
   codexHandoff?: true;
+  memoryBlockedIds?: string[];
+  memoryDelivery?: MemoryDelivery;
   clearCount: number;
   retiredSessions: RetiredAgentSession[];
   handler: (event: StreamEvent, meta?: SessionEventMeta) => void;
@@ -454,7 +473,17 @@ export interface ManualInputAdmission {
   committed(): void;
 }
 
+export interface UserSubmission {
+  workspaceId: string;
+  projectId?: string;
+  messageId: string;
+  timestamp: number;
+  timeZone: string;
+  text: string;
+}
+
 export interface DispatchCallbacks {
+  onUserSubmission?: (submission: UserSubmission, prior?: readonly UserSubmission[]) => void;
   geminiPools?: Pick<
     GeminiPoolRouter,
     "select" | "exhausted" | "unavailable" | "activated" | "catalogKnown"

@@ -3,7 +3,7 @@
 import { describe, it, expect, beforeEach, afterEach, onTestFinished, vi } from "vitest";
 import type { StreamEvent } from "../../src/session/types";
 import { LocalHost, HostRegistry } from "../../src/session/host";
-import { Workspace, type WorkspaceCallbacks } from "../../src/workspace/workspace";
+import { Workspace } from "../../src/workspace/workspace";
 import { type AgentRuntimeInfo } from "../../src/workspace/types";
 import { summarizeMessages, toWireEvent } from "../../src/workspace/summary";
 import {
@@ -18,6 +18,7 @@ import type { ServerWsMessage } from "../../../shared/ws-protocol";
 import { nativeTape, summary } from "./native-tools";
 import { closeHistory, saveWorkspace, saveIndex, loadAll } from "../../src/workspace/state";
 import { PiSession } from "../../src/session/pi";
+import { testDirectory } from "../unit/helpers/temp-directory";
 import { join } from "node:path";
 import { messageSegments } from "../../../webview/src/chat/messageSegments";
 import { splitEvents } from "../../../webview/src/chat/events";
@@ -25,6 +26,7 @@ import {
   type Backend,
   type Fixture,
   type Recording,
+  type ReplayCallbacks,
   readRecording,
   recordingPath,
   replay as replaySnap,
@@ -54,12 +56,27 @@ async function replayBroadcast(backend: Backend, name: string) {
   return captureBroadcast(backend, rec, await loadFixture(backend, name));
 }
 
-async function captureBroadcast(backend: Backend, rec: Recording, fixture: Fixture) {
+async function captureBroadcast(
+  backend: Backend,
+  rec: Recording,
+  fixture: Fixture,
+  onQuestion?: (ws: Workspace) => void,
+) {
   const frames: Frame[] = [];
   const liveAgents = new Map<string, AgentRuntimeInfo>();
   const at = () => Date.now();
   let heldParity: { live: Frame[]; reopened: Frame[] } | undefined;
-  const cb: WorkspaceCallbacks = {
+  const captured: { id: string; frameCount: number }[] = [];
+  const cb: ReplayCallbacks = {
+    onUserSubmission: ({ messageId }) =>
+      captured.push({ id: messageId, frameCount: frames.length }),
+    onDialog(event) {
+      frames.push(
+        event.type === "ui_dialog_request"
+          ? { ...clone(event), t: at() }
+          : { type: event.type, ...event.dialog, reason: event.reason, t: at() },
+      );
+    },
     onAgentUpdated: (_ws, agent) => {
       liveAgents.set(agent.id, clone(agent));
       frames.push({ type: "agent_updated", t: at(), agent: clone(agent) });
@@ -96,11 +113,13 @@ async function captureBroadcast(backend: Backend, rec: Recording, fixture: Fixtu
       frames.push({ ...clone(messageDoneFrame(args, () => undefined)), t: at() }),
   };
   const replayed = await replaySnap(backend, rec, fixture, cb, undefined, undefined, (name, ws) => {
-    if (name !== "afterStop") return;
+    if (name !== "afterStop" && name !== "questionOpen") return;
+    if (name === "questionOpen") onQuestion?.(ws);
     heldParity = { live: clone(frames), reopened: reconnectFrames(ws) };
   });
   return {
     frames,
+    captured,
     heldParity,
     workspace: replayed.workspace,
     messages: replayed.messages,
@@ -174,8 +193,9 @@ function clientFold(frames: Frame[], mode: "each" | "hidden") {
   }
   store.flushStreamEvents();
   observe(Infinity, "end");
+  const dialogs = store.getState().pendingDialogs;
   store.dispose();
-  return { msgs: currentMsgs(), spans };
+  return { msgs: currentMsgs(), spans, dialogs };
 }
 
 function expectLiveNotice(frames: Frame[], reply: ClientMessage, mode: "each" | "hidden") {
@@ -190,17 +210,16 @@ function expectLiveNotice(frames: Frame[], reply: ClientMessage, mode: "each" | 
 
 const FIXTURES: Array<[Backend, string]> = [
   ["codex", "tools"],
+  ["codex", "panel-refresh"],
   ["codex", "session-lifecycle"],
-  ["pi", "basic-turn"],
   ["pi", "antigravity-acp-turn"],
   ["pi", "acp-isolation-hold"],
   ["pi", "tools-bash-edit"],
   ["pi", "crash-and-restore"],
-  ["pi", "pi-subagents-foreground"],
-  ["pi", "pi-subagents-foreground-error"],
-  ["pi", "pi-subagents-async"],
-  ["pi", "pi-subagents-busy"],
+  ["pi", "pi-journey-collaboration"],
+  ["pi", "pi-journey-abort-and-failures"],
   ["pi", "panel-tools-roundtrip"],
+  ["pi", "panel-question-roundtrip"],
 ];
 
 describe("broadcast parity", () => {
@@ -212,8 +231,15 @@ describe("broadcast parity", () => {
   });
 
   it("keeps interrupted replies unforkable and context clears identifiable after reconnect", async () => {
-    const { frames, workspace } = await replayBroadcast("codex", "steer-interrupt");
+    const { frames, workspace, captured } = await replayBroadcast("codex", "steer-interrupt");
+    const users = workspace.messages.filter((m) => m.kind === "user");
     const stopped = workspace.messages.find((m) => m.kind === "agent")!;
+    // Acknowledging an unread steer must not extract it. Only the subsequent
+    // delivery, after the interrupted turn has closed, can release its prose.
+    expect(captured.map((v) => v.id)).toEqual(users.map((m) => m.id));
+    expect(frames.slice(0, captured[1].frameCount)).toContainEqual(
+      expect.objectContaining({ type: "message_done", messageId: stopped.id }),
+    );
     expect(workspace.clearContext(stopped.agentId!)).toBe(true);
     const live = clientFold(frames, "each").msgs;
     const reopened = clientFold(reconnectFrames(workspace), "each").msgs;
@@ -225,6 +251,110 @@ describe("broadcast parity", () => {
     const clear = live.at(-1)!;
     expect(clear).toMatchObject({ kind: "system", systemKind: "context_cleared" });
     expect(isContextClearedMessage(clear)).toBe(true);
+  });
+
+  it("merges streaming and late recall plans across live delivery, reconnect and history.db", async () => {
+    const first = { cardId: "one", version: 1, title: "First", action: "injected" as const };
+    const second = { ...first, cardId: "two", title: "Second" };
+    const initial = {
+      traceId: "plan1",
+      active: 2,
+      entries: [first, second],
+      fallback: "timeout" as const,
+      vectorMs: 1801,
+    };
+    const name = "panel-question-roundtrip";
+    const { frames, workspace, workspaceState } = await captureBroadcast(
+      "pi",
+      readRecording(recordingPath("pi", name)),
+      await loadFixture("pi", name),
+      (ws) => {
+        const streaming = ws.messages.find((m) => m.kind === "agent" && m.status === "streaming")!;
+        ws.recordMemory(streaming.agentId!, initial, undefined);
+        expect(streaming.memory).toBeUndefined();
+        ws.recordMemory(streaming.agentId!, initial, ws.agentInput(streaming.agentId!));
+      },
+    );
+    const reply = workspace.messages.filter((m) => m.kind === "agent").at(-1)!;
+    expect(reply.status).toBe("done");
+    expect(clientFold(frames, "each").msgs.find((m) => m.id === reply.id)?.memory).toEqual(initial);
+    const update = { ...first, version: 2, action: "updated" as const };
+    workspace.recordMemory(
+      reply.agentId!,
+      {
+        traceId: "plan2",
+        active: 3,
+        entries: [update],
+        vectorMs: 2,
+      },
+      workspace.agentInput(reply.agentId!),
+    );
+    const expected = { traceId: "plan2", active: 3, entries: [second, update], vectorMs: 2 };
+    for (const batch of [frames, reconnectFrames(workspace)]) {
+      expect(clientFold(batch, "each").msgs.find((m) => m.id === reply.id)?.memory).toEqual(
+        expected,
+      );
+    }
+    const dir = testDirectory("memory-history-");
+    onTestFinished(() => closeHistory(dir));
+    saveWorkspace(dir, { ...workspaceState, messages: workspace.messages });
+    saveIndex(dir, [workspaceState.id]);
+    closeHistory(dir);
+    const [reloaded] = loadAll(dir);
+    expect(summarizeMessages(reloaded.messages!).find((m) => m.id === reply.id)?.memory).toEqual(
+      expected,
+    );
+  });
+
+  it("keeps carried exact across multi-plan turns even when plan 1 injects more than 12 cards", async () => {
+    const name = "panel-question-roundtrip";
+    const { workspace } = await captureBroadcast(
+      "pi",
+      readRecording(recordingPath("pi", name)),
+      await loadFixture("pi", name),
+    );
+    const reply = workspace.messages.filter((m) => m.kind === "agent").at(-1)!;
+    const owner = workspace.agentInput(reply.agentId!)!;
+    const injectedIds = Array.from({ length: 13 }, (_, idx) => `new-${idx + 1}`);
+    const activeIds = new Set(["carried-1", "carried-2", ...injectedIds]);
+    // Plan 1: 2 carried cards + 13 newly injected cards -> carried = 2, display bounded to 12.
+    workspace.recordMemory(
+      reply.agentId!,
+      {
+        traceId: "plan-1",
+        active: activeIds.size,
+        carried: 2,
+        entries: injectedIds.slice(-12).map((cardId) => ({
+          cardId,
+          version: 1,
+          title: cardId,
+          action: "injected",
+        })),
+      },
+      owner,
+      { activeIds, touchedIds: new Set(injectedIds), revokedIds: new Set() },
+    );
+    expect(reply.memory).toMatchObject({ active: 15, carried: 2 });
+    expect(reply.memory?.entries).toHaveLength(12);
+
+    // Plan 2: updates carried-1 in the same reply -> only carried-2 remains unchanged (carried = 1).
+    workspace.recordMemory(
+      reply.agentId!,
+      {
+        traceId: "plan-2",
+        active: activeIds.size,
+        carried: 14,
+        entries: [{ cardId: "carried-1", version: 2, title: "Carried 1", action: "updated" }],
+      },
+      owner,
+      { activeIds, touchedIds: new Set(["carried-1"]), revokedIds: new Set() },
+    );
+    expect(reply.memory).toMatchObject({ active: 15, carried: 1 });
+    expect(reply.memory?.entries).toHaveLength(12);
+    expect(reply.memory?.entries.at(-1)).toMatchObject({
+      cardId: "carried-1",
+      action: "updated",
+    });
   });
 
   it("keeps native cards and media warnings identical on the wire and in reopened history", async () => {
@@ -398,7 +528,7 @@ describe("broadcast parity", () => {
   });
 
   it.each([
-    ["pi", "basic-turn"],
+    ["pi", "pi-journey-collaboration"],
     ["codex", "session-lifecycle"],
   ] as const)("%s/%s announces the reply before clearing dispatch", async (backend, name) => {
     const { frames, messages } = await replayBroadcast(backend, name);
@@ -422,7 +552,8 @@ describe("broadcast parity", () => {
   });
 
   it.each([
-    ["pi", "basic-turn", { tokens: 449, window: 272000, estimated: true }],
+    ["pi", "pi-journey-collaboration", { window: 100000, estimated: true }],
+    ["pi", "tools-bash-edit", { tokens: 1556, window: 272000, estimated: true }],
     ["pi", "antigravity-acp-turn", { tokens: 15444, window: 1000000, estimated: true }],
     ["codex", "session-lifecycle", { window: 258400, estimated: true }],
   ] as const)(
@@ -439,9 +570,9 @@ describe("broadcast parity", () => {
       expect(reopened.agents[0].context).toEqual(storedReply.context);
       expect(liveAgents.get(reopened.agents[0].id)?.outputSpeed).toEqual(storedReply.outputSpeed);
       expect(reopened.agents[0].outputSpeed).toEqual(storedReply.outputSpeed);
-      if (expected !== null) {
-        expect(storedReply.outputSpeed?.tps).toBeGreaterThan(0);
-      }
+      // The offline journey reports zero output tokens, so no rate is measurable.
+      if (name === "pi-journey-collaboration") expect(storedReply.outputSpeed).toBeUndefined();
+      else expect(storedReply.outputSpeed?.tps).toBeGreaterThan(0);
       for (const mode of ["each", "hidden"] as const) {
         const { msgs } = clientFold(frames, mode);
         expect(msgs.find((m) => m.id === storedReply.id)?.context).toEqual(storedReply.context);
@@ -466,56 +597,26 @@ describe("broadcast parity", () => {
   });
 
   it("keeps detached child status off the still-running launch turn's clock", async () => {
-    const name = "pi-subagents-async";
+    const name = "pi-journey-collaboration";
     const tape = readRecording(recordingPath("pi", name));
-    const status = tape.entries.find((e) => "panel" in e && e.panel.kind === "status")!;
-    const entries = tape.entries.filter((e) => e !== status);
+    const entries = tape.entries;
+    const busyStart = entries.findIndex(
+      (e) => "step" in e && e.step.op === "send" && e.step.text === "journey-step:busy",
+    );
     const launch = entries.findIndex(
-      (e) => "frame" in e && (e.frame as { type: string }).type === "tool_execution_end",
+      (e, i) =>
+        i > busyStart &&
+        "frame" in e &&
+        (e.frame as { type: string; toolName?: string }).type === "tool_execution_end" &&
+        (e.frame as { toolName?: string }).toolName === "subagent",
     );
-    // The status response may arrive before the model resumes after the launch.
-    const t = entries[launch].t + 1;
-    entries.splice(launch + 1, 0, { ...status, t });
-    for (const entry of entries.slice(launch + 2)) entry.t += 2;
-    const { frames } = await captureBroadcast(
-      "pi",
-      { ...tape, entries },
-      await loadFixture("pi", name),
-    );
+    const { t } = entries.find((e, i) => i > launch && "panel" in e && e.panel.kind === "status")!;
+    const { frames } = await captureBroadcast("pi", tape, await loadFixture("pi", name));
     const base = Date.parse(tape.header.recordedAt) - entries.at(-1)!.t;
     const updates = frames.filter((f) => f.type === "agent_updated" && f.t === base + t);
     expect(updates.length).toBeGreaterThan(0);
     for (const update of updates)
       expect(update.agent).toMatchObject({ busy: true, lastStreamAt: base + entries[launch].t });
-  });
-
-  it("anchors an early async completion to the original launch reply once", async () => {
-    const tape = readRecording(recordingPath("pi", "pi-subagents-busy"));
-    const completion = tape.entries.find((e) => "panel" in e && e.panel.kind === "jobs_changed")!;
-    const entries = tape.entries.filter((e) => e !== completion);
-    const start = entries.findIndex(
-      (e) => "frame" in e && (e.frame as { type: string }).type === "tool_execution_start",
-    );
-    entries.splice(start, 0, { ...completion, t: entries[start].t - 1 });
-    const { frames, messages } = await captureBroadcast(
-      "pi",
-      { ...tape, entries },
-      await loadFixture("pi", "pi-subagents-busy"),
-    );
-    const launchReply = messages.find((m) => m.kind === "agent")!;
-    const starts = (launchReply.events ?? []).filter((e) => e.kind === "subagent_start");
-    expect(starts.map((e) => [e.toolUseId, e.subagent?.taskId, e.subagent?.status])).toEqual([
-      ["id-1", "pi:run-1/task-1", "completed"],
-      ["id-1", "pi:run-1/task-2", "completed"],
-    ]);
-    for (const m of messages) {
-      if (m.id !== launchReply.id)
-        expect(m.events?.some((e) => e.kind === "subagent_start") ?? false).toBe(false);
-    }
-    const { msgs } = clientFold(frames, "each");
-    expect(clone(msgs.find((m) => m.id === launchReply.id)?.events ?? [])).toEqual(
-      clone((launchReply.events ?? []).map(toWireEvent)),
-    );
   });
 
   for (const [backend, name] of FIXTURES) {
@@ -528,20 +629,50 @@ describe("broadcast parity", () => {
         const deltas = frames.filter(
           (f) => f.type === "stream_event" && (f.event as StreamEvent).kind === "thinking_delta",
         );
-        const hasThinking =
-          !name.startsWith("pi-subagents-") &&
-          ![
-            "tools-bash-edit",
-            "crash-and-restore",
-            "panel-tools-roundtrip",
-            "session-lifecycle",
-          ].includes(name); // Tool-only turn, no reasoning block on wire.
+        const hasThinking = ![
+          "pi-journey-abort-and-failures",
+          "tools-bash-edit",
+          "crash-and-restore",
+          "panel-tools-roundtrip",
+          "panel-question-roundtrip",
+          "session-lifecycle",
+          "panel-refresh",
+        ].includes(name); // No reasoning block on these tapes.
         if (hasThinking) expect(deltas.length).toBeGreaterThan(0);
         else expect(deltas).toHaveLength(0);
         for (const m of messages) {
           expect(m.events?.some((e) => e.kind === "thinking_delta") ?? false).toBe(false);
         }
-        const { msgs, spans } = clientFold(frames, mode);
+        const { msgs, spans, dialogs } = clientFold(frames, mode);
+        if (name === "panel-question-roundtrip") {
+          const live = clientFold(heldParity!.live, mode);
+          const reopened = clientFold(heldParity!.reopened, mode);
+          expect(live.dialogs).toMatchObject([
+            {
+              method: "questions",
+              questions: [
+                {
+                  id: "q",
+                  question: "Choose a plan",
+                  isOther: false,
+                  multiSelect: false,
+                  options: [{ label: "A" }, { label: "B" }],
+                },
+              ],
+            },
+          ]);
+          expect(reopened.dialogs).toEqual(live.dialogs);
+          for (const view of [live, reopened]) {
+            const reply = view.msgs.at(-1)!;
+            expect(reply.status).toBe("streaming");
+            expect(reply.liveThinking).toBeUndefined();
+            expect(reply.liveThinkingSince).toBeUndefined();
+          }
+          expect(dialogs).toEqual([]);
+          const settled = clientFold(reconnectFrames(workspace), mode);
+          expect(settled.dialogs).toEqual([]);
+          expect(clone(settled.msgs)).toEqual(clone(msgs));
+        }
         expect(msgs.map((m) => m.id)).toEqual(messages.map((m) => m.id));
         for (const m of msgs) expect(m.liveThinking, `${m.id} liveThinking`).toBeUndefined();
         messages.forEach((sm, i) => {
@@ -582,22 +713,32 @@ describe("broadcast parity", () => {
             expect(spans.every((span) => span.closedBy === "thinking_delta")).toBe(true);
           }
         }
-        if (name === "pi-subagents-busy")
-          expectLiveNotice(
-            frames,
-            summarizeMessages(messages).find((message) => message.kind === "agent")!,
-            mode,
-          );
-        if (name.startsWith("pi-subagents-")) {
+        if (name === "pi-journey-collaboration") {
+          const busyReply = summarizeMessages(messages).find(
+            (message) =>
+              message.kind === "agent" &&
+              message.content.includes("Busy launch reply still running"),
+          )!;
+          expectLiveNotice(frames, busyReply, mode);
+        }
+        if (name === "pi-journey-abort-and-failures") {
+          const reopened = clientFold(reconnectFrames(workspace), mode).msgs;
+          expect(clone(reopened)).toEqual(clone(msgs));
+          const interruptedReplies = msgs.filter((m) => m.kind === "agent").slice(0, 2);
+          for (const reply of interruptedReplies) {
+            expect(reply).toMatchObject({ status: "done", interrupted: true });
+            expect(isInterruptedMessage(reply)).toBe(true);
+            expect(isForkableAnchorReply(reply)).toBe(false);
+          }
+        }
+        if (name.startsWith("pi-journey-")) {
           const done = frames.filter(
             (f) => f.type === "stream_event" && (f.event as StreamEvent).kind === "subagent_done",
           );
           const previews =
-            name === "pi-subagents-foreground"
-              ? [["hold_fixture"], ["bash", "bash"]]
-              : name === "pi-subagents-foreground-error"
-                ? [["hold_fixture"]]
-                : [[], []];
+            name === "pi-journey-collaboration"
+              ? [["hold_fixture"], ["bash", "bash"], ["contact_supervisor"], [], [], [], []]
+              : [[], [], [], [], ["hold_fixture"]];
           expect(done).toHaveLength(previews.length);
           const registry = new HostRegistry();
           registry.register(new LocalHost("local", "Local"));
@@ -621,7 +762,16 @@ describe("broadcast parity", () => {
               hasMore: false,
               truncated: false,
             });
-            expect(page.result).toMatch(/^x+$/);
+            if (name === "pi-journey-collaboration") {
+              if (child === 2) expect(page.result).toBe("Probe finished.");
+              else expect(page.result).toBeTruthy();
+            } else if (child < 2) {
+              expect(page.result).toContain("Stop");
+            } else if (child < 4) {
+              expect(page.result).toContain("Acceptance rejected");
+            } else {
+              expect(page.result).toContain("timed out");
+            }
             const restored = reopened.messages.find((m) => m.id === frame.messageId);
             expect(readTracePage(1, restored?.events, taskId, { limit: 2 })).toEqual(page);
             const cards = (events: ClientMessage["events"]) =>

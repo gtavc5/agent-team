@@ -91,7 +91,13 @@ export const SubAgentItem = memo(function SubAgentItem({
       } as const
     )[status],
   );
-  const ran = sa.durationMs ?? (outstanding ? undefined : sa.usage?.durationMs);
+  const cancellable = outstanding && sa.cancellable !== false;
+  // A detached child still carries its handoff duration. Older Pi cards
+  // wrote zero into usage when no terminal runtime was measured.
+  const ran =
+    sa.durationMs ?? (!outstanding && sa.usage?.durationMs ? sa.usage.durationMs : undefined);
+  const cue =
+    !open && (status === "running" || status === "stopped" || status === "rejected") && sa.summary;
   const role = sa.description || tr("subagent");
   const { model: subagentModel, effort: subagentEffort } = normalizeSubagentModel(
     sa.model,
@@ -142,13 +148,13 @@ export const SubAgentItem = memo(function SubAgentItem({
             </span>
           )}
         </span>
-        {ran != null && (
+        {!cancellable && ran != null && (
           <span className="subagent-time" title={tr("howLongRan")}>
             {formatRunTime(ran)}
           </span>
         )}
         {status === "running" && <span className="streaming-dot" />}
-        {outstanding && sa.cancellable !== false && onCancel && (
+        {cancellable && onCancel && (
           <button
             className="btn-cancel-subagent"
             title={tr("cancelSubagent")}
@@ -161,6 +167,11 @@ export const SubAgentItem = memo(function SubAgentItem({
           </button>
         )}
       </div>
+      {cue && (
+        <div className="subagent-details">
+          <div className="subagent-summary">{cue}</div>
+        </div>
+      )}
       {fold.mounted && (
         <ChatFoldBody
           body={fold.body}

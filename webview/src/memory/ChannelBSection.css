@@ -1,0 +1,13 @@
+.mem-chb-root {
+  font-family: var(--font-ui);
+  min-width: 0;
+  overflow-wrap: anywhere;
+  & .mem-file-row .mem-input {
+    flex: 1 1 14rem;
+  }
+  & .mem-chb-counts {
+    display: grid;
+    gap: var(--space-2);
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 8rem), 1fr));
+  }
+}

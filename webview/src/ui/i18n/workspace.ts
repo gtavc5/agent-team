@@ -87,10 +87,7 @@ export const workspaceMessages = {
   },
   darkTheme: { en: "Dark theme", "zh-CN": "深色主题" },
   openUsage: { en: "Usage", "zh-CN": "用量统计" },
-  newSession: {
-    en: "New session",
-    "zh-CN": "新建会话",
-  },
+  newChatHint: { en: "New chat (⌘N)", "zh-CN": "新建聊天（⌘N）" },
   newProject: {
     en: "New project",
     "zh-CN": "新建项目",
@@ -806,14 +803,18 @@ export const workspaceMessages = {
     en: "lead",
     "zh-CN": "Lead",
   },
-  roleIsolated: {
-    en: "isolated",
-    "zh-CN": "隔离",
-  },
   roleIsolatedTitle: {
-    en: "Sees only its own task: none of the board, notes, issues or other sessions",
-    "zh-CN": "仅可见自身任务：无法访问看板、笔记、问题或其他会话",
+    en: "Isolated — sees only its own task: none of the board, notes, issues or other sessions",
+    "zh-CN": "隔离会话，仅可见自身任务，无法访问看板、笔记、问题或其他会话",
   },
+  roleUnreportedTitle: { en: "Not reporting to lead", "zh-CN": "不向 Lead 汇报" },
+  roleIsolatedUnreportedTitle: {
+    en: "Isolated and not reporting to lead — sees only its own task",
+    "zh-CN": "隔离会话，不向 Lead 汇报，仅可见自身任务",
+  },
+  reviewRound: { en: "Review {round}/{max}", "zh-CN": "审阅 {round}/{max}" },
+  reviewLabel: { en: "Review", "zh-CN": "审阅" },
+  leadReview: { en: "Lead review", "zh-CN": "Lead 审阅" },
   timeRemainingLabel: {
     en: "Time remaining",
     "zh-CN": "剩余时间",

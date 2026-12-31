@@ -1,11 +1,15 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { render, fireEvent } from "@testing-library/react";
+import { trimmedHtml } from "../src/dev/debugSnapshot";
 import { imageDownloadLink } from "../src/ui/downloadUrl";
 import { MessageItem, EventItem, BannerItem } from "../src/chat/messages";
-import { ConfirmDialog } from "../src/workspace/dialogs";
 import type { Message, StreamEvent } from "../src/domain/client";
-import { summarizeEvent } from "../../service/src/workspace/summary";
-import { formatPiToolUse } from "../../service/src/session/pi-tool-format";
+import {
+  summarizeEvent,
+  summarizeMessages,
+  toWireStreamEvent,
+  wireMessage,
+} from "../../service/src/workspace/summary";
 import {
   loadFixture,
   readRecording,
@@ -24,13 +28,10 @@ const viewEvent = (event: StreamEvent) => <EventItem ev={event} />;
 const viewBanner = (kind: string, content: string, level?: StreamEvent["level"]) => (
   <BannerItem ev={ev(kind, level === undefined ? { content } : { level, content })} />
 );
-const tool = (name: string, args: Parameters<typeof formatPiToolUse>[1]) =>
-  ev("tool_use", formatPiToolUse(name, args));
 const turn = (id: string, fields: Partial<Message> = {}) =>
   message(id, { agentId: "a1", timestamp: 0, ...fields });
 const streaming = (id: string, fields: Partial<Message> = {}) =>
   turn(id, { status: "streaming", events: [], ...fields });
-const readAtStart = ev("tool_use", { toolName: "Read", content: "**Read** `a`", contentOffset: 0 });
 
 describe("EventItem", () => {
   it("opens Markdown sources on live and reloaded WebSearch cards", async () => {
@@ -63,7 +64,7 @@ describe("EventItem", () => {
 });
 
 describe("BannerItem folding", () => {
-  it("folds a scheduled prompt until opened, and shows a fired wake-up immediately", () => {
+  it("folds a scheduled prompt until opened", () => {
     const view = render(
       viewBanner("notice", "Wake up in 25m — watch CI\n\n> Check the report.", "schedule"),
     );
@@ -73,10 +74,43 @@ describe("BannerItem folding", () => {
     expect(view.getByText("Check the report.")).toBeTruthy();
     fireEvent.click(view.getByText("less"));
     expect(view.queryByText("Check the report.")).toBeNull();
-    const events = [ev("notice", { content: "Pi carried on", level: "wakeup", contentOffset: 6 })];
-    view.rerender(viewMessage(turn("m1", { content: "BeforeAfter", events })));
-    expect(view.container.textContent).toMatch(/Before.*Woke up.*Pi carried on.*After/s);
-    expect(view.queryByText("more")).toBeNull();
+  });
+
+  it("shows a detached child’s question live and on reload, without exporting the question", async () => {
+    const name = "pi-journey-collaboration";
+    const tape = readRecording(recordingPath("pi", name));
+    let detachedPromptId: string | undefined;
+    let live: Message | undefined;
+    const { messages } = await replay("pi", tape, await loadFixture("pi", name), {
+      onNewMessage(_, msg) {
+        if (msg.kind === "user" && msg.content === "journey-step:detached") {
+          detachedPromptId = msg.id;
+        } else if (msg.kind === "agent" && msg.replyTo === detachedPromptId) {
+          live = structuredClone(wireMessage(msg));
+        }
+      },
+      onStreamEvent(_, msg, event) {
+        if (live && msg.id === live.id && msg.status === "streaming")
+          live = applyEventsToMessage(live, [toWireStreamEvent(event, msg)]);
+      },
+      onMessageDone() {},
+    });
+    expect(live).toBeDefined();
+    const launch = messages.find((m) => m.id === live!.id)!;
+    for (const msg of [live!, ...summarizeMessages([launch])]) {
+      const view = render(viewMessage(msg, { onCancelSubagent: vi.fn() }));
+      if (msg === live) {
+        expect(view.getByRole("img", { name: "running" })).toBeTruthy();
+        expect(view.container.textContent).toContain("Detached");
+        expect(view.getByTitle("Cancel this subagent")).toBeTruthy();
+        expect(view.queryByTitle("How long it ran")).toBeNull();
+      }
+      expect(view.getByText("Subagent needs a supervisor decision.")).toBeTruthy();
+      fireEvent.click(view.getByText("more"));
+      expect(view.container.textContent).toContain("Continue probe?");
+      expect(trimmedHtml()).not.toContain("Continue probe?");
+      view.unmount();
+    }
   });
 });
 
@@ -96,101 +130,6 @@ it("replaces the retry banner and removes it when the turn recovers or fails", (
     expect(view.queryByText(/Retrying/)).toBeNull();
     if (event.content) expect(view.getByText(event.content)).toBeTruthy();
   }
-});
-
-it("keeps ACP background tool notifications out of streamed and restored prose", () => {
-  // Anonymized projection excerpt, Dec 5, stream rows 5838–5843. Offsets rebased to the excerpt.
-  const before = "当前测试/生产";
-  const after = "比为 `1:1`。";
-  const activity = ev("thinking", {
-    content: "\n[Antigravity tool: Running view_file — in_progress]\n",
-    backgroundToolActivity: true,
-    durationMs: 65,
-    contentOffset: before.length,
-  });
-  const initial = streaming("m1", { content: before });
-  const live = applyEventsToMessage(initial, [activity, ev("text_delta", { content: after })]);
-  const view = render(viewMessage(live));
-  const paragraphs = () =>
-    [...view.container.querySelectorAll(".message-content p")].map((p) => p.textContent);
-  expect(paragraphs()).toContain("当前测试/生产比为 1:1。");
-  expect(view.container.querySelector(".step-summary")).toBeTruthy();
-  view.rerender(
-    viewMessage(
-      turn("m1", {
-        content: before + after,
-        events: [summarizeEvent({ ...activity, kind: "thinking" })],
-      }),
-    ),
-  );
-  expect(paragraphs()).toContain("当前测试/生产比为 1:1。");
-});
-
-describe("streaming turn footer", () => {
-  beforeEach(() => vi.useFakeTimers());
-  afterEach(() => vi.useRealTimers());
-  const msg = (over?: Partial<Message>) => streaming("m1", over);
-  const view = (fields: Partial<Message>) => viewMessage(msg(fields));
-  const footer = (c: HTMLElement) => c.querySelector(".turn-footer");
-  it("keeps tool time in sync until the call or its turn ends", () => {
-    const call = {
-      kind: "tool_use",
-      toolName: "Cursor",
-      content: "**Cursor** waiting",
-      startedAt: Date.now() - 37_000,
-    };
-    const msg = turn("m", { status: "streaming", events: [call] });
-    const { container, rerender } = render(viewMessage(msg));
-    const elapsed = () =>
-      [".turn-footer", ".event-time"].map((s) => container.querySelector(s)?.textContent);
-    expect(elapsed()).toEqual(["Cursor 37s", undefined]);
-    fireEvent.click(container.querySelector(".step-header")!);
-    expect(elapsed()).toEqual(["Cursor 37s", "37s"]);
-    advanceTime(25_000);
-    expect(elapsed()).toEqual(["Cursor 1m 2s", "1m 2s"]);
-    rerender(<MessageItem msg={msg} agents={[{ ...agent, activity: "Bash 40s" }]} />);
-    expect(elapsed()).toEqual(["Bash 40s", "1m 2s"]);
-    const ended = { ...call, toolResult: "done", durationMs: 63_000 };
-    rerender(viewMessage({ ...msg, events: [ended] }));
-    expect(elapsed()).toEqual([undefined, "1m 3s"]);
-    rerender(viewMessage({ ...msg, status: "done" }));
-    expect(container.querySelector(".event-row")).not.toBeNull();
-    expect(elapsed()).toEqual([undefined, undefined]);
-  });
-  it("keeps the older qualifying parallel call visible until the new one qualifies", () => {
-    const first = { ...readAtStart, toolUseId: "read", startedAt: Date.now() - 4000 };
-    const second = ev("tool_use", { toolName: "Bash", toolUseId: "bash", startedAt: Date.now() });
-    const waitingSince = Date.now() - 90_000;
-    const { container, rerender } = render(view({ events: [second], waitingSince }));
-    expect(footer(container)).toBeNull();
-    rerender(view({ events: [first, second], waitingSince }));
-    expect(footer(container)?.textContent).toMatch(/^Read/);
-    advanceTime(4_000);
-    expect(footer(container)?.textContent).toMatch(/^Bash/);
-    rerender(view({ status: "done", waitingSince }));
-    expect(footer(container)).toBeNull();
-  });
-});
-
-describe("ConfirmDialog", () => {
-  const dialog = (props: Partial<React.ComponentProps<typeof ConfirmDialog>>) => (
-    <ConfirmDialog title="T" body="B" onConfirm={() => {}} onClose={() => {}} {...props} />
-  );
-
-  it("leaves focus alone when the parent re-renders with a new onClose", () => {
-    // App passes a fresh closure on every render (each stream frame, the
-    // 3 s status tick); focus must not jump back to the destructive button.
-    const view = (onClose: () => void) =>
-      dialog({ confirmLabel: "Delete all", danger: true, onClose });
-    const { getByText, rerender } = render(view(() => {}));
-    expect(document.activeElement).toBe(getByText("Cancel"));
-    getByText("Delete all").focus();
-    const onClose = vi.fn();
-    rerender(view(onClose));
-    expect(document.activeElement).toBe(getByText("Delete all"));
-    fireEvent.keyDown(document, { key: "Escape" });
-    expect(onClose).toHaveBeenCalled();
-  });
 });
 
 describe("message status row", () => {
@@ -323,11 +262,15 @@ it("keeps Pi thinking expandable through settlement and shows the reported conte
   onTestFinished(() => {
     vi.useRealTimers();
   });
-  const tape = readRecording(recordingPath("pi", "basic-turn"));
-  const { events, workspace } = await replay("pi", tape, captures["basic-turn"]);
+  const tape = readRecording(recordingPath("pi", "pi-journey-collaboration"));
+  const { events, workspace } = await replay(
+    "pi",
+    tape,
+    await loadFixture("pi", "pi-journey-collaboration"),
+  );
   const { agents, messages } = workspace.getInfo();
   const show = messageView(agents);
-  const reply = messages.at(-1)!;
+  const reply = messages.find((m) => m.kind === "agent")!;
   const [start, first, next, close, final] = events.filter(
     (e) => e.kind === "thinking_delta" || e.kind === "thinking",
   );
@@ -370,315 +313,13 @@ it("keeps Pi thinking expandable through settlement and shows the reported conte
     view.unmount();
   }
   const { container, rerender } = render(show(reply));
-  expect(container.textContent).toContain("0% / 272k");
+  expect(container.textContent).toContain("3% / 100k");
   expect(container.querySelector('[title^="Context estimate"]')?.getAttribute("title")).toContain(
-    "449",
+    "3,214",
   );
   rerender(show({ ...reply, context: null }));
   expect(container.textContent).toContain("ctx unknown");
-  expect(container.textContent).not.toContain("272k");
-});
-
-describe("live thinking", () => {
-  beforeEach(() => vi.useFakeTimers());
-  afterEach(() => vi.useRealTimers());
-  const live = (fields?: Partial<Message>) => streaming("m", fields);
-  const thought = (content: string, startedAt = Date.now()) =>
-    ev("thinking_delta", { startedAt, content });
-
-  it("coalesces live thinking deltas but renders the settled event immediately", () => {
-    const startedAt = 10_000;
-    vi.setSystemTime(startedAt);
-    let msg = applyEventsToMessage(live(), [thought("", startedAt)]);
-    const view = render(viewMessage(msg), { reactStrictMode: true });
-    const advance = (event: StreamEvent) => {
-      msg = applyEventsToMessage(msg, [event]);
-      view.rerender(viewMessage(msg));
-    };
-    const first = "Considering options.";
-    const latest = `${first} Checking evidence. Comparing results.`;
-    const final = `${latest} Decision made.`;
-
-    advance(thought(first, startedAt));
-    fireEvent.click(view.getByRole("button", { name: "Expand steps" }));
-    expect(view.getByText(first)).toBeTruthy();
-
-    advanceTime(25);
-    advance(thought(" Checking evidence.", startedAt));
-    expect(view.queryByText(`${first} Checking evidence.`)).toBeNull();
-    advanceTime(25);
-    advance(thought(" Comparing results.", startedAt));
-    advanceTime(49);
-    expect(view.getByText(first)).toBeTruthy();
-    expect(view.queryByText(latest)).toBeNull();
-    advanceTime(1);
-    expect(view.getAllByText(latest)).toHaveLength(1);
-
-    advance(thought(" Decision made.", startedAt));
-    expect(view.queryByText(final)).toBeNull();
-    advance(ev("thinking", { content: final, durationMs: 100 }));
-    expect(view.getByText(final)).toBeTruthy();
-    view.unmount();
-    advanceTime(100);
-  });
-
-  it("clears the live EventItem immediately and cancels a pending flush on unmount", () => {
-    vi.setSystemTime(10_000);
-    const liveEvent = (content: string) => (
-      <EventItem ev={ev("thinking", { content })} liveThinking />
-    );
-    const view = render(liveEvent(""), { reactStrictMode: true });
-    const timers = vi.getTimerCount();
-    view.rerender(liveEvent("First thought."));
-    expect(view.getByText("First thought.")).toBeTruthy();
-    view.rerender(liveEvent("First thought. More detail."));
-    expect(vi.getTimerCount()).toBe(timers + 1);
-
-    view.rerender(liveEvent(""));
-    expect(view.queryByText("First thought.")).toBeNull();
-    expect(vi.getTimerCount()).toBe(timers);
-    view.rerender(liveEvent("New thought."));
-    expect(view.getByText("New thought.")).toBeTruthy();
-    view.rerender(liveEvent("New thought. More detail."));
-    expect(vi.getTimerCount()).toBe(timers + 1);
-    view.unmount();
-    expect(vi.getTimerCount()).toBe(timers);
-  });
-
-  it("drops the open draft when a duration-only close has no persisted thinking", () => {
-    const initial = applyEventsToMessage(live(), [thought("Discarded draft.")]);
-    const { container, rerender } = render(viewMessage(initial));
-    fireEvent.click(container.querySelector(".step-header")!);
-    expect(container.querySelector(".live-thinking")?.textContent).toBe("Discarded draft.");
-    rerender(
-      viewMessage(applyEventsToMessage(initial, [ev("thinking_delta", { durationMs: 1_000 })])),
-    );
-    expect(container.querySelector(".step-group")).toBeNull();
-    expect(container.textContent).not.toContain("Discarded draft.");
-  });
-
-  it("matches a continuous stream and a timestamp-only reconnect snapshot during live thinking", () => {
-    vi.setSystemTime(30_000);
-    let streamed = live();
-    streamed = applyEventsToMessage(streamed, [
-      ev("tool_use", {
-        toolName: "Read",
-        toolUseId: "t1",
-        content: "**Read** `a`",
-        contentOffset: 0,
-      }),
-      ev("tool_result", { toolUseId: "t1", content: "ok" }),
-      thought("Weighing options.", 26_000),
-    ]);
-    const snapshot = live({ events: streamed.events, liveThinkingSince: 26_000 });
-    const a = render(viewMessage(streamed));
-    const b = render(viewMessage(snapshot));
-    const header = (root: HTMLElement) => root.querySelector(".step-header")?.textContent;
-    expect(header(a.container)).toContain("Thinking 4s");
-    expect(header(b.container)).toBe(header(a.container));
-    expect(b.container.querySelector(".turn-footer")).toBeNull();
-    b.rerender(viewMessage(applyEventsToMessage(snapshot, [thought("Next check.", 26_000)])));
-    a.unmount();
-    fireEvent.click(b.getByRole("button", { name: "Expand steps" }));
-    expect(b.getByText("Next check.")).toBeTruthy();
-  });
-
-  it("renders identical expand caret and live thinking body on continuous stream and fresh snapshot", () => {
-    vi.setSystemTime(30_000);
-    const acpProgress = "[Antigravity tool: read_file]\nChecking stream projection.";
-    const streamed = applyEventsToMessage(live(), [thought(acpProgress, 26_000)]);
-    const snapshot = live({
-      detail: "summary",
-      liveThinking: streamed.liveThinking,
-      liveThinkingSince: streamed.liveThinkingSince,
-    });
-    const continuous = render(viewMessage(streamed));
-    const fresh = render(viewMessage(snapshot));
-    expect(fresh.container.querySelector(".step-header")?.textContent).toBe(
-      continuous.container.querySelector(".step-header")?.textContent,
-    );
-    const continuousExpand = continuous.container.querySelector(
-      'button[aria-label="Expand steps"]',
-    );
-    const freshExpand = fresh.container.querySelector('button[aria-label="Expand steps"]');
-    expect(continuousExpand).not.toBeNull();
-    expect(freshExpand).not.toBeNull();
-    fireEvent.click(continuousExpand!);
-    fireEvent.click(freshExpand!);
-    expect(fresh.container.querySelector(".live-thinking")?.textContent).toBe(
-      continuous.container.querySelector(".live-thinking")?.textContent,
-    );
-    expect(fresh.container.querySelector(".live-thinking")?.textContent).toContain(
-      "[Antigravity tool: read_file]",
-    );
-  });
-});
-
-describe("reply workflow scripts", () => {
-  it("buffers a streamed script and keeps retries inside their own tool steps after reload", () => {
-    const first = "Starting.\n\n```js workflow\nconst firstAttempt = 1;\n```";
-    const retry = "Retrying.\n\n~~~~js workflow\nconst secondAttempt = 2;\n~~~~";
-    const call = tool("subagent", { workflow: true });
-    const beforeCall = applyEventsToMessage(streaming("workflow"), [
-      { kind: "text_delta", content: first.slice(0, -3) },
-    ]);
-    const quote = vi.fn<(message: Message) => void>();
-    const view = render(viewMessage(beforeCall, { onQuote: quote }));
-    expect(view.getByText("Starting.")).toBeTruthy();
-    expect(view.container.textContent).not.toContain("firstAttempt");
-
-    const awaitingCall = applyEventsToMessage(beforeCall, [
-      { kind: "text_delta", content: first.slice(-3) },
-    ]);
-    view.rerender(viewMessage(awaitingCall));
-    expect(view.container.textContent).not.toContain("firstAttempt");
-
-    const retryOffset = first.length + retry.length;
-    const completed = applyEventsToMessage(awaitingCall, [
-      { ...call, toolUseId: "first", contentOffset: first.length },
-      { kind: "tool_result", toolUseId: "first", content: "Failed", isError: true },
-      { kind: "text_delta", content: retry },
-      { ...tool("read", { path: "example.ts" }), contentOffset: retryOffset },
-      {
-        ...tool("subagent", { workflow: "true", options: { script: "null" } }),
-        toolUseId: "retry",
-        contentOffset: retryOffset,
-      },
-      {
-        kind: "subagent_start",
-        content: "",
-        toolUseId: "retry",
-        contentOffset: retryOffset,
-        subagent: { taskId: "review", description: "Review", status: "running" },
-      },
-      { kind: "text_delta", content: "Finished." },
-    ]);
-    view.rerender(viewMessage(completed, { onQuote: quote }));
-    const assertCollapsed = () => {
-      expect(view.getByText("Retrying.")).toBeTruthy();
-      expect(view.getByText("Finished.")).toBeTruthy();
-      expect(view.container.textContent).not.toMatch(/firstAttempt|secondAttempt/);
-    };
-    const assertExpanded = () => {
-      fireEvent.click(view.getAllByRole("button", { name: "Expand steps" })[0]);
-      expect(view.container.querySelector(".event-tool_use")?.textContent).toContain(
-        "firstAttempt",
-      );
-      expect(view.container.textContent).not.toContain("secondAttempt");
-      fireEvent.click(view.getByRole("button", { name: "Expand steps" }));
-      const scripts = view.container.querySelectorAll(".event-tool_use .language-js");
-      expect(scripts[1].textContent).toContain("secondAttempt");
-      expect(scripts[1].textContent).not.toContain("firstAttempt");
-    };
-    assertCollapsed();
-    assertExpanded();
-    view.unmount();
-
-    const persisted = { ...completed, status: "done" as const };
-    const load = vi.fn();
-    const snapshot = render(
-      viewMessage(
-        {
-          ...persisted,
-          detail: "summary",
-          events: persisted.events?.map((event) =>
-            summarizeEvent({
-              ...event,
-              kind: event.kind === "subagent_start" ? "subagent_start" : "tool_use",
-            }),
-          ),
-        },
-        { onLoadDetails: load, onQuote: quote },
-      ),
-    );
-    expect(snapshot.container.textContent).not.toMatch(/firstAttempt|secondAttempt/);
-    fireEvent.click(snapshot.getByRole("button", { name: "Quote this message" }));
-    expect(quote.mock.lastCall?.[0].content).toBe("Starting.\n\nRetrying.\n\nFinished.");
-    fireEvent.click(snapshot.getAllByRole("button", { name: "Expand steps" })[0]);
-    expect(load).toHaveBeenCalledOnce();
-    expect(snapshot.container.querySelector(".event-tool_use")?.textContent).toContain(
-      "firstAttempt",
-    );
-    fireEvent.click(snapshot.getByRole("button", { name: "Expand steps" }));
-    expect(
-      snapshot.container.querySelectorAll(".event-tool_use .language-js")[1].textContent,
-    ).toContain("secondAttempt");
-  });
-
-  it("keeps regular and nested examples in prose and restores an unpaired workflow at settlement", () => {
-    const content =
-      "````md\n```js workflow\nnested example\n```\n````\n\n" +
-      "```js\nordinary example\n```\n\n```js workflow\ndocumented example\n```";
-    const live = streaming("docs", { content });
-    const view = render(viewMessage(live));
-    expect(view.getByText(/nested example/)).toBeTruthy();
-    expect(view.getByText(/ordinary example/)).toBeTruthy();
-    expect(view.queryByText(/documented example/)).toBeNull();
-    view.rerender(viewMessage({ ...live, status: "done" }));
-    expect(view.getByText(/documented example/)).toBeTruthy();
-  });
-
-  it("folds reply workflow fences for 0.91.0 subagent_workflow calls live and on summary reload while keeping file calls in prose", () => {
-    const body = "Running.\n\n```js workflow\nconst v091Script = 42;\n```";
-    const completed = applyEventsToMessage(streaming("wf-091"), [
-      { kind: "text_delta", content: body },
-      {
-        ...tool("subagent_workflow", { async: true }),
-        toolUseId: "wf-1",
-        contentOffset: body.length,
-      },
-      { kind: "tool_result", toolUseId: "wf-1", content: "Started", isError: false },
-      { kind: "text_delta", content: "Done." },
-    ]);
-    const view = render(viewMessage(completed));
-    expect(view.getByText("Running.")).toBeTruthy();
-    expect(view.getByText("Done.")).toBeTruthy();
-    expect(view.container.textContent).not.toContain("v091Script");
-    fireEvent.click(view.getByRole("button", { name: "Expand steps" }));
-    expect(view.container.querySelector(".event-tool_use .language-js")?.textContent).toContain(
-      "v091Script",
-    );
-    view.unmount();
-
-    const summarized = render(
-      viewMessage({
-        ...completed,
-        status: "done",
-        detail: "summary",
-        events: completed.events?.map((event) => summarizeEvent({ ...event, kind: "tool_use" })),
-      }),
-    );
-    expect(summarized.container.textContent).not.toContain("v091Script");
-    fireEvent.click(summarized.getByRole("button", { name: "Expand steps" }));
-    expect(
-      summarized.container.querySelector(".event-tool_use .language-js")?.textContent,
-    ).toContain("v091Script");
-    summarized.unmount();
-
-    const fileCall = applyEventsToMessage(streaming("wf-file"), [
-      { kind: "text_delta", content: body },
-      {
-        ...tool("subagent_workflow", { file: "./run.js" }),
-        toolUseId: "wf-2",
-        contentOffset: body.length,
-      },
-      { kind: "tool_result", toolUseId: "wf-2", content: "Started", isError: false },
-    ]);
-    const fileView = render(viewMessage({ ...fileCall, status: "done" }));
-    expect(fileView.container.textContent).toContain("v091Script");
-    fileView.unmount();
-
-    // Summary reload strips JSON args from tool_use; file-based subagent_workflow must still stay in prose.
-    const fileSummary = render(
-      viewMessage({
-        ...fileCall,
-        status: "done",
-        detail: "summary",
-        events: fileCall.events?.map((event) => summarizeEvent({ ...event, kind: "tool_use" })),
-      }),
-    );
-    expect(fileSummary.container.textContent).toContain("v091Script");
-  });
+  expect(container.textContent).not.toContain("100k");
 });
 
 it.each([

@@ -1,0 +1,523 @@
+import { createServer } from "node:http";
+import { expect, it, onTestFinished, vi } from "vitest";
+import { MemoryService, type MemoryServiceOptions } from "../../src/memory/service";
+import type { MessageMemorySummary } from "../../../shared/workspace-types";
+import { searchMemories, type QueryVectorMemo } from "../../src/memory/retrieval";
+import { cardContentHash } from "../../src/memory/render";
+import { closeLoopback, listenOnLoopback } from "./helpers/http-test-scenarios";
+import { deferred } from "./helpers/async";
+import { testDirectory } from "./helpers/temp-directory";
+
+function setup(onTurnSettled?: MemoryServiceOptions["onTurnSettled"]) {
+  const state = {};
+  const service = new MemoryService(testDirectory("memory-recall-"), {
+    sessionState: () => state,
+    onTurnSettled,
+  });
+  onTestFinished(() => service.close());
+  return service;
+}
+
+const plan = {
+  kind: "plan" as const,
+  lastUserTurn: "[Attached files]\nprivate-path\n[Quoted from A]: private quote",
+  recentTurns: ["[From the project lead] private work"],
+  compacted: false,
+  availableTokens: 4096,
+};
+
+it("projects scoped Core usage with the same framing, omissions and overflow as live recall", async () => {
+  const service = setup();
+  await service.updateSettings({ embedderMode: "fts-only" });
+  const core = (id: string, content: string, projectScope?: string) =>
+    service.createCard({
+      id,
+      content,
+      projectScope,
+      alwaysOnCore: true,
+      track: "behavior",
+    });
+  core("global", "Global guidance");
+  core("here", "Local guidance", "p");
+  core("elsewhere", "Other guidance", "q");
+  core("blocked", "Never show");
+  core("receipts", 'source_ids: ["hidden"]');
+  core("large", "X".repeat(451));
+  service.recall.block("w", "a", "blocked");
+  const trace = () => service.recall.trace("w", "a", "p");
+  const tools = service.recall.tools(
+    "w",
+    "a",
+    "p",
+    () => true,
+    () => undefined,
+  );
+  const { prefix } = (await tools.memory!(plan, "a"))!;
+  expect(prefix).toContain("Global guidance");
+  expect(prefix).toContain("Local guidance");
+  expect(prefix).not.toMatch(/hidden|Other|Never|XXX/);
+  const { core: cards, coreUsage } = trace();
+  expect(
+    cards
+      .filter((card) => !coreUsage.overflowIds.includes(card.id))
+      .map((card) => card.id)
+      .sort(),
+  ).toEqual(["global", "here"]);
+  expect(coreUsage).toEqual({
+    usedChars: prefix.length,
+    budgetChars: 500,
+    overflowIds: ["large"],
+  });
+  expect((await tools.memory!({ ...plan, availableTokens: 0 }, "a"))?.prefix).toBe("");
+  expect(trace().coreUsage.usedChars).toBe(prefix.length);
+  await service.updateSettings({ retrieval: { layout: "off" } });
+  expect(trace().coreUsage).toMatchObject({ usedChars: 0, overflowIds: [] });
+});
+
+it("keeps the plan's reply owner when an acknowledgement arrives after the next dispatch", async () => {
+  const input = { id: "first", replies: ["reply-1"] };
+  const state = { turns: { input } };
+  const settled = vi.fn<NonNullable<MemoryServiceOptions["onTurnSettled"]>>();
+  const service = new MemoryService(testDirectory("memory-owner-"), {
+    sessionState: () => state,
+    onTurnSettled: settled,
+  });
+  onTestFinished(() => service.close());
+  await service.updateSettings({ embedderMode: "fts-only" });
+  service.createCard({
+    track: "behavior",
+    title: "t".repeat(90),
+    content: "Private text",
+    alwaysOnCore: true,
+  });
+  const request = service.recall.tools("w", "a", undefined, () => true).memory!;
+  const result = (await request({ ...plan, epoch: "acp" }, "a"))!;
+  state.turns.input = { id: "second", replies: [] };
+  await request({ kind: "delivered", epoch: "acp", traceId: result.traceId, injected: true }, "a");
+  const [, , summary, owner] = settled.mock.calls[0];
+  expect(owner).toBe(input);
+  expect(summary.entries[0].title).toBe("t".repeat(80));
+  expect(JSON.stringify(summary)).not.toContain("Private text");
+});
+
+it("batches both views, serves lexical results on timeout, and reuses a late HTTP response", async () => {
+  const settled: MessageMemorySummary[] = [];
+  const service = setup((_, __, summary) => settled.push(summary));
+  const queries: string[][] = [];
+  const received = deferred();
+  const release = deferred();
+  const deadline = new AbortController();
+  const timeout = AbortSignal.timeout.bind(AbortSignal);
+  const deadlines = vi
+    .spyOn(AbortSignal, "timeout")
+    .mockImplementation((ms) => (ms === 1800 ? deadline.signal : timeout(ms)));
+  onTestFinished(() => {
+    deadlines.mockRestore();
+  });
+  const server = createServer((req, res) => {
+    let body = "";
+    req.setEncoding("utf8").on("data", (chunk) => (body += chunk));
+    req.on("end", () => {
+      const { input } = JSON.parse(body) as { input: string[] };
+      queries.push(input);
+      received.resolve();
+      void release.promise.then(() =>
+        res.end(JSON.stringify({ data: input.map(() => ({ embedding: [1, 0] })) })),
+      );
+    });
+  });
+  const port = await listenOnLoopback(server);
+  onTestFinished(() => {
+    server.closeAllConnections();
+    return closeLoopback(server);
+  });
+  vi.stubEnv("YAAT_MEMORY_EMBED_API_KEY", undefined);
+  onTestFinished(() => {
+    vi.unstubAllEnvs();
+  });
+  // Seed cards before enabling the remote embedder so automatic card indexing
+  // clears on engine switch and cannot race with query assertions.
+  const semantic = service.createCard({ track: "behavior", content: "Amethyst guidance" });
+  service.createCard({ track: "behavior", content: "violet" });
+  await service.updateSettings({
+    embedderMode: "openai-compatible",
+    openaiCompatible: {
+      baseUrl: `http://127.0.0.1:${port}/v1`,
+      model: "test",
+    },
+  });
+  service.store.upsertEmbeddingsBatch([
+    {
+      memoryId: semantic.id,
+      modelId: service.embedder.getActiveModelId()!,
+      dimensions: 2,
+      vector: Float32Array.of(1, 0),
+      contentHash: cardContentHash(semantic),
+    },
+  ]);
+  let query: { id: string; recentTurns: string[] } | undefined;
+  const tools = service.recall.tools(
+    "w",
+    "a",
+    undefined,
+    () => true,
+    () => query,
+  );
+  const recall = () => tools.memory!(plan, "a");
+  expect((await recall())?.tail).toBe("");
+  expect(queries).toEqual([]);
+  query = { id: "first", recentTurns: ["color", "violet"] };
+  const waiting = recall();
+  await received.promise;
+  expect(deadlines).toHaveBeenCalledWith(1800);
+  expect(queries).toEqual([["violet", "color\nviolet"]]);
+  deadline.abort();
+  deadlines.mockRestore();
+  const result = (await waiting)!;
+  expect(result.tail).not.toContain(semantic.content);
+  expect(result.tail).toContain("violet");
+  await tools.memory!(
+    {
+      kind: "metrics",
+      traceId: result.traceId,
+      injected: true,
+      stablePrefixBytes: null,
+      requestBytes: null,
+      cacheRead: null,
+      uncachedInput: null,
+    },
+    "a",
+  );
+  const turn = service.recall.trace("w", "a").turns[0];
+  expect(turn.vectorFallback).toBe("timeout");
+  expect(Number.isInteger(turn.vectorMs)).toBe(true);
+  expect(settled).toMatchObject([
+    { active: 1, traceId: result.traceId, fallback: "timeout", vectorMs: turn.vectorMs },
+  ]);
+  release.resolve();
+  expect((await recall())?.tail).toContain(semantic.content);
+  service.recall.block("w", "a", semantic.id);
+  expect((await recall())?.tail).not.toContain(semantic.content);
+  expect(queries).toHaveLength(1);
+  query = { id: "next", recentTurns: ["color"] };
+  await recall();
+  expect(queries).toHaveLength(2);
+});
+
+it("keeps the local budget and retries only a failed custom embedding view", async () => {
+  const service = setup();
+  await service.updateSettings({ embedderMode: "local-onnx" });
+  const deadlines = vi.spyOn(AbortSignal, "timeout");
+  onTestFinished(() => {
+    deadlines.mockRestore();
+  });
+  const memory = service.recall.tools("w", "a", undefined, () => true).memory!;
+  await memory(plan, "a");
+  expect(deadlines).toHaveBeenCalledWith(1000);
+  const modelId = service.embedder.getActiveModelId()!;
+  const card = service.createCard({ track: "behavior", content: "Amethyst guidance" });
+  const vector = Float32Array.of(1, 0);
+  service.store.upsertEmbeddingsBatch([
+    { memoryId: card.id, modelId, dimensions: 2, vector, contentHash: cardContentHash(card) },
+  ]);
+  const vectorMemo: QueryVectorMemo = new Map();
+  const queries: string[] = [];
+  const embedder = {
+    getActiveModelId: () => modelId,
+    embedQuery(text: string) {
+      queries.push(text);
+      return queries.length === 1
+        ? Promise.reject(new Error("offline"))
+        : Promise.resolve({ modelId, vector });
+    },
+  };
+  const search = () =>
+    searchMemories(
+      service.store,
+      embedder,
+      service.retrieval,
+      { lastUserTurn: "violet", recentTurns: ["color", "violet"] },
+      { vectorMemo },
+    );
+  expect((await search()).hits.map((hit) => hit.card.id)).toContain(card.id);
+  await search();
+  expect(queries).toEqual(["violet", "color\nviolet", "violet"]);
+});
+
+it("rechecks inherited blocks after vector I/O across Core, ranked results and explicit history", async () => {
+  const service = setup();
+  const server = createServer((req, res) => {
+    req.resume();
+    service.recall.block("w", "a", "source");
+    res.end(JSON.stringify({ data: [{ embedding: [1, 0] }] }));
+  });
+  const port = await listenOnLoopback(server);
+  onTestFinished(() => closeLoopback(server));
+  vi.stubEnv("YAAT_MEMORY_EMBED_API_KEY", undefined);
+  onTestFinished(() => {
+    vi.unstubAllEnvs();
+  });
+  const { db } = service.store;
+  service.createCard({ id: "source", track: "behavior", content: "review source" });
+  service.patchCard("source", { status: "archived" });
+  const derivative = (id: string, source: string, alwaysOnCore: boolean) => {
+    const card = service.createCard({
+      id,
+      track: "behavior",
+      content: `review ${id}`,
+      alwaysOnCore,
+    });
+    db.prepare("UPDATE memories SET origin='synthesized' WHERE id=?").run(id);
+    db.prepare(
+      "INSERT INTO memory_lineage(memory_id,source_id,relation,created_at) VALUES(?,?,'derived_from',?)",
+    ).run(id, source, Date.now());
+    return card;
+  };
+  derivative("pinned", "source", true);
+  const next = derivative("ranked", "pinned", false);
+  service.createCard({ id: "other", track: "behavior", content: "review unrelated" });
+  await service.updateSettings({
+    embedderMode: "openai-compatible",
+    openaiCompatible: {
+      baseUrl: `http://127.0.0.1:${port}/v1`,
+      model: "test",
+    },
+  });
+  service.store.upsertEmbeddingsBatch([
+    {
+      memoryId: next.id,
+      modelId: service.embedder.getActiveModelId()!,
+      dimensions: 2,
+      vector: Float32Array.of(1, 0),
+      contentHash: cardContentHash(next),
+    },
+  ]);
+  const tools = service.recall.tools(
+    "w",
+    "a",
+    undefined,
+    () => true,
+    () => ({ id: "one", recentTurns: ["review"] }),
+  );
+  const recall = () => tools.memory!(plan, "a");
+  const result = (await recall())!;
+  expect(result.prefix).toBe("");
+  expect(result.tail).toContain("unrelated");
+  expect(result.tail).not.toContain("ranked");
+  expect(service.recall.trace("w", "a")).toMatchObject({ core: [], blockedIds: ["source"] });
+  const search = tools.tools.find((t) => t.name === "memory_search")!;
+  service.recall.block("w", "a", "source", false);
+  const history = await search.handler({ query: "review", include_archive: true });
+  expect(history).toContain("unrelated");
+  expect(history).not.toMatch(/source|pinned|ranked/);
+  service.recall.block("w", "a", "source", false);
+  const restored = (await recall())!;
+  expect(restored.prefix).toContain("pinned");
+  expect(restored.tail).toContain("ranked");
+});
+
+it("marks superseded and archived observations obsolete only on explicit history searches", async () => {
+  const svc = setup();
+  await svc.updateSettings({ embedderMode: "fts-only" });
+  for (const status of ["archived", "superseded"] as const) {
+    const id = status === "archived" ? "a" : "b";
+    svc.createCard({
+      id,
+      track: "fact",
+      content: `Madrid server ${id}`,
+      durability: "time_bound",
+      sourceSentAt: "2025-01-25T10:00:00Z",
+    });
+    svc.patchCard(id, { status });
+  }
+  const search = svc.recall
+    .tools("w", "a", undefined, () => true)
+    .tools.find((t) => t.name === "memory_search")!;
+  expect(await search.handler({ query: "Madrid" })).toBe("No matching memories.");
+  const history = await search.handler({ query: "Madrid", include_archive: true });
+  expect(history).toContain("[superseded #b v2] Obsolete");
+  expect(history).toContain("[archived #a v2] Obsolete");
+  expect(history).toContain("2025-01-25 · Temporary");
+  expect(history).not.toContain("T10:00");
+});
+
+it("uses observation, then source, then creation date for fact recency, not protection edits", async () => {
+  const service = setup();
+  await service.updateSettings({ embedderMode: "fts-only" });
+  const now = Date.now();
+  const old = new Date(now - 365 * 86400000).toISOString();
+  const fresh = new Date(now).toISOString();
+  for (const card of [
+    { id: "range", asOfRange: `2020-01-01 ~ ${old}`, asOf: fresh, sourceSentAt: fresh },
+    { id: "date", asOf: old, sourceSentAt: fresh },
+    { id: "source", sourceSentAt: old },
+    { id: "created" },
+  ]) {
+    service.createCard({ ...card, track: "fact", content: "Madrid" });
+    service.patchCard(card.id, { protected: false });
+  }
+  service.store.db
+    .prepare("UPDATE memories SET created_at=? WHERE id='created'")
+    .run(Date.parse(old));
+  const { hits } = await service.searchSandbox({ lastUserTurn: "Madrid" });
+  expect(hits).toHaveLength(4);
+  for (const hit of hits) expect(hit.recencyBoost).toBeCloseTo(0.06 / Math.E, 4);
+});
+
+it.each(["codex", "acp"])(
+  "reconciles the full acknowledged %s epoch across unrelated turns and restore",
+  async (backend) => {
+    let state: {
+      clearCount: number;
+      memoryDelivery?: import("../../src/workspace/types").AgentState["memoryDelivery"];
+    } = { clearCount: 0 };
+    const settled: MessageMemorySummary[] = [];
+    const service = new MemoryService(testDirectory("memory-epoch-"), {
+      onTurnSettled: (_, __, summary) => settled.push(summary),
+      sessionState: () => state,
+    });
+    onTestFinished(() => service.close());
+    await service.updateSettings({ embedderMode: "fts-only" });
+    for (const id of ["core", "edited", "blocked", "archived", "superseded", "removed"])
+      service.createCard({
+        id,
+        track: "behavior",
+        alwaysOnCore: id === "core",
+        content: "审稿 " + id,
+      });
+    let query = "审稿";
+    const request = service.recall.tools(
+      "w",
+      "a",
+      undefined,
+      () => true,
+      () => ({ id: query, recentTurns: [query] }),
+    ).memory!;
+    const epoch = backend + ":initial";
+    async function send(context = epoch, injected = true) {
+      const delta = (await request({ ...plan, epoch: context }, "a"))!;
+      await request({ kind: "delivered", epoch: context, traceId: delta.traceId, injected }, "a");
+      return delta.prefix + delta.tail;
+    }
+    if (backend === "codex") {
+      const core = (await request({ kind: "core" }, "a"))!;
+      expect(core.prefix).toContain("[Memory #core v1]");
+      await request({ kind: "delivered", epoch, traceId: core.traceId, injected: true }, "a");
+      expect(settled).toMatchObject([
+        { active: 1, traceId: core.traceId, entries: [{ cardId: "core" }] },
+      ]);
+    }
+    const first = await send();
+    expect(first.includes("[Memory #core v1]")).toBe(backend !== "codex");
+    expect(settled.at(-1)?.active).toBe(6);
+    expect(await send()).toBe("");
+    expect(settled.at(-1)).toMatchObject({ active: 6, entries: [] });
+    state = structuredClone(state);
+    expect(JSON.stringify(state)).not.toContain("审稿");
+    query = "unrelated";
+    expect(await send()).toBe("");
+    service.patchCard("edited", { content: "Use current guidance" });
+    service.patchCard("core", { content: "Core correction" });
+    service.recall.block("w", "a", "blocked");
+    service.patchCard("archived", { status: "archived" });
+    service.patchCard("superseded", { status: "superseded" });
+    service.deleteCard("removed", true);
+    const missed = await send(epoch, false);
+    const next = await send();
+    expect(next).toBe(missed);
+    for (const id of ["edited", "core"])
+      expect(next).toContain(`[Memory Override #${id} v2 — ignore previous v1]`);
+    for (const id of ["blocked", "archived", "superseded", "removed"])
+      expect(next).toContain(`[Memory Revoked #${id} — ignore previous v1]`);
+    expect(next).not.toContain("审稿");
+    expect(settled.at(-1)?.active).toBe(2);
+    expect(settled.at(-1)?.entries.every((e) => !("content" in e) && e.title.length <= 80)).toBe(
+      true,
+    );
+    const changes = service.recall.trace("w", "a").turns[0].entries;
+    expect(changes.filter((e) => e.action === "updated")).toHaveLength(2);
+    expect(changes.filter((e) => e.action === "revoked")).toHaveLength(4);
+    expect(await send()).toBe("");
+    const cold = await send(backend + ":replacement");
+    expect(cold).toContain("[Memory #core v2]");
+    expect(cold).not.toMatch(/Override|Revoked|current guidance/);
+    const late = (await request({ ...plan, epoch }, "a"))!;
+    state.clearCount++;
+    delete state.memoryDelivery;
+    await request({ kind: "delivered", epoch, traceId: late.traceId, injected: true }, "a");
+    expect(state.memoryDelivery).toBeUndefined();
+    expect(service.recall.trace("w", "a").turns).toEqual([]);
+  },
+);
+
+it("withdraws a hard-deleted card when a replacement reuses its ID and version", async () => {
+  const service = setup();
+  const { memory } = service.recall.tools("w", "a", undefined, () => true);
+  const epoch = "codex:one";
+  const seed = { id: "style", track: "behavior" as const, alwaysOnCore: true };
+  service.createCard({ ...seed, content: "Short" });
+  const first = (await memory!({ ...plan, epoch }, "a"))!;
+  await memory!({ kind: "delivered", epoch, traceId: first.traceId, injected: true }, "a");
+  service.deleteCard("style", true);
+  service.createCard({ ...seed, content: "Detailed" });
+  const next = (await memory!({ ...plan, epoch }, "a"))!;
+  expect(next.prefix + next.tail).toContain("Memory Revoked #style");
+  expect(next.prefix + next.tail).toContain("Detailed");
+  await memory!({ kind: "delivered", epoch, traceId: next.traceId, injected: true }, "a");
+  const idle = (await memory!({ ...plan, epoch }, "a"))!;
+  expect(idle.prefix + idle.tail).toBe("");
+  await memory!({ kind: "delivered", epoch, traceId: idle.traceId, injected: true }, "a");
+  service.recall.block("w", "a", "style");
+  const revoke = (await memory!({ ...plan, epoch }, "a"))!;
+  expect(revoke.prefix + revoke.tail).toContain("Memory Revoked #style");
+  expect(revoke.prefix + revoke.tail).not.toMatch(/Short|Detailed/);
+  await memory!({ kind: "delivered", epoch, traceId: revoke.traceId, injected: true }, "a");
+  expect(service.recall.trace("w", "a").turns[0].entries).toMatchObject([
+    { action: "revoked", cardId: "style", version: 1, title: "Detailed", content: "Detailed" },
+  ]);
+});
+
+it("persists carried: 0 on a cold turn injecting more than 12 cards despite display truncation", async () => {
+  const settled: MessageMemorySummary[] = [];
+  const service = setup((_ws, _agent, summary) => settled.push(summary));
+  await service.updateSettings({
+    embedderMode: "fts-only",
+    retrieval: { maxCards: 15, budgetChars: 8000, minScoreFts: 0.01 },
+  });
+  for (let i = 1; i <= 13; i++) {
+    service.createCard({
+      id: `card-${i}`,
+      track: "fact",
+      title: `Checklist ${i}`,
+      content: `Checklist item ${i} for deployment alpha.`,
+    });
+  }
+  const { memory } = service.recall.tools(
+    "w",
+    "a",
+    undefined,
+    () => true,
+    () => ({
+      id: "turn-1",
+      recentTurns: ["deployment alpha checklist"],
+    }),
+  );
+  const p = (await memory!({ kind: "plan", compacted: false, availableTokens: 8000 }, "a"))!;
+  await memory!(
+    {
+      kind: "metrics",
+      traceId: p.traceId,
+      injected: true,
+      requestBytes: null,
+      stablePrefixBytes: null,
+      cacheRead: null,
+      uncachedInput: null,
+    },
+    "a",
+  );
+  expect(settled.at(-1)).toMatchObject({
+    active: 13,
+    carried: 0,
+  });
+  expect(settled.at(-1)?.entries).toHaveLength(12);
+});

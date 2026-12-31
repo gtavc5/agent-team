@@ -93,7 +93,7 @@ export async function gitWorktrees(root: string): Promise<string[]> {
   return paths.length ? paths.map((p) => path.normalize(p)) : [root];
 }
 
-// Full HEAD SHA captured synchronously at code_blind dispatch; undefined outside git.
+// Full HEAD SHA captured at assignment dispatch for optional later Code Blind review; undefined outside git.
 export function gitHeadFullSync(cwd: string): string | undefined {
   try {
     const out = execFileSync("git", ["-C", cwd, "rev-parse", "--verify", "HEAD"], {
@@ -113,7 +113,6 @@ export async function gitHead(cwd: string): Promise<string | undefined> {
   return out?.trim() || undefined;
 }
 
-const EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 const MAX_REVIEW_DIFF_CHARS = 10_000;
 const MAX_REVIEW_STAT_CHARS = 2_000;
 const MAX_RANGE_DIFF_CHARS = 4_000;
@@ -136,83 +135,63 @@ export type GitReviewSnapshotResult =
     }
   | { ok: false; error: string };
 
-// Captures the committed Git candidate for a host-routed `code_blind` review.
-// Runs outside the project commit lock so slow git calls never stall other work.
-export async function gitReviewSnapshot(
-  cwd: string,
-  previousHeadSha?: string,
-  previousBaseSha?: string,
-): Promise<GitReviewSnapshotResult> {
-  const head = (await run("git", ["rev-parse", "--verify", "HEAD"], cwd, 5000))?.trim();
-  if (!head) {
-    return {
-      ok: false,
-      error: "code_blind review requires a Git repository with at least one commit.",
-    };
-  }
-  const porcelain = await run(
+// Use the same status read for the tip and tracked cleanliness. Acceptance
+// can report an unknown state outside Git or when the read fails.
+export async function reviewCandidate(cwd: string) {
+  const out = await run(
     "git",
     [
       "--no-optional-locks",
       "status",
-      "--porcelain",
+      "--porcelain=v2",
+      "--branch",
       "--untracked-files=no",
       "--ignore-submodules=untracked",
     ],
     cwd,
     5000,
   );
-  if (porcelain === null) {
-    return { ok: false, error: "Could not inspect Git working tree status for code_blind review." };
-  }
-  if (porcelain.trim().length > 0) {
+  const info = out === null ? undefined : parseGitStatus(out);
+  return {
+    cwd,
+    branch: info?.branch ?? undefined,
+    headSha: out?.match(/^# branch\.oid ([a-f0-9]+)$/m)?.[1],
+    trackedClean: info ? info.dirty === 0 : undefined,
+  };
+}
+
+// A mode change on a held delivery uses the submitted candidate even
+// when another assignment has since advanced the working tree.
+export async function gitReviewSnapshot(
+  candidate: { cwd: string; headSha?: string; trackedClean?: boolean },
+  previousHeadSha?: string,
+  previousBaseSha?: string,
+): Promise<GitReviewSnapshotResult> {
+  const { cwd, headSha: head, trackedClean } = candidate;
+  if (!head || trackedClean === undefined)
+    return {
+      ok: false,
+      error: "code_blind review requires a Git repository with a recorded HEAD and tracked status.",
+    };
+  if (!trackedClean)
     return {
       ok: false,
       error:
-        "Working tree has uncommitted changes to tracked files; commit or clean them before finish_task in code_blind review mode.",
+        "Working tree has uncommitted changes to tracked files at submission. Code Blind requires a clean tracked tree.",
     };
-  }
-  let baseSha: string | undefined;
-  if (
-    previousBaseSha &&
-    previousBaseSha !== EMPTY_TREE &&
-    (await run("git", ["merge-base", "--is-ancestor", previousBaseSha, head], cwd, 4000)) !== null
-  ) {
-    // Preserve dispatchBase even when equal to HEAD so zero-commit deliveries
-    // produce an empty range instead of substituting an unrelated prior commit.
-    baseSha = previousBaseSha;
-  }
-  if (!baseSha) {
-    const remoteHead = (
-      await run(
-        "git",
-        ["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"],
-        cwd,
-        4000,
-      )
-    )?.trim();
-    const baseCandidates = [remoteHead, "origin/main", "origin/master", "main", "master"].filter(
-      (c): c is string => !!c,
-    );
-    for (const ref of baseCandidates) {
-      if (
-        (await run("git", ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`], cwd, 4000)) ===
-        null
-      )
-        continue;
-      const rawMergeBase = await run("git", ["merge-base", ref, head], cwd, 4000);
-      const mergeBase = rawMergeBase?.trim();
-      if (mergeBase && mergeBase !== head) {
-        baseSha = mergeBase;
-        break;
-      }
-    }
-  }
-  if (!baseSha) {
-    baseSha =
-      (await run("git", ["rev-parse", "--verify", "--quiet", "HEAD~1"], cwd, 4000))?.trim() ||
-      EMPTY_TREE;
-  }
+  if (!previousBaseSha)
+    return {
+      ok: false,
+      error:
+        "Original Git range unavailable. No HEAD was recorded at assignment start for code_blind review.",
+    };
+  const baseSha = previousBaseSha;
+  if ((await run("git", ["merge-base", "--is-ancestor", baseSha, head], cwd, 4000)) === null)
+    return {
+      ok: false,
+      error:
+        "Original Git range unavailable. Assignment base is missing or no longer an ancestor of the submitted commit.",
+    };
 
   let rebased = false;
   let range = `${baseSha}..${head}`;
@@ -225,16 +204,13 @@ export async function gitReviewSnapshot(
       range = `${previousHeadSha}..${head}`;
     } else {
       rebased = true;
-      range = `${baseSha}..${head}`;
-      if (previousBaseSha && previousBaseSha !== EMPTY_TREE) {
-        const rd = await run(
-          "git",
-          ["range-diff", `${previousBaseSha}..${previousHeadSha}`, `${baseSha}..${head}`],
-          cwd,
-          5000,
-        );
-        if (rd?.trim()) rangeDiffText = trimReviewOutput(rd, MAX_RANGE_DIFF_CHARS);
-      }
+      const rd = await run(
+        "git",
+        ["range-diff", `${previousBaseSha}..${previousHeadSha}`, `${baseSha}..${head}`],
+        cwd,
+        5000,
+      );
+      if (rd?.trim()) rangeDiffText = trimReviewOutput(rd, MAX_RANGE_DIFF_CHARS);
     }
   }
 
@@ -242,7 +218,8 @@ export async function gitReviewSnapshot(
   const diff = await run("git", ["diff", range], cwd, 5000);
   const parts: string[] = [];
   if (rangeDiffText) parts.push(`git range-diff:\n${rangeDiffText}`);
-  if (diff?.trim()) parts.push(trimReviewOutput(diff, MAX_REVIEW_DIFF_CHARS));
+  if (diff === null) return { ok: false, error: "Could not read the submitted Git range." };
+  if (diff.trim()) parts.push(trimReviewOutput(diff, MAX_REVIEW_DIFF_CHARS));
   else parts.push("(no diff in commit range)");
 
   return {

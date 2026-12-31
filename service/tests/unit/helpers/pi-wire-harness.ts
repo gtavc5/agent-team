@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { piSpawnArg } from "./pi-test-scenarios";
 import { PanelSocket } from "../../../src/session/panel-socket";
 import type { PiRpcSpawnOptions } from "../../../src/session/pi-rpc";
-import { piFrames, piReply } from "../../snap/pi-wire";
+import { piFrames } from "../../snap/pi-wire";
 
 export function piPanelConnection({ env }: PiRpcSpawnOptions) {
   return PanelSocket.connect(Number(env!.YAAT_PANEL_PORT), env!.YAAT_PANEL_TOKEN!);
@@ -46,17 +46,6 @@ export function openPiSession(
     ]),
   );
   return { saved, sessionFile, sessionId, startup };
-}
-
-export function piRpcResponse(frame: { type: string; id: string }, data?: unknown, error?: string) {
-  return {
-    ...piReply(frame.type),
-    command: frame.type,
-    id: frame.id,
-    success: error === undefined,
-    data,
-    ...(error !== undefined && { error }),
-  };
 }
 
 export function piSessionId(file: string) {

@@ -19,6 +19,7 @@ export interface SavedSessionRecord {
   cursorVersion?: 2;
   cursor?: ConversationCursor;
   delivered?: DeliveredSystem;
+  privateMemory?: boolean;
   trust?: Trust;
   expectedAssistant?: string;
   anchors?: ForkAnchor[];
@@ -49,6 +50,7 @@ export class AcpSessionStore {
     if (
       matches.length !== 1 ||
       !parent ||
+      parent.privateMemory ||
       !hasCursor(parent) ||
       Date.now() - parent.lastActive > MAX_AGE_MS ||
       records.some((r) => r !== parent && r.acpSessionId === parent.acpSessionId)

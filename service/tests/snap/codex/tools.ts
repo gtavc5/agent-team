@@ -73,6 +73,7 @@ export default fixture({
                 additionalProperties: false,
               },
             },
+            { type: "function", name: "invoke_tool" },
           ],
         },
       ],

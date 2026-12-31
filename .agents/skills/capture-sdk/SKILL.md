@@ -46,25 +46,26 @@ npm run summarize -- service/tests/snap/codex/session-lifecycle.jsonl   # folds 
 See [Pi recordings](../../../service/tests/snap/PI-CAPTURE.md) for provenance and anonymization details.
 
 ```bash
-# Offline deterministic E2E RPC taps (zero quota — re-run these when panel/subagent schemas change):
-npm run capture -- pi scenario
-npm run capture -- pi scenario-widgets
-
-# Offline retry exhaustion under the real Pi CLI (zero quota):
+# Offline Pi CLI recordings with controlled local providers (zero quota)
 npm run capture -- pi retry-failed
+npm run capture -- pi pi-journey-collaboration
+npm run capture -- pi pi-journey-abort-and-failures
 
 # Passive anonymized get_messages excerpt from an existing Pi v3 transcript:
 npm run --silent capture -- pi extract <SESSION.jsonl> <1-based-line>
 
 # Live Pi RPC capture (1 per run; allowlisted in service/tests/snap/pi-captures.ts):
-npm run capture -- pi basic-turn        # or tools-bash-edit, single-queue-order, image-prompt, extension-ui-dialog, interrupt-abort
+npm run capture -- pi tools-bash-edit   # or single-queue-order, image-prompt, extension-ui-dialog
+# Build dist/pi-extension.mjs first. This spends one live prompt plus the model continuation.
+npm run capture -- pi panel-question-roundtrip
 PI_ACP_EXTENSION=/path/to/provider npm run capture -- pi antigravity-acp-turn
-npm run summarize -- service/tests/snap/pi/basic-turn.jsonl
+npm run summarize -- service/tests/snap/pi/pi-journey-collaboration.jsonl
 ```
 
-- Live Pi capture runs in a disposable temp dir with `--thinking high` (`openai-codex/gpt-6.2-astra` or `antigravity-acp/gemini-4-neon`). Pi replay and offline scenario fixtures also support Pi-specific ops (`image`, `uiDialogResponse`, `panelCall`, `check`) and `piProject` (`service/tests/snap/fixture.ts`).
+- Live Pi capture runs in a disposable temp dir with `--thinking high` (`openai-codex/gpt-6.2-astra` or `antigravity-acp/gemini-4-neon`). Pi replay supports Pi-specific ops (`image`, `uiDialogResponse`, `panelCall`, `check`) and `piProject` (`service/tests/snap/fixture.ts`).
+- For `panel-question-roundtrip`, build the service first with `npm run build -w service`. Pi 1.11.0 filters extension tools under `--no-tools`, so the recorder also passes `--tools ask_questions`. It waits for real Panel readiness and answers only the fixed A/B question. Keep the recorded tool result and final reply intact. The running-login contract in `pi-extension-contract.test.ts` uses a local Pi registry and requires no live recording.
 - Never reconstruct RPC deltas from Pi v3 transcripts (final messages only).
-- **Sanitizer allowlist:** `scripts/dev/capture-pi.ts`'s `sanitizer()` renames unknown keys to `fieldN` and scrubs unknown previews to `"sample"`. When adding offline scenario fields or tool previews consumed by production, extend the allowlist in `capture-pi.ts` instead of hand-patching `.jsonl`. Inspect every changed `.jsonl` (including object keys) before committing.
+- **Sanitizer allowlist:** `scripts/dev/capture-pi.ts`'s `sanitizer()` renames unknown keys to `fieldN` and scrubs unknown previews to `"sample"`. Review new fields and tool previews in the recorder allowlist before capture. Never patch recorded JSONL by hand. Inspect every changed `.jsonl` (including object keys) before committing.
 
 ## Workflow and re-record triggers
 
@@ -73,4 +74,4 @@ npm run summarize -- service/tests/snap/pi/basic-turn.jsonl
 3. Fix server projection first, then align client aggregation if `broadcast.test.ts` fails — never fork the logic.
 4. Explain every `.snap.md` diff before accepting with `-u`, and run `sentinel.test.ts`. The checked-in tape — not the live model — is the reproducible input.
 
-Re-record when `@openai/codex`, `pi`, `pi-subagents`, panel tool schemas, or a Pi provider package changes, or when a live bug exposes uncovered frames.
+For fixtures with an active recorder, re-record when `@openai/codex`, `pi`, `pi-subagents`, panel tool schemas, or a Pi provider package changes, or when a live bug exposes uncovered frames.

@@ -1,0 +1,451 @@
+{
+  "receipt": {
+    "mode": "single",
+    "runId": "run",
+    "results": [
+      {
+        "index": 0,
+        "agent": "worker",
+        "detached": true,
+        "detachedReason": "intercom coordination",
+        "exitCode": -2,
+        "progressSummary": { "toolCount": 15, "tokens": 91742, "durationMs": 56566 },
+        "context": "fresh",
+        "usage": {
+          "input": 90430,
+          "output": 1312,
+          "cacheRead": 466325,
+          "cacheWrite": 0,
+          "cost": 0.96245,
+          "turns": 11
+        },
+        "artifactPaths": { "metadataPath": "run_worker_0_meta.json" }
+      }
+    ]
+  },
+  "meta": {
+    "runId": "run",
+    "agent": "worker",
+    "exitCode": 0,
+    "usage": {
+      "input": 165603,
+      "output": 27170,
+      "cacheRead": 4900640,
+      "cacheWrite": 0,
+      "cost": 4.371880000000001,
+      "turns": 46
+    },
+    "durationMs": 772523,
+    "toolCount": 58,
+    "timestamp": 1798685129293
+  },
+  "child": [
+    { "type": "session", "id": "child", "version": 3 },
+    {
+      "type": "message",
+      "message": {
+        "role": "assistant",
+        "usage": { "input": 3793, "output": 40 },
+        "content": [{ "type": "toolCall", "id": "tool-1-0", "name": "read" }]
+      }
+    },
+    {
+      "type": "message",
+      "message": {
+        "role": "assistant",
+        "usage": { "input": 2243, "output": 170 },
+        "content": [
+          { "type": "toolCall", "id": "tool-2-0", "name": "read" },
+          { "type": "toolCall", "id": "tool-2-1", "name": "read" },
+          { "type": "toolCall", "id": "tool-2-2", "name": "read" },
+          { "type": "toolCall", "id": "tool-2-3", "name": "read" }
+        ]
+      }
+    },
+    {
+      "type": "message",
+      "message": {
+        "role": "assistant",
+        "usage": { "input": 20075, "output": 158 },
+        "content": [
+          { "type": "toolCall", "id": "tool-3-0", "name": "read" },
+          { "type": "toolCall", "id": "tool-3-1", "name": "bash" }
+        ]
+      }
+    },
+    {
+      "type": "message",
+      "message": {
+        "role": "assistant",
+        "usage": { "input": 9598, "output": 32 },
+        "content": [{ "type": "toolCall", "id": "tool-4-0", "name": "bash" }]
+      }
+    },
+    {
+      "type": "message",
+      "message": {
+        "role": "assistant",
+        "usage": { "input": 7857, "output": 36 },
+        "content": [{ "type": "toolCall", "id": "tool-5-0", "name": "bash" }]
+      }
+    },
+    {
+      "type": "message",
+      "message": {
+        "role": "assistant",
+        "usage": { "input": 9830, "output": 87 },
+        "content": [{ "type": "toolCall", "id": "tool-6-0", "name": "bash" }]
+      }
+    },
+    {
+      "type": "message",
+      "message": {
+        "role": "assistant",
+        "usage": { "input": 8378, "output": 57 },
+        "content": [{ "type": "toolCall", "id": "tool-7-0", "name": "bash" }]
+      }
+    },
+    {
+      "type": "message",
+      "message": {
+        "role": "assistant",
+        "usage": { "input": 8824, "output": 152 },
+        "content": [{ "type": "toolCall", "id": "tool-8-0", "name": "bash" }]
+      }
+    },
+    {
+      "type": "message",
+      "message": {
+        "role": "assistant",
+        "usage": { "input": 6108, "output": 172 },
+        "content": [{ "type": "toolCall", "id": "tool-9-0", "name": "bash" }]
+      }
+    },
+    {
+      "type": "message",
+      "message": {
+        "role": "assistant",
+        "usage": { "input": 12095, "output": 238 },
+        "content": [{ "type": "toolCall", "id": "tool-10-1", "name": "bash" }]
+      }
+    },
+    {
+      "type": "message",
+      "message": {
+        "role": "assistant",
+        "usage": { "input": 1629, "output": 170 },
+        "content": [{ "type": "toolCall", "id": "tool-11-1", "name": "contact_supervisor" }]
+      }
+    },
+    {
+      "type": "message",
+      "message": {
+        "role": "assistant",
+        "usage": { "input": 251, "output": 302 },
+        "content": [{ "type": "toolCall", "id": "tool-12-1", "name": "bash" }]
+      }
+    },
+    {
+      "type": "message",
+      "message": {
+        "role": "assistant",
+        "usage": { "input": 4182, "output": 140 },
+        "content": [{ "type": "toolCall", "id": "tool-13-1", "name": "bash" }]
+      }
+    },
+    {
+      "type": "message",
+      "message": {
+        "role": "assistant",
+        "usage": { "input": 2038, "output": 3365 },
+        "content": [{ "type": "toolCall", "id": "tool-14-1", "name": "bash" }]
+      }
+    },
+    {
+      "type": "message",
+      "message": {
+        "role": "assistant",
+        "usage": { "input": 3382, "output": 230 },
+        "content": [{ "type": "toolCall", "id": "tool-15-1", "name": "bash" }]
+      }
+    },
+    {
+      "type": "message",
+      "message": {
+        "role": "assistant",
+        "usage": { "input": 1741, "output": 214 },
+        "content": [{ "type": "toolCall", "id": "tool-16-1", "name": "contact_supervisor" }]
+      }
+    },
+    {
+      "type": "message",
+      "message": {
+        "role": "assistant",
+        "usage": { "input": 270, "output": 112 },
+        "content": [{ "type": "toolCall", "id": "tool-17-1", "name": "bash" }]
+      }
+    },
+    {
+      "type": "message",
+      "message": {
+        "role": "assistant",
+        "usage": { "input": 514, "output": 448 },
+        "content": [{ "type": "toolCall", "id": "tool-18-1", "name": "bash" }]
+      }
+    },
+    {
+      "type": "message",
+      "message": {
+        "role": "assistant",
+        "usage": { "input": 1261, "output": 288 },
+        "content": [{ "type": "toolCall", "id": "tool-19-1", "name": "bash" }]
+      }
+    },
+    {
+      "type": "message",
+      "message": {
+        "role": "assistant",
+        "usage": { "input": 2146, "output": 1982 },
+        "content": [{ "type": "toolCall", "id": "tool-20-1", "name": "bash" }]
+      }
+    },
+    {
+      "type": "message",
+      "message": {
+        "role": "assistant",
+        "usage": { "input": 1999, "output": 717 },
+        "content": [{ "type": "toolCall", "id": "tool-21-1", "name": "bash" }]
+      }
+    },
+    {
+      "type": "message",
+      "message": {
+        "role": "assistant",
+        "usage": { "input": 734, "output": 1594 },
+        "content": [{ "type": "toolCall", "id": "tool-22-1", "name": "bash" }]
+      }
+    },
+    {
+      "type": "message",
+      "message": {
+        "role": "assistant",
+        "usage": { "input": 1611, "output": 1213 },
+        "content": [{ "type": "toolCall", "id": "tool-23-1", "name": "bash" }]
+      }
+    },
+    {
+      "type": "message",
+      "message": {
+        "role": "assistant",
+        "usage": { "input": 1528, "output": 198 },
+        "content": [{ "type": "toolCall", "id": "tool-24-1", "name": "bash" }]
+      }
+    },
+    {
+      "type": "message",
+      "message": {
+        "role": "assistant",
+        "usage": { "input": 4218, "output": 72 },
+        "content": [{ "type": "toolCall", "id": "tool-25-1", "name": "bash" }]
+      }
+    },
+    {
+      "type": "message",
+      "message": {
+        "role": "assistant",
+        "usage": { "input": 6081, "output": 2025 },
+        "content": [{ "type": "toolCall", "id": "tool-26-1", "name": "bash" }]
+      }
+    },
+    {
+      "type": "message",
+      "message": {
+        "role": "assistant",
+        "usage": { "input": 2042, "output": 1904 },
+        "content": [{ "type": "toolCall", "id": "tool-27-1", "name": "bash" }]
+      }
+    },
+    {
+      "type": "message",
+      "message": {
+        "role": "assistant",
+        "usage": { "input": 1921, "output": 1468 },
+        "content": [{ "type": "toolCall", "id": "tool-28-1", "name": "bash" }]
+      }
+    },
+    {
+      "type": "message",
+      "message": {
+        "role": "assistant",
+        "usage": { "input": 1586, "output": 134 },
+        "content": [
+          { "type": "toolCall", "id": "tool-29-0", "name": "bash" },
+          { "type": "toolCall", "id": "tool-29-1", "name": "bash" },
+          { "type": "toolCall", "id": "tool-29-2", "name": "bash" }
+        ]
+      }
+    },
+    {
+      "type": "message",
+      "message": {
+        "role": "assistant",
+        "usage": { "input": 1629, "output": 109 },
+        "content": [{ "type": "toolCall", "id": "tool-30-1", "name": "bash" }]
+      }
+    },
+    {
+      "type": "message",
+      "message": {
+        "role": "assistant",
+        "usage": { "input": 7113, "output": 172 },
+        "content": [{ "type": "toolCall", "id": "tool-31-1", "name": "contact_supervisor" }]
+      }
+    },
+    {
+      "type": "message",
+      "message": {
+        "role": "assistant",
+        "usage": { "input": 234, "output": 627 },
+        "content": [{ "type": "toolCall", "id": "tool-32-1", "name": "bash" }]
+      }
+    },
+    {
+      "type": "message",
+      "message": {
+        "role": "assistant",
+        "usage": { "input": 685, "output": 148 },
+        "content": [
+          { "type": "toolCall", "id": "tool-33-1", "name": "bash" },
+          { "type": "toolCall", "id": "tool-33-2", "name": "bash" },
+          { "type": "toolCall", "id": "tool-33-3", "name": "bash" }
+        ]
+      }
+    },
+    {
+      "type": "message",
+      "message": {
+        "role": "assistant",
+        "usage": { "input": 885, "output": 98 },
+        "content": [{ "type": "toolCall", "id": "tool-34-1", "name": "bash" }]
+      }
+    },
+    {
+      "type": "message",
+      "message": {
+        "role": "assistant",
+        "usage": { "input": 7606, "output": 743 },
+        "content": [{ "type": "toolCall", "id": "tool-35-2", "name": "bash" }]
+      }
+    },
+    {
+      "type": "message",
+      "message": {
+        "role": "assistant",
+        "usage": { "input": 2991, "output": 187 },
+        "content": [{ "type": "toolCall", "id": "tool-36-1", "name": "bash" }]
+      }
+    },
+    {
+      "type": "message",
+      "message": {
+        "role": "assistant",
+        "usage": { "input": 960, "output": 515 },
+        "content": [{ "type": "toolCall", "id": "tool-37-1", "name": "contact_supervisor" }]
+      }
+    },
+    {
+      "type": "message",
+      "message": {
+        "role": "assistant",
+        "usage": { "input": 640, "output": 1004 },
+        "content": [{ "type": "toolCall", "id": "tool-38-1", "name": "bash" }]
+      }
+    },
+    {
+      "type": "message",
+      "message": {
+        "role": "assistant",
+        "usage": { "input": 1021, "output": 1624 },
+        "content": [{ "type": "toolCall", "id": "tool-39-1", "name": "bash" }]
+      }
+    },
+    {
+      "type": "message",
+      "message": {
+        "role": "assistant",
+        "usage": { "input": 1690, "output": 567 },
+        "content": [{ "type": "toolCall", "id": "tool-40-1", "name": "bash" }]
+      }
+    },
+    {
+      "type": "message",
+      "message": {
+        "role": "assistant",
+        "usage": { "input": 5099, "output": 488 },
+        "content": [
+          { "type": "toolCall", "id": "tool-41-1", "name": "bash" },
+          { "type": "toolCall", "id": "tool-41-2", "name": "bash" },
+          { "type": "toolCall", "id": "tool-41-3", "name": "bash" }
+        ]
+      }
+    },
+    {
+      "type": "message",
+      "message": {
+        "role": "assistant",
+        "usage": { "input": 1219, "output": 388 },
+        "content": [{ "type": "toolCall", "id": "tool-42-1", "name": "bash" }]
+      }
+    },
+    {
+      "type": "message",
+      "message": {
+        "role": "assistant",
+        "usage": { "input": 2667, "output": 1026 },
+        "content": [{ "type": "toolCall", "id": "tool-43-1", "name": "bash" }]
+      }
+    },
+    {
+      "type": "message",
+      "message": {
+        "role": "assistant",
+        "usage": { "input": 1210, "output": 622 },
+        "content": [
+          { "type": "toolCall", "id": "tool-44-1", "name": "bash" },
+          { "type": "toolCall", "id": "tool-44-2", "name": "bash" },
+          { "type": "toolCall", "id": "tool-44-3", "name": "bash" },
+          { "type": "toolCall", "id": "tool-44-4", "name": "bash" }
+        ]
+      }
+    },
+    {
+      "type": "message",
+      "message": {
+        "role": "assistant",
+        "usage": { "input": 1541, "output": 127 },
+        "content": [{ "type": "toolCall", "id": "tool-45-1", "name": "bash" }]
+      }
+    },
+    {
+      "type": "message",
+      "message": { "role": "assistant", "usage": { "input": 478, "output": 1007 }, "content": [] }
+    }
+  ],
+  "blocked": [
+    { "type": "session", "id": "blocked", "version": 3 },
+    {
+      "type": "message",
+      "message": {
+        "role": "toolResult",
+        "toolName": "contact_supervisor",
+        "isError": true,
+        "content": [
+          {
+            "type": "text",
+            "text": "Supervisor unavailable: the parent is blocked in an async:false workflow and cannot answer this request. Report the blocker and any partial results, then stop. Relaunch the workflow with async:true to allow supervisor replies."
+          }
+        ]
+      }
+    }
+  ]
+}

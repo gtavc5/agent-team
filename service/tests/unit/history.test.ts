@@ -11,6 +11,24 @@ import { historyIndexFile, historyOf } from "../../src/workspace/state";
 import { summarizeResidentMessage } from "../../src/workspace/summary";
 import type { StreamEvent } from "../../src/session/types";
 
+it("does not revive previously cancelled reviewer assignments when reopening history", () => {
+  const { base, save } = setup();
+  const review = { sessionId: "reviewer", mode: "report_challenge" as const, maxRounds: 2 };
+  const scope = { assignmentId: "m1", taskIds: ["t2"], issueIds: [] };
+  const cancelled = { ...scope, review, reviewCancelled: "user_stop" };
+  const active = { ...scope, assignmentId: "m2", review };
+  save("w1", [
+    msg("m1", "Do t2", 1, { kind: "user", agentId: null, assignment: cancelled }),
+    msg("m2", "Check t2", 2, { kind: "user", agentId: null, assignment: active }),
+  ]);
+  expect(
+    historyOf(base)
+      .load("w1")
+      .map((m) => m.assignment),
+  ).toEqual([scope, active]);
+  expect(historyOf(base).loadMessage("w1", "m1")?.assignment).toEqual(scope);
+});
+
 it("restores background placement for older thinking rows before summarizing history", () => {
   const { base, save } = setup();
   // Anonymized projection excerpt, Dec 5, stream rows 5838–5843.

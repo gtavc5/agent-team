@@ -13,7 +13,7 @@ import { projectActivity, type WorkTarget } from "./activity";
 import { ProjectBoard } from "./board";
 import { ProjectCommitLock } from "./commit-lock";
 import { ProjectDispatch, START_SPACING_MS } from "./dispatch";
-import type { PanelApi, PanelCaller } from "./domain";
+import type { PanelApi, PanelCaller, ReviewEdit } from "./domain";
 import { historyReferences } from "./history-references";
 import { projectQueries } from "./history-queries";
 import type { ProjectHost, ProjectInfo } from "./host";
@@ -80,21 +80,13 @@ export class ProjectManager {
       journal: (id) => this.reporting.journal(id),
       onQueuedMessage: (w) => this.reporting.showAwaiting(w),
       onStopWorker: (w) => {
-        this.reporting.dropQueuedFromLead(w);
-        this.reporting.markAnswered(w);
+        // Proxy commissions belong to the submitting authors. Lead Stop
+        // retires the Lead's own work and leaves those bindings intact.
+        this.reporting.dropQueuedFromLead(w, true, true);
+        this.reporting.markAnswered(w, true);
+        this.reporting.refreshReviews(w.projectLink!.projectId);
       },
-      onLeadIntervention: (projectId, sessionId) => {
-        if (this.reporting.cancelReviewLoopsLocked(projectId, sessionId, "lead_intervention")) {
-          queueMicrotask(() => {
-            if (this.store.get(projectId)?.status === "active")
-              void this.reporting
-                .drainInbox(projectId)
-                .catch((error) =>
-                  console.error(`[projects] ${projectId}: lead intervention drain failed`, error),
-                );
-          });
-        }
-      },
+      onSessionUnavailable: (id, sid) => this.sessionUnavailable(id, sid),
     });
     this.reporting = new ProjectReporting({
       onWorkChanged: (id) => {
@@ -523,7 +515,9 @@ export class ProjectManager {
       if (!reports) {
         w.pendingLeadReview = false;
         w.reviewStatus = undefined;
-        void this.reporting.cancelReviewLoops(w, "session_unavailable");
+        w.reviewAssignments = undefined;
+        w.pendingReviewItems = undefined;
+        if (w.projectLink) this.sessionUnavailable(w.projectLink.projectId, w.id);
         this.clearLeadWork(w, reports === undefined);
       }
       this.refreshPanelTools(w);
@@ -591,7 +585,7 @@ export class ProjectManager {
       .run(id, () => {
         const project = this.store.get(id);
         if (project?.status === "active" && this.leadOnline(project)) {
-          this.reporting.cancelReviewLoopsLocked(id, workspace.id, "session_unavailable");
+          this.reporting.sessionUnavailableLocked(id, workspace.id);
           this.board.forgetSession(id, workspace.id);
         }
       })
@@ -709,7 +703,13 @@ export class ProjectManager {
         return { activeWork, references };
       };
     }
-    return forAgent(set, workspace, agentId ?? workspace.resolveAgent()?.info.id);
+    const target = agentId ?? workspace.resolveAgent()?.info.id;
+    const memory = target && this.host.memoryFor?.(workspace, target);
+    if (memory) {
+      set.memory = memory.memory;
+      set.tools.push(...memory.tools);
+    }
+    return forAgent(set, workspace, target);
   }
 
   private workspaceToolset(workspace: Workspace, agentId?: string): PanelToolset {
@@ -823,8 +823,24 @@ export class ProjectManager {
     this.reporting.workerIdle(w);
   }
 
-  userStopped(w: Workspace): void {
-    void this.reporting.cancelReviewLoops(w, "user_stop");
+  private sessionUnavailable(id: string, sid: string) {
+    void this.reporting
+      .sessionUnavailable(id, sid)
+      .catch((error) => console.error("[projects] review release", error));
+  }
+
+  editReview(id: string, sid: string, args: ReviewEdit) {
+    this.requireActive(id);
+    const check = this.captureWriter(id);
+    return this.reporting.editReview(id, sid, args.assignmentId, args.reportId, () => {
+      check();
+      return this.dispatch.resolveReviewBinding(id, sid, args);
+    });
+  }
+
+  report(id: string, reportId: string) {
+    const { report, text } = this.dispatch.context.resolve(id, reportId, "owner");
+    return { workerId: report.workerWsId, workerName: report.workerName, text };
   }
 
   showAwaiting(w: Workspace, live = false): void {
@@ -1051,9 +1067,12 @@ export class ProjectManager {
         },
         issuesFor: (id) => this.board.issues(id),
       }),
-      startSession: boardMutation((id, args, callId) =>
-        this.dispatch.startSession(id, args, callId),
-      ),
+      editReview: (id, sid, args) => this.editReview(id, sid, args),
+      startSession: boardMutation((id, args, callId) => {
+        const result = this.dispatch.startSession(id, args, callId);
+        this.reporting.refreshReviews(id);
+        return result;
+      }),
       manageWork: boardMutation((id, sid, args, callId) => {
         const result = this.dispatch.manageWork(id, sid, args, callId);
         this.reporting.refreshReviews(id);

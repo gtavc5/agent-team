@@ -5,12 +5,12 @@ export const fastFiles = {
     "tests/snap/{snap,broadcast,lifecycle}.test.ts",
     "tests/unit/{browser-startup,queue-cancel-restore,deterministic-process-exit,project-dispatch}.test.ts",
   ],
-  webview: ["tests/{queue-cancel-restore,queue-journey,liveness}.test.tsx"],
+  webview: ["tests/{aside,queue-journey,liveness}.test.tsx"],
 };
 
 export const mixedFiles = {
   service: ["tests/unit/{codex-session,pi-session,server-projects}.test.ts"],
-  webview: ["tests/{app,aside}.test.tsx"],
+  webview: [],
 };
 
 // Repository-relative whole test files reserved for CI's unfiltered suites on both OSes.

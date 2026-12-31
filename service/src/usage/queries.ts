@@ -1,6 +1,11 @@
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import {
   CODEX_CLI_CHANNEL,
+  MEMORY_USAGE_ROLES,
+  type MemoryUsageByRole,
+  type MemoryUsageFilters,
+  type MemoryUsageOverview,
+  type MemoryUsageRole,
   type UsageFilters,
   type UsageObservation,
   type UsageOverview,
@@ -13,7 +18,7 @@ import { isValidUsageFilterValue, validateUsageChannels } from "./request";
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
 
-function validateWindow({ since, until }: UsageFilters) {
+function validateWindow({ since, until }: Pick<UsageFilters, "since" | "until">) {
   const valid = [since, until].every(
     (value) => Number.isSafeInteger(value) && Number.isFinite(new Date(value).getTime()),
   );
@@ -302,6 +307,149 @@ export function overview(baseDir: string, q: UsageFilters): UsageOverview {
       otherSessions,
       unattributed,
       availableChannels: availableChannels(db),
+    };
+  });
+}
+
+const memoryRoleExpr =
+  "CASE WHEN instr(u.session, ':') > 0 THEN substr(u.session, 1, instr(u.session, ':') - 1) ELSE u.session END";
+const memoryRoleOrder = new Map<string, number>(
+  MEMORY_USAGE_ROLES.map((role, index) => [role, index]),
+);
+const memoryRoleSqlList = MEMORY_USAGE_ROLES.map((role) => `'${role}'`).join(", ");
+
+export function memoryUsageOverview(baseDir: string, q: MemoryUsageFilters): MemoryUsageOverview {
+  validateWindow(q);
+  const args: [number, number] = [q.until, q.since];
+  const selection = `WHERE u.unit = 'memory' AND u.timestamp < ? AND u.timestamp >= ? AND u.source = 'memory' AND (${memoryRoleExpr}) IN (${memoryRoleSqlList})`;
+  return withUsageSnapshot(baseDir, (db) => {
+    const bucketMs = q.granularity === "hour" ? HOUR : DAY;
+    const totalsRow = db
+      .prepare(
+        `
+      SELECT count(*) AS calls, ${sums},
+        count(*) FILTER (WHERE r.dated IS NULL AND (u.price_kind='unpriced' OR u.price_usd IS NULL)) AS unpriced,
+        sum(CASE WHEN r.dated IS NOT NULL THEN r.usd WHEN u.price_kind='reported' THEN u.price_usd END) AS reported,
+        sum(u.price_usd) FILTER (WHERE r.dated IS NULL AND u.price_kind='channel-estimate') AS channelEstimate,
+        sum(u.price_usd) FILTER (WHERE r.dated IS NULL AND u.price_kind='api-equivalent') AS apiEquivalent
+      FROM ${observations} ${receipts} ${selection}
+    `,
+      )
+      .get(...args)!;
+
+    const byRole: MemoryUsageByRole[] = [];
+    const roleRows = db.prepare(`
+      SELECT ${memoryRoleExpr} AS role,
+        u.model AS model,
+        NULLIF(u.channel, '') AS channel,
+        count(*) AS calls,
+        ${sums},
+        sum(CASE WHEN r.dated IS NOT NULL THEN r.usd WHEN u.price_kind != 'unpriced' THEN u.price_usd END) AS usd,
+        count(*) FILTER (WHERE r.dated IS NULL AND (u.price_kind='unpriced' OR u.price_usd IS NULL)) AS unpricedCalls
+      FROM ${observations} ${receipts} ${selection}
+      GROUP BY role, u.model, NULLIF(u.channel, '')
+      ORDER BY (total(u.input) + total(u.cache_read) + total(u.cache_write) + total(u.output)) DESC,
+        calls DESC, role ASC, u.model ASC, channel ASC
+    `);
+    for (const row of roleRows.iterate(...args)) {
+      const role = String(row.role) as MemoryUsageRole;
+      if (!memoryRoleOrder.has(role)) continue;
+      byRole.push({
+        role,
+        model: row.model === null ? null : String(row.model),
+        channel: row.channel === null ? null : String(row.channel),
+        calls: Number(row.calls),
+        input: Number(row.input),
+        cacheRead: Number(row.cacheRead),
+        cacheWrite: Number(row.cacheWrite),
+        output: Number(row.output),
+        usd: row.usd === null ? null : Number(row.usd),
+        unpricedCalls: Number(row.unpricedCalls),
+      });
+    }
+
+    const buckets = new Map<
+      number,
+      {
+        day: string;
+        input: number;
+        cacheRead: number;
+        cacheWrite: number;
+        output: number;
+        roleTokens: Map<MemoryUsageRole, number>;
+      }
+    >();
+    const trendRows = db.prepare(`
+      SELECT floor(u.timestamp / ${bucketMs}.0) * ${bucketMs} AS bucket,
+        ${memoryRoleExpr} AS role,
+        ${sums}
+      FROM ${observations} ${selection}
+      GROUP BY bucket, role
+      ORDER BY bucket
+    `);
+    for (const row of trendRows.iterate(...args)) {
+      const role = String(row.role) as MemoryUsageRole;
+      if (!memoryRoleOrder.has(role)) continue;
+      const start = Number(row.bucket);
+      let bucket = buckets.get(start);
+      if (!bucket) {
+        const iso = new Date(start).toISOString();
+        bucket = {
+          day: q.granularity === "hour" ? iso.replace(".000Z", "Z") : iso.split("T")[0],
+          input: 0,
+          cacheRead: 0,
+          cacheWrite: 0,
+          output: 0,
+          roleTokens: new Map(),
+        };
+        buckets.set(start, bucket);
+      }
+      const input = Number(row.input);
+      const cacheRead = Number(row.cacheRead);
+      const cacheWrite = Number(row.cacheWrite);
+      const output = Number(row.output);
+      const tokens = input + cacheRead + cacheWrite + output;
+      bucket.input += input;
+      bucket.cacheRead += cacheRead;
+      bucket.cacheWrite += cacheWrite;
+      bucket.output += output;
+      if (tokens > 0) bucket.roleTokens.set(role, (bucket.roleTokens.get(role) ?? 0) + tokens);
+    }
+
+    const trend: MemoryUsageOverview["trend"] = [];
+    for (const b of buckets.values()) {
+      const roles = [...b.roleTokens.entries()]
+        .sort(
+          (a, bEntry) => (memoryRoleOrder.get(a[0]) ?? 99) - (memoryRoleOrder.get(bEntry[0]) ?? 99),
+        )
+        .map(([role, tokens]) => ({ role, tokens }));
+      trend.push({
+        day: b.day,
+        input: b.input,
+        cacheRead: b.cacheRead,
+        cacheWrite: b.cacheWrite,
+        output: b.output,
+        roles,
+      });
+    }
+
+    const amount = (key: string) => (totalsRow[key] === null ? null : Number(totalsRow[key]));
+    return {
+      totals: {
+        calls: Number(totalsRow.calls),
+        input: Number(totalsRow.input),
+        cacheRead: Number(totalsRow.cacheRead),
+        cacheWrite: Number(totalsRow.cacheWrite),
+        output: Number(totalsRow.output),
+        unpriced: Number(totalsRow.unpriced),
+        costs: {
+          reported: amount("reported"),
+          "channel-estimate": amount("channelEstimate"),
+          "api-equivalent": amount("apiEquivalent"),
+        },
+      },
+      byRole,
+      trend,
     };
   });
 }

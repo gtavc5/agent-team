@@ -2,38 +2,92 @@ import { parsePaletteQuery, parseQueryClauses } from "../../../shared/search-que
 import { describe, expect, it, onTestFinished } from "vitest";
 import * as path from "node:path";
 import { execFileSync } from "node:child_process";
-import { writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { noteHits, repoHitsPage, sidebarHits } from "../../src/server/palette-search";
 import { DatabaseSync } from "node:sqlite";
+import { ProjectStore } from "../../src/project/store";
 import { HistoryDb } from "../../src/workspace/history-db";
 import { HistoryIndex, type SearchQuery } from "../../src/workspace/history-index";
-import { childTrace, historyMessage as msg, setupHistory } from "./helpers/history";
-import { setupProjects, withTask } from "./projectHarness";
+import { closeHistory, saveIndex, saveWorkspace } from "../../src/workspace/state";
+import { childTrace, historyMessage as msg, setupHistory, userMessage } from "./helpers/history";
+import { savedAgent, seededLeadTool, startSeededServer } from "./helpers/seeded-server";
 import { testDirectory } from "./helpers/temp-directory";
 
 describe("Search Index", () => {
   it("returns scoped note, file and source destinations from a real checkout", async () => {
-    const { manager, create, root, call } = setupProjects();
-    const { lead } = create("Core Library");
-    const { lead: other } = create("Other");
-    await withTask(call, lead);
-    await call(other, "write_note", { slug: "other", content: "modules" });
-    await call(lead, "write_note", { slug: "design", content: "modules" });
+    const base = testDirectory("agent-team-palette-scope-");
+    writeFileSync(path.join(base, "config.toml"), "[pi]\nenabled = false\n");
+    const root = path.join(base, "core");
+    const otherRoot = path.join(base, "other");
+    mkdirSync(root, { recursive: true });
+    mkdirSync(otherRoot, { recursive: true });
+    const store = new ProjectStore(base);
+    const core = store.create("Core Library", root);
+    core.lead = { workspaceId: "ws-core", hostId: "local" };
+    store.save(core);
+    const other = store.create("Other", otherRoot);
+    other.lead = { workspaceId: "ws-other", hostId: "local" };
+    store.save(other);
+    const now = Date.now();
+    saveWorkspace(base, {
+      id: "ws-core",
+      name: "Core Library",
+      project: "core",
+      hostId: "local",
+      cwd: root,
+      agents: [savedAgent("a-core", "Lead", root)],
+      createdAt: now,
+      archivedAt: null,
+      projectLink: { projectId: core.id, role: "lead" },
+      messages: [],
+    });
+    saveWorkspace(base, {
+      id: "ws-other",
+      name: "Other",
+      project: "other",
+      hostId: "local",
+      cwd: otherRoot,
+      agents: [savedAgent("a-other", "Lead", otherRoot)],
+      createdAt: now,
+      archivedAt: null,
+      projectLink: { projectId: other.id, role: "lead" },
+      messages: [],
+    });
+    saveIndex(base, ["ws-core", "ws-other"]);
+    closeHistory(base);
     execFileSync("git", ["init", "-q"], { cwd: root });
     writeFileSync(path.join(root, "modules.txt"), "@types/node\nmodules\n");
     execFileSync("git", ["add", "modules.txt"], { cwd: root });
+
+    await using running = await startSeededServer(base);
+    const manager = running.server["projects"];
+    const callCore = seededLeadTool(running.server, "ws-core");
+    const callOther = seededLeadTool(running.server, "ws-other");
+    await callCore("write_objective", {
+      objective_id: "core/modules",
+      title: "Modules",
+      goal: "C++20",
+    });
+    await callCore("write_item", {
+      action: "add",
+      objective_id: "core/modules",
+      tasks: ["implement"],
+    });
+    await callOther("write_note", { slug: "other", content: "modules" });
+    await callCore("write_note", { slug: "design", content: "modules" });
+
     const scope = (term: string) => parsePaletteQuery(term, manager.listMetadata());
     const { signal } = new AbortController();
     const files = async (term: string) => (await repoHitsPage(scope(term), signal)).hits;
     // A matching objective is already visible locally. Only the scoped note comes over the wire.
     const notePage = await noteHits(manager, scope('@"Core Library" modules'), signal);
     expect(notePage).toMatchObject({
-      hits: [{ kind: "note", targetId: "design", workspaceId: lead.id }],
+      hits: [{ kind: "note", targetId: "design", workspaceId: "ws-core" }],
       more: false,
     });
     // Explicit Files search returns repo file + code destinations.
     const repoResults = await files('@"Core Library" modules');
-    expect(repoResults.map((h) => h.workspaceId)).toEqual(Array(2).fill(lead.id));
+    expect(repoResults.map((h) => h.workspaceId)).toEqual(Array(2).fill("ws-core"));
     expect(repoResults).toMatchObject([
       { kind: "file", path: "modules.txt" },
       { kind: "code", path: "modules.txt", line: 2 },
@@ -107,37 +161,76 @@ describe("Search Index", () => {
   });
 
   it("skips full-table elsewhere scan for short terms and emits a hint in search_history", async () => {
-    const { create, call, saveAll, workers, session } = setupProjects();
-    const { lead } = create("alpha");
-    await call(lead, "start_session", { title: "w", cwd: "wt", task: "hello world" });
-    const [w] = workers();
-    session(w).emit("event", {
-      kind: "tool_use",
-      content: "**Bash** `echo`",
-      toolName: "Bash",
-      toolUseId: "t1",
-      toolResult: "饕餮 only-in-tool-output",
+    const base = testDirectory("agent-team-short-hint-");
+    writeFileSync(path.join(base, "config.toml"), "[pi]\nenabled = false\n");
+    const root = path.join(base, "repo");
+    const wt = path.join(root, "wt");
+    mkdirSync(wt, { recursive: true });
+    const store = new ProjectStore(base);
+    const project = store.create("alpha", root);
+    project.lead = { workspaceId: "ws-lead", hostId: "local" };
+    store.save(project);
+    const now = Date.now();
+    saveWorkspace(base, {
+      id: "ws-lead",
+      name: "alpha",
+      project: "repo",
+      hostId: "local",
+      cwd: root,
+      agents: [savedAgent("a-lead", "Lead", root)],
+      createdAt: now,
+      archivedAt: null,
+      projectLink: { projectId: project.id, role: "lead" },
+      messages: [],
     });
-    session(w).isRunning = false;
-    session(w).emit("event", { kind: "result", content: "" });
-    saveAll();
+    saveWorkspace(base, {
+      id: "ws-w1",
+      name: "w",
+      project: "repo",
+      hostId: "local",
+      cwd: wt,
+      agents: [savedAgent("a-w1", "Worker", wt)],
+      createdAt: now,
+      archivedAt: null,
+      projectLink: { projectId: project.id, role: "worker" },
+      messages: [
+        userMessage("u1", "hello world", now),
+        msg("m1", "", now + 1, {
+          agentId: "a-w1",
+          events: [
+            {
+              kind: "tool_use",
+              content: "**Bash** `echo`",
+              toolName: "Bash",
+              toolUseId: "t1",
+              toolResult: "饕餮 only-in-tool-output",
+            },
+          ],
+        }),
+      ],
+    });
+    saveIndex(base, ["ws-lead", "ws-w1"]);
+    closeHistory(base);
+
+    await using running = await startSeededServer(base);
+    const call = seededLeadTool(running.server, "ws-lead");
 
     // < 3-char zero-hit query skips scanning tool_output and explains why.
-    const shortOut = await call(lead, "search_history", { query: "饕餮" });
+    const shortOut = await call("search_history", { query: "饕餮" });
     expect(shortOut).toContain("(nothing matches in said)");
     expect(shortOut).toContain(
       "(other kinds were not scanned without a 3+ char search term: retry with in)",
     );
 
     // Explicit `in: ["tool_output"]` still finds the short CJK term directly.
-    const directOut = await call(lead, "search_history", {
+    const directOut = await call("search_history", {
       query: "饕餮",
       in: ["tool_output"],
     });
     expect(directOut).toContain("饕餮 only-in-tool-output");
 
     // >= 3-char zero-hit query still reports exact elsewhere counts.
-    const longOut = await call(lead, "search_history", { query: "only-in-tool-output" });
+    const longOut = await call("search_history", { query: "only-in-tool-output" });
     expect(longOut).toContain("1 tool_output entries: ask with in");
   });
 

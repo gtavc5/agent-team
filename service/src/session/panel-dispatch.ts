@@ -1,7 +1,7 @@
 import type { QuestionDialogs } from "./questions";
 import { z } from "zod";
 import { row, string, type Row } from "./lf-json";
-import type { PanelTool, PanelToolset } from "./panel-tools";
+import type { PanelTool, PanelToolset, MemoryRequest } from "./panel-tools";
 import type { QuotaSnapshot } from "../quota/schema";
 import { normalizePanelToolArgs, panelToolJsonSchema } from "./panel-schema";
 
@@ -63,16 +63,34 @@ export function childStarted(value: unknown) {
   };
 }
 
+export function foregroundCompletion(value: unknown) {
+  const { runId, state, summary, sessionFile, taskIndex } = row(value);
+  if (typeof runId !== "string" || !runId || typeof state !== "string") return;
+  const output = string(summary);
+  const limit = 120 * 1024;
+  return {
+    runId,
+    state,
+    taskIndex: typeof taskIndex === "number" ? taskIndex : undefined,
+    sessionFile: string(sessionFile),
+    summary:
+      output && output.length > limit ? output.slice(0, limit) + "\n[output truncated]" : output,
+  };
+}
+
 export type PanelEvent =
   | { kind: "quota"; snapshot: QuotaSnapshot }
   | {
       kind: "jobs_changed";
+      id?: string;
+      foreground?: ReturnType<typeof foregroundCompletion>;
       completion?: ReturnType<typeof childCompletion>;
       started?: ReturnType<typeof childStarted>;
     };
 type Call = { kind: "call"; name: string; params: unknown; callId: string };
 export type PanelOp =
   | PanelEvent
+  | { kind: "memory"; id: string; request: MemoryRequest }
   | { kind: "continuity"; id: string; keys: string[]; task: boolean }
   | (Call & { id: string })
   | { kind: "ready"; report: PanelReadyReport }
@@ -86,6 +104,7 @@ export function panelToolset(version: number, tools: PanelToolset | null) {
   return {
     kind: "toolset" as const,
     version,
+    ...(tools?.memory && { memory: true }),
     instructions: tools?.instructions ?? "",
     tools: (tools?.tools ?? []).map((tool) => ({
       tier: tool.tier,

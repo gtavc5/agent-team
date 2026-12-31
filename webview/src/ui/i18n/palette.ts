@@ -137,7 +137,7 @@ export const paletteMessages = {
   actionSidebar: { en: "Toggle Sidebar", "zh-CN": "切换侧栏" },
   actionFiles: { en: "Open Files", "zh-CN": "打开文件" },
   actionTerminal: { en: "Open Terminal", "zh-CN": "打开终端" },
-  actionContext: { en: "Open Session Context", "zh-CN": "打开会话上下文" },
+  actionContext: { en: "Open Memory", "zh-CN": "打开记忆" },
   actionAgents: { en: "Open Agents", "zh-CN": "打开代理面板" },
   actionArchive: { en: "Archive Current Session", "zh-CN": "归档当前会话" },
   actionSnapshot: { en: "Capture Debug Snapshot", "zh-CN": "捕获调试快照" },

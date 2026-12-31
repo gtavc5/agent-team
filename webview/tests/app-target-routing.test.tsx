@@ -3,9 +3,15 @@ import { fireEvent, cleanup, screen } from "@testing-library/react";
 import { resolveTargetState } from "../src/composer/targetRouting";
 import type { Message, Project, Workspace } from "../src/domain/client";
 import { type FakeSocket, initFrame } from "./fakeSocket";
-import { bootProjectApp, setupProjectApp, resetProjectApp, frame } from "./helpers/projectApp";
+import {
+  bootProjectApp,
+  receive,
+  setupProjectApp,
+  resetProjectApp,
+  frame,
+} from "./helpers/projectApp";
 import { flushEffects } from "./helpers/appTestKit";
-import { receive } from "./helpers/stateTestKit";
+
 import { agent, workspace, message, project } from "./helpers/fixtures";
 const ALICE = agent("a1", { name: "Alice" }),
   BOB = agent("a2", { name: "Bob", isDefault: false });

@@ -1,17 +1,26 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { Worker } from "node:worker_threads";
-import type { UsageOverview, UsageOverviewResponse } from "../../../shared/usage";
+import type {
+  MemoryUsageOverview,
+  MemoryUsageOverviewResponse,
+  UsageOverview,
+  UsageOverviewResponse,
+} from "../../../shared/usage";
 import { syncSources } from "./sync";
-import { overview } from "./queries";
-import type { UsageRequest } from "./request";
+import { memoryUsageOverview, overview } from "./queries";
+import type { MemoryUsageRequest, UsageRequest } from "./request";
 import { UsageReadQueue } from "./read-queue";
 
 const bundle = join(__dirname, "usage-worker.js");
-type Data = UsageOverview;
-export type UsageJob = { baseDir: string; request?: UsageRequest };
+type Data = UsageOverview | MemoryUsageOverview;
+export type UsageJob =
+  | { baseDir: string; kind?: "sync"; request?: undefined }
+  | { baseDir: string; kind?: "overview"; request: UsageRequest }
+  | { baseDir: string; kind: "memory"; request: MemoryUsageRequest };
 export function runUsageJob(job: UsageJob): Data | number {
   if (!job.request) return syncSources(job.baseDir);
+  if (job.kind === "memory") return memoryUsageOverview(job.baseDir, job.request.filters);
   return overview(job.baseDir, job.request.filters);
 }
 
@@ -66,7 +75,21 @@ export async function usageView(
   baseDir: string,
   request: UsageRequest,
 ): Promise<UsageOverviewResponse> {
-  const data = await queuedRead({ baseDir, request });
+  const data = (await queuedRead({ baseDir, kind: "overview", request })) as UsageOverview;
+  return {
+    ...data,
+    since: request.filters.since,
+    until: request.filters.until,
+    incompleteSources: lastScan.get(baseDir) ?? 0,
+    sourcesPending: !lastScan.has(baseDir),
+  };
+}
+
+export async function memoryUsageView(
+  baseDir: string,
+  request: MemoryUsageRequest,
+): Promise<MemoryUsageOverviewResponse> {
+  const data = (await queuedRead({ baseDir, kind: "memory", request })) as MemoryUsageOverview;
   return {
     ...data,
     since: request.filters.since,

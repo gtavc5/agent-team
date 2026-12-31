@@ -43,7 +43,9 @@ const scopeFields = {
   objective_id: textField(),
   task_id: textField(),
   task_ids: textList(),
-  issue_ids: textList(),
+  issue_ids: textList(
+    "Independent verdict items. Objective-linked issues already appear in context.",
+  ),
   review_session_id: textField(),
   review_mode: optional(z.enum(["code_blind", "report_challenge"])),
   max_rounds: integer(1, 10),
@@ -356,7 +358,7 @@ export function leadToolset(
       "Act/dispatch only for explicit work/rework, never discussion. Stay focused. No pitches/pressure. Choose executor unless named.",
       "Keep settled answers, board/notes and small clear edits here without worktrees/objectives. Unless asked otherwise delegate substantial/growing work (repro, capture, tracing, branch/PR, multi-file, slow/full tests, visuals, major rework), using worktrees for code changes.",
       "Read project_status before dispatch. Prefer fitting idle reporting workers, else name and start_session. Brief disjoint scopes, parallel paths, retirements and kept contracts per dispatch guide. Workers choose tactics/subagents. Cite explicit user decisions or verified code blockers for exclusions/bans.",
-      "Avoid duplicate review. Use inspect_report_id only beyond self-review, evidence_report_id for rework. For direct rounds bind review_session_id at dispatch until pass (auto-accepted, unmerged), intervention, escalation or cap.",
+      "review_session_id routes delivery and revisions to another worker for Acceptance or Code Blind review. A pass accepts board work. Integration is separate.",
       "After starting/messaging workers you MUST end your turn once independent work ends to complete the ready step. Waiting blocks worker reports. Panel wakes you asynchronously. Never sleep or poll read_session or project_status to wait.",
       "Message only for authorized work, outside requests or recovery.",
       quotaDetailsInContext
@@ -384,7 +386,7 @@ export function leadToolset(
           [
             "## Dispatch",
             "State free-form goals and constraints, plus off-board validation criteria. No LOC quotas. Scope start_session or manage_session(message) for assignment and bounded Work Context. Omit scope for chat. Use one objective_id with task_id or task_ids. inspect_report_id commissions independent verification of that report.",
-            "Optional review_session_id binds another reporting worker for direct reviews. Default code_blind needs committed tracked changes and hides the first-round narrative (max_rounds defaults to 2). report_challenge sends the author report (default 4). Escalate at the cap.",
+            "review_session_id defaults to Acceptance (report_challenge, 4 rounds) with the author report. Code Blind (code_blind, 2) uses clean tracked commits and hides the first-round narrative. Pass accepts board work, integration stays separate.",
             "Task starts the worker in cwd. Read-only investigation needs no branch. Report findings, evidence, ruled-out hypotheses and unknowns even when unresolved. Exact preset pins identity, supplying model and supported effort defaults unless overridden.",
             "isolated gives only the self-contained assignment, cited reports and ask_questions/report_progress/finish_task/current_task. Lead maintains objective progress. Queued messages follow the current turn, steered messages enter it. message is required for message/rework. evidence_report_id cites a report for acceptance or sends it with rework.",
             project.root
@@ -452,9 +454,10 @@ export function leadToolset(
         ...historyTools(api, id),
         writeTool(
           "manage_session",
-          `Message queues/restores. Archive idle. Silent accept or reasoned rework defaults to report remainder. Issues stay open. Require report_id if ambiguous. ${WORKER_REPORT_NOTICE}`,
+          `Message queues/restores. Archive idle. Silent accept or reasoned rework defaults to report remainder. review binds or updates review_session_id, release_review removes it. Use assignment_id plus report_id for held deliveries. Issues stay open. Require report_id if ambiguous. ${WORKER_REPORT_NOTICE}`,
           {
-            action: z.enum(["message", "archive", "accept", "rework"]),
+            action: z.enum(["message", "archive", "accept", "rework", "review", "release_review"]),
+            assignment_id: textField(),
             session_id: z.string(),
             message: textField(),
             report_id: textField(),
@@ -465,6 +468,7 @@ export function leadToolset(
             {
               action,
               session_id,
+              assignment_id: assignmentId,
               message,
               objective_id: objectiveId,
               task_id,
@@ -487,6 +491,34 @@ export function leadToolset(
               throw new Error("inspect_report_id requires message");
             if (evidenceReportId !== undefined && action !== "accept" && action !== "rework")
               throw new Error("evidence_report_id requires accept or rework");
+            if (action === "review" || action === "release_review") {
+              if (
+                !assignmentId ||
+                message !== undefined ||
+                objectiveId !== undefined ||
+                taskIds !== undefined ||
+                issueIds !== undefined
+              )
+                throw new Error("Use assignment_id and optionally a held report_id");
+              if (action === "review" && !reviewSessionId)
+                throw new Error("review requires review_session_id");
+              if (
+                action === "release_review" &&
+                (reviewSessionId !== undefined ||
+                  reviewMode !== undefined ||
+                  maxRounds !== undefined)
+              )
+                throw new Error("release_review takes no binding parameters");
+              return api.editReview(id, session_id, {
+                assignmentId,
+                reportId,
+                reviewSessionId,
+                reviewMode,
+                maxRounds,
+              });
+            }
+            if (assignmentId !== undefined)
+              throw new Error("assignment_id requires review or release_review");
             const scoped =
               inspectReportId !== undefined ||
               objectiveId !== undefined ||
@@ -530,7 +562,7 @@ export function leadToolset(
         ),
         writeTool(
           "stop_session",
-          "Stop turn and drop your queue.",
+          "Stop turn and drop your queue. Direct review commissions stay assigned.",
           { session_id: z.string() },
           (a) => api.stopSession(id, a.session_id),
         ),

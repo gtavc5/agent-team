@@ -7,8 +7,7 @@ import { ClientStore, type FlushScheduler } from "../src/state/clientStore";
 import { resetLocaleForTests, setLocaleOverride } from "../src/ui/i18n";
 import { agentsActions } from "./helpers/agentsPanel";
 import { agent, message, workspace } from "./helpers/fixtures";
-import { bootProjectApp, stubAppSocket } from "./helpers/projectApp";
-import { receive } from "./helpers/stateTestKit";
+import { bootProjectApp, receive, stubAppSocket } from "./helpers/projectApp";
 
 const MANUAL_SCHEDULER: FlushScheduler = {
   isHidden: () => false,

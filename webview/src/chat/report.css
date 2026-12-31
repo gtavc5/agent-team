@@ -1,0 +1,35 @@
+.review-handoff {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+}
+.journal-toggle {
+  color: var(--accent-text);
+  padding-inline: 2px 5px;
+  & .icon {
+    width: 12px;
+    height: 12px;
+  }
+  &[aria-expanded="true"] .icon {
+    transform: rotate(90deg);
+  }
+}
+.journal-body {
+  flex: 1 0 100%;
+  min-width: 0;
+  color: var(--text-body);
+  overflow-wrap: anywhere;
+  border-inline-start: 2px solid var(--border-strong);
+  padding: 4px 10px;
+  background: var(--bg-secondary);
+  font-size: var(--fs-text);
+  line-height: 1.58;
+  & strong {
+    display: block;
+    font-size: var(--fs-meta);
+  }
+  & > span {
+    white-space: pre-wrap;
+  }
+}

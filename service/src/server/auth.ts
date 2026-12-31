@@ -157,7 +157,7 @@ function parseCookies(header: string | undefined): Record<string, string> {
 
 const LOGIN_PAGE_EN = buildLoginPage({
   lang: "en",
-  title: "Login — Agent Team",
+  title: "Login — YaAT",
   username: "Username",
   password: "Password",
   submit: "Login",
@@ -165,7 +165,7 @@ const LOGIN_PAGE_EN = buildLoginPage({
 
 const LOGIN_PAGE_ZH = buildLoginPage({
   lang: "zh-CN",
-  title: "登录 — Agent Team",
+  title: "登录 — YaAT",
   username: "用户名",
   password: "密码",
   submit: "登录",
@@ -184,7 +184,7 @@ function buildLoginPage(strings: {
 <link rel="manifest" href="manifest.webmanifest">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-<meta name="apple-mobile-web-app-title" content="Agents">
+<meta name="apple-mobile-web-app-title" content="YaAT">
 <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
 <title>${strings.title}</title>
 <style>
@@ -200,7 +200,7 @@ button:active{background:#2ea043}
 </style>
 </head><body>
 <form method="POST">
-<h2>Agent Team</h2>
+<h2>Yet another Agent Team</h2>
 <!--ERROR-->
 <label>${strings.username}</label><input name="username" autocomplete="username" required>
 <label>${strings.password}</label><input name="password" type="password" autocomplete="current-password" required>

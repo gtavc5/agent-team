@@ -616,44 +616,21 @@ export const panelMessages = {
   },
   retry: { en: "Retry", "zh-CN": "重试" },
 
-  // SessionContext panel
-  ctxWorkspaceAgent: { en: "Workspace agent", "zh-CN": "工作区代理" },
-  ctxEpochLabel: { en: "Context epoch", "zh-CN": "上下文纪元" },
-  ctxSelectEpochTitle: {
-    en: "Select current or retired context",
-    "zh-CN": "选择当前或历史上下文",
-  },
-  ctxClearsCappedTitle: {
-    en: "{clearCount} context clears; only the {limit} most recent retired epochs are retained.",
-    "zh-CN": "已清空上下文 {clearCount} 次；仅保留最近 {limit} 个历史纪元。",
-  },
-  ctxClearsUncappedTitle: {
-    en: "{clearCount} context clears; counts below belong only to the selected epoch.",
-    "zh-CN": "已清空上下文 {clearCount} 次；下方统计仅属于所选纪元。",
-  },
-  ctxClearedCount: { en: "Cleared {count}×", "zh-CN": "已清空 {count}×" },
-  ctxClearedRecent: { en: " · recent {limit}", "zh-CN": " · 最近 {limit} 个" },
-  ctxStatusPartial: { en: "Partial", "zh-CN": "部分数据" },
-  ctxStatusFallback: { en: "Fallback", "zh-CN": "回退" },
-  ctxLoadingStep: { en: "Loading step…", "zh-CN": "正在加载步骤…" },
-  ctxRefresh: { en: "Refresh", "zh-CN": "刷新" },
-  ctxLoadOlderError: {
-    en: "Could not load older steps: {error}",
-    "zh-CN": "无法加载更早的步骤：{error}",
-  },
-  ctxLoadSnapshotError: {
-    en: "Could not load session context: {error}",
-    "zh-CN": "无法加载会话上下文：{error}",
-  },
-  ctxUnavailableDefault: {
-    en: "Session context is unavailable for this agent.",
-    "zh-CN": "此代理暂不支持会话上下文。",
-  },
-  ctxFallbackDefault: {
-    en: "Ledger fallback: per-item transcript breakdown unavailable.",
-    "zh-CN": "台账回退：逐项对话明细不可用。",
-  },
-  ctxLoading: { en: "Loading session context…", "zh-CN": "正在加载会话上下文…" },
+  // Assignment reviews
+  reviewPending: { en: "Pending Lead review", "zh-CN": "等待 Lead 审阅" },
+  reviewLimit: { en: "up to {max} rounds", "zh-CN": "最多 {max} 轮" },
+  reviewBlind: { en: "Code Blind", "zh-CN": "代码盲审" },
+  reviewAcceptance: { en: "Acceptance", "zh-CN": "验收" },
+  reviewAssign: { en: "Assign reviewer", "zh-CN": "指派审阅人" },
+  reviewQueued: { en: "Queued", "zh-CN": "已排队" },
+  reviewFailed: { en: "Could not update review", "zh-CN": "无法更新审阅" },
+  reviewReviewer: { en: "Reviewer", "zh-CN": "审阅人" },
+  reviewChoose: { en: "Choose session", "zh-CN": "选择会话" },
+  reviewUnavailable: { en: "No reporting sessions available", "zh-CN": "没有可用的汇报会话" },
+  reviewMode: { en: "Mode", "zh-CN": "模式" },
+  reviewMax: { en: "Max rounds", "zh-CN": "最大轮数" },
+  reviewRelease: { en: "Release", "zh-CN": "解除指派" },
+  reviewSave: { en: "Save review", "zh-CN": "保存审阅" },
 
   // SettingsPanel
   settingsTabProviders: { en: "Channels", "zh-CN": "模型渠道" },

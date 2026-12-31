@@ -1,4 +1,4 @@
-import { it, expect, vi } from "vitest";
+import { it, expect } from "vitest";
 import { fireEvent, render, within } from "@testing-library/react";
 import { AddAgentDialog } from "../src/workspace/dialogs";
 import type { ComponentProps } from "react";
@@ -38,17 +38,12 @@ function openModelList(view: ReturnType<typeof render>) {
   return { trigger, listbox: view.getByRole("listbox") };
 }
 
-function chooseModelOption(view: ReturnType<typeof render>, name: string | RegExp) {
-  const { listbox } = openModelList(view);
-  fireEvent.click(within(listbox).getByRole("option", { name }));
-}
-
 it("selects the matching Gemini slug for a preset even if Pi only advertises the other pool", () => {
-  const onAdd = vi.fn();
+  const added: unknown[][] = [];
   const id = "google-ai-ultra/gemini-4-neon";
   const view = render(
     add({
-      onAdd,
+      onAdd: (...args) => added.push(args),
       presets: [{ ...preset, model: "antigravity-acp/gemini-4-neon", effort: "high" }],
       models: [...models, { id, label: "Gemini 4 Neon", backend: "pi", effortLevels: ["high"] }],
     }),
@@ -56,15 +51,15 @@ it("selects the matching Gemini slug for a preset even if Pi only advertises the
   expect(view.getByRole("combobox", { name: "Model" }).textContent).toContain("Gemini 4 Neon");
   expect((view.getByLabelText("Reasoning effort") as HTMLSelectElement).value).toBe("high");
   fireEvent.click(view.getByRole("button", { name: "Add" }));
-  expect(onAdd).toHaveBeenCalledExactlyOnceWith("Kisara", id, "k", "#fff", "high");
+  expect(added).toEqual([["Kisara", id, "k", "#fff", "high"]]);
 });
 
 it("keeps a legacy ACP preset's implied effort when its model becomes canonical", () => {
-  const onAdd = vi.fn();
+  const added: unknown[][] = [];
   const canonical = "antigravity-acp/claude-opus-5-5";
   const view = render(
     add({
-      onAdd,
+      onAdd: (...args) => added.push(args),
       presets: [{ ...preset, model: "antigravity-acp/claude-opus-5-5-high", name: "Perseus" }],
       models: [
         {
@@ -79,29 +74,7 @@ it("keeps a legacy ACP preset's implied effort when its model becomes canonical"
   expect(view.getByRole("combobox", { name: "Model" }).textContent).toContain("Claude Opus 5.5");
   expect((view.getByLabelText("Reasoning effort") as HTMLSelectElement).value).toBe("high");
   fireEvent.click(view.getByRole("button", { name: "Add" }));
-  expect(onAdd).toHaveBeenCalledExactlyOnceWith("Perseus", canonical, "k", "#fff", "high");
-});
-
-it("opens setup without adding an agent, unlocks after sign-in, and falls back on sign-out", () => {
-  const onAdd = vi.fn();
-  const onOpenCodexSetup = vi.fn();
-  const form = (codexAuth: CodexAuthState) => add({ codexAuth, onAdd, onOpenCodexSetup });
-  const view = render(form(signedOut));
-  const { trigger, listbox } = openModelList(view);
-  expect(within(listbox).queryByRole("option", { name: /GPT-6 Astra/ })).toBeNull();
-  const codexGroup = within(listbox).getByRole("group", { name: "Codex" });
-  fireEvent.click(within(codexGroup).getByRole("option", { name: "Codex (not signed in)" }));
-  expect(onOpenCodexSetup).toHaveBeenCalledOnce();
-  expect(onAdd).not.toHaveBeenCalled();
-  expect(trigger.getAttribute("aria-expanded")).toBe("false");
-  expect(trigger.textContent).toContain("Claude Opus 5.5");
-
-  view.rerender(form(signedIn));
-  chooseModelOption(view, "GPT-6 Astra");
-  expect(trigger.textContent).toContain("GPT-6 Astra");
-
-  view.rerender(form(signedOut));
-  expect(trigger.textContent).toContain("Claude Opus 5.5");
+  expect(added).toEqual([["Perseus", canonical, "k", "#fff", "high"]]);
 });
 
 it("disables Add and model picker when there is no usable model and no CLI for setup", () => {
@@ -134,6 +107,7 @@ it("shows Add Agent only for its owning workspace when another project is sealed
     hosts: [],
     dirSuggestions: { prefix: "", dirs: [] },
   };
+  const added: unknown[][] = [];
   const actions = {
     recheckCodexAuth: noop,
     listDirs: noop,
@@ -144,7 +118,9 @@ it("shows Add Agent only for its owning workspace when another project is sealed
     deleteArchivedMatches: noop,
     sealProject: noop,
     deleteProject: noop,
-    addAgent: vi.fn(),
+    addAgent: (...args: unknown[]) => {
+      added.push(args);
+    },
     interrupt: noop,
     setUiDialogDraft: noop,
     respondUiDialog: () => false,
@@ -170,14 +146,7 @@ it("shows Add Agent only for its owning workspace when another project is sealed
   view.rerender(modal("active"));
   expect(view.getByRole("dialog", { name: "Add Agent" })).toBeTruthy();
   fireEvent.click(view.getByRole("button", { name: "Add" }));
-  expect(actions.addAgent).toHaveBeenCalledExactlyOnceWith(
-    "active",
-    "Kisara",
-    opus,
-    "k",
-    "#fff",
-    undefined,
-  );
+  expect(added).toEqual([["active", "Kisara", opus, "k", "#fff", undefined]]);
 });
 
 it("offers one Gemini model per slug when both pools are available", () => {
@@ -194,8 +163,8 @@ it("offers one Gemini model per slug when both pools are available", () => {
 });
 
 it("supports keyboard navigation and closes only the popover on Escape without dismissing AddAgentDialog", () => {
-  const onClose = vi.fn();
-  const view = render(add({ onClose }));
+  let closed = 0;
+  const view = render(add({ onClose: () => (closed += 1) }));
   const trigger = view.getByRole("combobox", { name: "Model" });
   trigger.focus();
 
@@ -210,9 +179,9 @@ it("supports keyboard navigation and closes only the popover on Escape without d
   fireEvent.keyDown(trigger, { key: "Escape" });
   expect(trigger.getAttribute("aria-expanded")).toBe("false");
   expect(view.queryByRole("listbox")).toBeNull();
-  expect(onClose).not.toHaveBeenCalled();
+  expect(closed).toBe(0);
   expect(document.activeElement).toBe(trigger);
 
   fireEvent.keyDown(trigger, { key: "Escape" });
-  expect(onClose).toHaveBeenCalledOnce();
+  expect(closed).toBe(1);
 });

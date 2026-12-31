@@ -30,6 +30,14 @@ export function normalizeEvents(events: StreamEvent[], activeTasks?: ReadonlySet
         (ev.kind === "subagent_start" && sa.status == null))
     ) {
       sa.status = "stopped";
+      // A running Pi card can carry a handoff summary and elapsed time even
+      // when the process that held its controls did not survive the restart.
+      if (sa.cancellable && sa.taskId.startsWith("pi:")) {
+        sa.cancellable = false;
+        sa.summary = "Stopped on restart.";
+        delete sa.durationMs;
+        if (sa.usage) delete sa.usage.durationMs;
+      }
     }
     if (sa.events) normalizeEvents(sa.events, activeTasks);
   }

@@ -348,6 +348,7 @@ const TOOL_PAYLOAD_SELECTOR = [
   ".event-tool_result .event-content",
   ".event-tool_result .event-result",
   ".banner-action .banner-text > :not(.banner-label):not(.action-target)",
+  ".banner-wakeup .banner-text",
   ".subagent-prompt",
   ".subagent-summary",
   ".subagent-events .event-content",

@@ -62,10 +62,8 @@ const HISTORY: Message[] = [0, 1, 2, 3, 4, 5, 6].map((i) => ({
 beforeAll(async () => {
   base = fs.mkdtempSync(path.join(os.tmpdir(), "agent-team-server-"));
   const home = path.join(base, "home");
-  const authDir = path.join(home, ".codex");
   const web = path.join(base, "web");
-  for (const dir of [authDir, path.join(web, "icons")]) fs.mkdirSync(dir, { recursive: true });
-  fs.writeFileSync(path.join(authDir, "auth.json"), '{"OPENAI_API_KEY":"sk-test"}');
+  for (const dir of [home, path.join(web, "icons")]) fs.mkdirSync(dir, { recursive: true });
   for (const [file, body] of Object.entries({
     "index.html": "<html>app</html>",
     "secret.jsonl": "private transcript",
@@ -113,7 +111,9 @@ enabled = false
     PATH: process.env.PATH,
     HOME: home,
     USERPROFILE: home,
-    CODEX_HOME: authDir,
+    // Keep the Codex test guard: the real account probe can leave Git holding
+    // the temporary home open on Windows after the server exits.
+    VITEST: process.env.VITEST,
     ...(process.platform === "win32" && {
       SystemRoot: process.env.SystemRoot,
       TEMP: os.tmpdir(),

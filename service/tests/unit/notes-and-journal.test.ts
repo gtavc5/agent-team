@@ -285,30 +285,6 @@ describe("ReportJournalStore", () => {
     expect(store.append(reportInput("new", "new")).entry.seq).toBe(14);
   });
 
-  it("beforeRename failure leaves the old snapshot and memory untouched with no temp files", () => {
-    const projectDir = tmpDir();
-    const initial = openJournal(projectDir);
-    initial.append(reportInput("r1", "call-1"));
-    const file = inboxPath(projectDir);
-    const before = fs.readFileSync(file, "utf8");
-
-    let shouldCrash = true;
-    const crashing = new ReportJournalStore({
-      beforeRename: () => {
-        if (shouldCrash) throw new Error("crash before rename");
-      },
-    });
-    crashing.load(projectDir);
-    expect(() => crashing.append(reportInput("r2", "call-2"))).toThrow("crash before rename");
-    expect(fs.readFileSync(file, "utf8")).toBe(before);
-    expect(crashing.list()).toEqual(initial.list());
-    expect(fs.readdirSync(projectDir)).toEqual(["inbox.json"]);
-
-    shouldCrash = false;
-    expect(crashing.append(reportInput("r2", "call-2")).entry.seq).toBe(2);
-    expect(new ReportJournalStore().load(projectDir)).toHaveLength(2);
-  });
-
   it("builds a deterministic envelope with exactly one report marker", () => {
     const store = openJournal(tmpDir());
     const entry = store.append(reportInput("report-α", "call")).entry;

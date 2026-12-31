@@ -17,6 +17,7 @@ import { DatabaseSync } from "node:sqlite";
 import type { Message, MessageQuote, WorkspaceState } from "../../src/workspace/types";
 import { historyKey } from "../../src/session/acp/capabilities";
 import { historyReferences, readHistoryPart } from "../../src/project/history-references";
+import { yaatLayout } from "../../src/storage/layout";
 import { ProjectStore } from "../../src/project/store";
 
 import type { StreamEvent } from "../../src/session/types";
@@ -29,13 +30,16 @@ import { initialWorkspace, workspaceFrame, type Frame } from "./helpers/workspac
 beforeEach(() => {
   for (const key of ["https_proxy", "HTTPS_PROXY", "http_proxy", "HTTP_PROXY"])
     vi.stubEnv(key, undefined);
+});
+
+function useFakeSessions() {
   vi.spyOn(LocalHost.prototype, "createSession").mockImplementation(
     (_id, config) => new FakeSession(config),
   );
   vi.spyOn(LocalHost.prototype, "restoreSession").mockImplementation(
     (_id, state) => new FakeSession(state.config),
   );
-});
+}
 
 afterEach(() => {
   vi.unstubAllEnvs();
@@ -155,7 +159,297 @@ async function sendQuote({ send, next }: Running, overrides: Partial<MessageQuot
   return (await next("new_message")).message as Message;
 }
 
+function seedMemory(workspaces: ReturnType<typeof ws>[]) {
+  const fixture = seed(workspaces);
+  fs.appendFileSync(yaatLayout(fixture.base).configFile, "\n[memory]\nenabled = true\n");
+  return fixture;
+}
+
+it("keeps token summaries available without opening memory or capturing queued input by default", async () => {
+  useFakeSessions();
+  const chat = ws("ws-a", firstTurn);
+  const model = "openai-codex/gpt-6-astra";
+  chat.state.agents[0].model = model;
+  Object.assign(chat.state.agents[0].session.config, { backend: "pi", model });
+  const empty = ws("empty", []);
+  empty.state.agents = [];
+  const fixture = seed([chat, empty]);
+  const layout = yaatLayout(fixture.base);
+  await using running = await start(fixture);
+  const url = `http://127.0.0.1:${running.port}/api/memory/`;
+  for (const [route, method] of [
+    ["stats", "GET"],
+    ["embedder/download", "POST"],
+    ["sessions/ws-a/trace", "GET"],
+  ]) {
+    const res = await fetch(url + route, { method });
+    expect(res.status).toBe(503);
+    expect(await res.json()).toEqual({ error: "Memory is disabled in config", disabled: true });
+  }
+  const summary = async (id: string): Promise<unknown> => {
+    const response = await fetch(url + "session-summary?workspaceId=" + id);
+    expect(response.status).toBe(200);
+    return response.json();
+  };
+  expect(await summary("ws-a")).toMatchObject({
+    memoryEnabled: false,
+    selectedAgentId: "a-1",
+    agents: [{ agentId: "a-1", liveContext: occupancy }],
+  });
+  expect(await summary("empty")).toMatchObject({
+    memoryEnabled: false,
+    selectedAgentId: null,
+    agents: [],
+  });
+  const session = running.session();
+  expect(session.panelTools).toBeDefined();
+  expect(session.panelTools?.memory).toBeUndefined();
+  expect(session.panelTools?.tools.filter((tool) => tool.name.startsWith("memory_")) ?? []).toEqual(
+    [],
+  );
+  const delivered = "Remember that I prefer short reviews.";
+  running.send({
+    type: "send_message",
+    workspaceId: "ws-a",
+    content: delivered,
+    authoredStart: 0,
+    sourceTz: "UTC",
+  });
+  await running.next("new_message");
+  await vi.waitFor(() => expect(session.sent).toEqual([delivered]));
+  const content = "Remember that I prefer blue.";
+  running.send({
+    type: "send_message",
+    workspaceId: "ws-a",
+    content,
+    authoredStart: 0,
+    sourceTz: "UTC",
+  });
+  await running.wait((f) => f.type === "new_message" && (f.message as Message).content === content);
+  const draft = running.live().messages.find((message) => message.content === content);
+  expect(draft).toMatchObject({ content, status: "queued" });
+  expect(draft).not.toHaveProperty("pendingSubmission");
+  expect(fs.existsSync(layout.memoryFile)).toBe(false);
+  expect(fs.existsSync(layout.memorySettingsFile)).toBe(false);
+});
+
+it("ignores unavailable memory storage when explicitly disabled", async () => {
+  const fixture = seed([ws("ws-a", [])]);
+  const layout = yaatLayout(fixture.base);
+  fs.appendFileSync(layout.configFile, "\n[memory]\nenabled = false\n");
+  fs.mkdirSync(layout.memoryFile, { recursive: true });
+  fs.mkdirSync(layout.memorySettingsFile);
+  await using running = await start(fixture);
+  expect(running.live().id).toBe("ws-a");
+});
+
+it("applies TOML retrieval defaults on restart without copying them into saved settings", async () => {
+  const fixture = seedMemory([ws("ws-a", [])]);
+  const layout = yaatLayout(fixture.base);
+  {
+    await using running = await start(fixture);
+    await running.server["memory"]!.updateSettings({
+      embedderMode: "fts-only",
+      retrieval: { maxCards: 4 },
+    });
+  }
+  fs.appendFileSync(
+    layout.configFile,
+    "max_cards=2\nbudget_chars=500\nmin_score=0\nmmr_lambda=0.6\nfact_recency_half_life_days=30\n",
+  );
+  {
+    await using running = await start(fixture);
+    const url = `http://127.0.0.1:${running.port}/api/memory/`;
+    expect(await (await fetch(url + "session-summary?workspaceId=ws-a")).json()).toMatchObject({
+      memoryEnabled: true,
+    });
+    const memory = running.server["memory"]!;
+    const updated = await memory.updateSettings({ retrieval: { layout: "prefix" } });
+    expect(updated.settings.retrieval).toMatchObject({
+      maxCards: 2,
+      budgetChars: 500,
+      minScoreHybrid: 0,
+      minScoreFts: 0,
+      mmrLambda: 0.6,
+      factRecencyHalfLifeDays: 30,
+      layout: "prefix",
+    });
+    expect(JSON.parse(fs.readFileSync(layout.memorySettingsFile, "utf8"))).toMatchObject({
+      retrieval: { maxCards: 4 },
+    });
+    const asOf = new Date(Date.now() - 30 * 86400000).toISOString().slice(0, 10);
+    memory.createCard({ track: "fact", content: "Blue wallpaper", asOf });
+    const search = await memory.searchSandbox({ lastUserTurn: "wallpaper" });
+    expect(search.meta).toMatchObject({ maxCards: 2, budgetChars: 500 });
+    // The date has day precision, so the card is 30 to 31 days old.
+    expect(search.hits[0].recencyBoost).toBeLessThanOrEqual(0.03);
+    expect(search.hits[0].recencyBoost).toBeGreaterThan(0.029);
+    await memory.updateSettings({ retrieval: { maxCards: 1 } });
+    expect(memory.getSettings().settings.retrieval.maxCards).toBe(1);
+  }
+  await using running = await start(fixture);
+  expect(running.server["memory"]!.getSettings().settings.retrieval.maxCards).toBe(2);
+});
+
+it("preserves owner memory access across same-session switches to and from ACP", async () => {
+  useFakeSessions();
+  const chat = ws("ws-a", []);
+  const model = "antigravity-acp/gemini-3-pro";
+  const agent = chat.state.agents[0];
+  agent.model = model;
+  Object.assign(agent.session.config, { backend: "pi", model });
+  await using running = await start(seedMemory([chat]));
+  const session = running.session();
+  expect(session.getState().config.backend).toBe("pi");
+  session.setModel("openai-codex/gpt-6-astra", undefined, false);
+  const tool = session.projectTool("memory_search");
+  expect(tool).toBeDefined();
+  expect(await tool.handler({ query: "blue" })).toBe("No matching memories.");
+  session.setModel(model, undefined, false);
+  running.server["memory"]!.createCard({ track: "behavior", content: "Use blue ink" });
+  expect(await tool.handler({ query: "blue" })).toContain("Use blue ink");
+});
+
+it("keeps a block local to the same workspace agent across server restore", async () => {
+  const epoch = "codex:retained";
+  const plan = { kind: "plan", compacted: false, availableTokens: 2048, epoch } as const;
+  const fixture = seedMemory([ws("ws-a", []), ws("ws-b", [])]);
+  {
+    await using running = await start(fixture);
+    const memory = running.server["memory"]!;
+    memory.createCard({
+      id: "core",
+      alwaysOnCore: true,
+      track: "behavior",
+      content: "Keep changes small.",
+    });
+    const request = running.server["projects"].toolsFor(running.live(), "a-1").memory!;
+    const first = await request(plan, "a-1");
+    expect(first?.prefix).toContain("Keep changes small.");
+    await request({ kind: "delivered", traceId: first!.traceId, epoch, injected: true }, "a-1");
+    memory.recall.block("ws-a", "a-1", "core");
+  }
+  await using running = await start(fixture);
+  const memory = running.server["memory"]!;
+  const request = running.server["projects"].toolsFor(running.live(), "a-1").memory!;
+  expect((await request(plan, "a-1"))?.tail).toContain(
+    "[Memory Revoked #core — ignore previous v1]",
+  );
+  expect(memory.recall.trace("ws-a", "a-1")).toMatchObject({ blockedIds: ["core"], core: [] });
+  expect(memory.recall.trace("ws-b", "a-1")).toMatchObject({
+    blockedIds: [],
+    core: [{ id: "core", version: 1 }],
+  });
+});
+
+it.each(["pi", "codex"])(
+  "keeps cancelled drafts out of extraction and the %s memory plan",
+  async (backend) => {
+    useFakeSessions();
+    vi.stubEnv("YAAT_MEMORY_EXTRACT_MODEL", undefined);
+    const chat = ws("ws-a", []);
+    const model = backend === "pi" ? "openai-codex/gpt-6-astra" : "gpt-6-astra";
+    chat.state.agents[0].model = model;
+    Object.assign(chat.state.agents[0].session.config, { backend, model });
+    await using running = await start(seedMemory([chat]));
+    const memory = running.server["memory"]!;
+    const session = running.session();
+    const submit = async (content: string) => {
+      const after = running.frames.length;
+      running.send({
+        type: "send_message",
+        workspaceId: "ws-a",
+        content,
+        authoredStart: 0,
+        sourceTz: "UTC",
+      });
+      const frame = await running.wait(
+        (f) => f.type === "new_message" && (f.message as Message).content === content,
+        after,
+      );
+      return frame.message as Message;
+    };
+    session.isRunning = true;
+    const draft = await submit("Remember that my preferred color is red.");
+    expect(draft.status).toBe("queued");
+    expect(draft).not.toHaveProperty("pendingSubmission");
+    running.send({
+      type: "cancel_queued",
+      workspaceId: "ws-a",
+      messageId: draft.id,
+      requestId: "cancel",
+    });
+    expect(await running.next("cancel_queued_result")).toMatchObject({ cancelled: true });
+    expect.soft(memory.store.getWatermark("extract:ws-a")).toBeNull();
+    session.isRunning = false;
+    const blue = await submit("Remember that my preferred color is blue.");
+    await vi.waitFor(() => expect(memory.store.getWatermark("extract:ws-a")).toBe(blue.id));
+    expect(session.sent).toEqual([blue.content]);
+    expect
+      .soft(memory.listCards().cards.map((c) => c.content))
+      .toEqual(["my preferred color is blue."]);
+    const plan = await session.panelTools!.memory!(
+      {
+        kind: "plan",
+        compacted: false,
+        availableTokens: 2048,
+      },
+      "a-1",
+    );
+    expect(plan?.tail).toContain("blue");
+    expect(plan?.tail).not.toContain("red.");
+  },
+);
+
+it("extracts only delivered composer prose and advances a per-session cursor on abstention", async () => {
+  useFakeSessions();
+  vi.stubEnv("YAAT_MEMORY_EXTRACT_MODEL", undefined);
+  await using running = await start(seedMemory([ws("ws-a", [])]));
+  const memory = running.server["memory"]!;
+  const prefix = "> Remember that I prefer red.\n\n";
+  const submit = async (text: string) => {
+    running.session().isRunning = false;
+    const after = running.frames.length;
+    running.send({
+      type: "send_message",
+      workspaceId: "ws-a",
+      content: prefix + text,
+      authoredStart: prefix.length,
+      sourceTz: "Asia/Shanghai",
+      quote: { messageId, agentId: "a-1", content: "Remember that I prefer blue." },
+    });
+    const frame = await running.wait(
+      (f) =>
+        f.type === "new_message" &&
+        (f.message as Message).kind === "user" &&
+        (f.message as Message).content === prefix + text,
+      after,
+    );
+    const msg = frame.message as Message;
+    await vi.waitFor(() => expect(memory.store.getWatermark("extract:ws-a")).toBe(msg.id));
+    return msg;
+  };
+  const first = await submit("@A 请记住：以后用中文回答");
+  const [card] = memory.listCards().cards;
+  expect(memory.getCardDetail(card.id)).toMatchObject({
+    content: "以后用中文回答",
+    origin: "extracted",
+    protected: false,
+    alwaysOnCore: false,
+    sourceSentAt: new Date(first.timestamp).toISOString(),
+    sourceTz: "Asia/Shanghai",
+    lineage: [{ sourceId: `ws-a/${first.id}` }],
+  });
+  memory.patchCard(card.id, { protected: true });
+  await submit("请记住：以后用中文回答");
+  await submit("> Remember that I prefer green.");
+  await submit("Review this.");
+  expect(memory.listCards().cards).toMatchObject([{ id: card.id, protected: true }]);
+  expect(memory.store.getWatermark("extract:ws-b")).toBeNull();
+});
+
 it("keeps archived cross-session provenance and display author across queued dispatch and reload", async () => {
+  useFakeSessions();
   const quoted = msg(messageId, sourceReply, 1000);
   const source = ws("ws-b", [quoted], 5);
   source.state.name = 'Source\r\n"session"';
@@ -194,6 +488,7 @@ it("keeps archived cross-session provenance and display author across queued dis
 });
 
 it("separates quote provenance from the author for standalone, missing and local sources", async () => {
+  useFakeSessions();
   const source = ws("ws-b", []);
   source.state.agents[0].name = "B";
   const quoted = msg(messageId, sourceReply, 1000);
@@ -223,6 +518,7 @@ it("separates quote provenance from the author for standalone, missing and local
 
 describe("a real server saving histories", () => {
   it("persists a cleared failure after external resumption", async () => {
+    useFakeSessions();
     const w = ws("ws-a", [userMsg("u1", "previous turn", 1000)]);
     w.state.attention = { unread: 1, lastResult: "failed", awaitsUser: false };
     const fixture = seed([w]);
@@ -242,6 +538,7 @@ describe("a real server saving histories", () => {
   });
 
   it("routes late enrichment to an unloaded owner and restores the authoritative trace", async () => {
+    useFakeSessions();
     const owner = { workspaceId: "ws-a", messageId: "owner", taskId: "child" };
     const { workspaceId, messageId, taskId } = owner;
     const toolUseId = "tool";
@@ -356,6 +653,7 @@ describe("a real server saving histories", () => {
   });
 
   it("refuses to clear while working; clearing while waiting converges with a fresh client", async () => {
+    useFakeSessions();
     await using server = await start(seed([ws("ws-a", firstTurn)]));
     const { port, frames, send, live, wait } = server;
     const workspace = live();
@@ -420,7 +718,7 @@ describe("a real server saving histories", () => {
     expect((toTail.messages as Message[]).at(-1)?.id).toBe("a59");
   });
 
-  it("includes lastPreview across restart and separates local_bash from subagents in init turnProgress", async () => {
+  it("includes lastPreview across restart", async () => {
     const fixture = seed([
       ws("ws-a", [
         userMsg("u1", "Check memory usage", 1000),
@@ -447,7 +745,17 @@ describe("a real server saving histories", () => {
       lastPreview: "One more question",
       lastExchange: { kind: "user", id: "latest" },
     });
+  });
 
+  it("separates local_bash from subagents in init turnProgress", async () => {
+    useFakeSessions();
+    const fixture = seed([
+      ws("ws-a", [
+        userMsg("u1", "Check memory usage", 1000),
+        msg("a1", "Memory looks clean.", 1001),
+      ]),
+    ]);
+    await using server = await start(fixture);
     const session = server.session("ws-a");
     Object.assign(session, {
       backgroundTaskList: [
@@ -826,6 +1134,7 @@ describe("a real server saving histories", () => {
   });
 
   it("pins full events across async contextPending and hydrates before late tool_result mutations", async () => {
+    useFakeSessions();
     const initialOut = "original-tool-output-".repeat(20);
     const lateOut = "updated-late-tool-output-".repeat(20);
     const fixture = seed([

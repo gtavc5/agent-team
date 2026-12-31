@@ -50,11 +50,6 @@ export class RecordingSession extends EventEmitter implements HostSessionHandle 
 }
 
 export class FakeSession extends RecordingSession {
-  stoppedTasks: string[] = [];
-  stopTask(taskId: string): Promise<void> {
-    this.stoppedTasks.push(taskId);
-    return Promise.resolve();
-  }
   setFastMode(on: boolean): void {
     this.config.fast = on || undefined;
   }
@@ -81,7 +76,6 @@ export class FakeHost implements Host {
   readonly type = "local" as const;
   readonly connected = true;
   lastSession: FakeSession | null = null;
-  destroyed: string[] = [];
   getInfo(): HostInfo {
     return { id: this.id, label: this.label, type: this.type, connected: this.connected };
   }
@@ -89,8 +83,7 @@ export class FakeHost implements Host {
     this.lastSession = new FakeSession(config);
     return this.lastSession;
   }
-  destroySession(agentId: string): Promise<void> {
-    this.destroyed.push(agentId);
+  destroySession(_agentId: string): Promise<void> {
     return Promise.resolve();
   }
   restoreSession(_agentId: string, state: SessionState): HostSessionHandle {

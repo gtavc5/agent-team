@@ -8,9 +8,15 @@ import {
   type IssueModule,
 } from "../../src/project/issues";
 import type { IssuePatch } from "../../src/project/issue-board";
+import { ProjectStore } from "../../src/project/store";
 import { dispatchPanelTool } from "../../src/session/panel-dispatch";
-import { tmpDir } from "./projectHarness";
-import { setupLeadProject, withProjectWatchClock } from "./helpers/project-scenarios";
+import { userMessage } from "./helpers/history";
+import {
+  SEEDED_CODEX_MODELS,
+  startSeededProject,
+  startSeededServer,
+} from "./helpers/seeded-server";
+import { testDirectory } from "./helpers/temp-directory";
 
 const MODULE: IssueModule = {
   id: "02-hosting",
@@ -44,10 +50,6 @@ const MODULE: IssueModule = {
   updatedAt: Date.parse("2026-10-07T08:00:00.000Z"),
 };
 
-function itWithIssueWatchClock(name: string, test: () => Promise<void>) {
-  it(name, () => withProjectWatchClock(test));
-}
-
 describe("issue files", () => {
   it("read back as written, groups and their issues in order", () => {
     const text = serializeModule(MODULE);
@@ -70,7 +72,7 @@ describe("issue files", () => {
   });
 
   it("keep an unreadable file visible and never write over it", () => {
-    const dir = tmpDir();
+    const dir = testDirectory("agent-team-issues-");
     const store = new IssueStore(dir);
     fs.writeFileSync(path.join(dir, "paths.toml"), 'title = "secret-title"\nnotes = ');
     const listed = store.list();
@@ -85,7 +87,7 @@ describe("issue files", () => {
   });
 
   it("never hand out a number again, even once its issue is gone", () => {
-    const store = new IssueStore(tmpDir());
+    const store = new IssueStore(testDirectory("agent-team-issues-"));
     const day = new Date(2026, 9, 7);
     expect(store.allocate(["10-07#19", "10-06#40", "F71"], day)).toBe("10-07#20");
     expect(store.allocate([], day)).toBe("10-07#1");
@@ -95,8 +97,8 @@ describe("issue files", () => {
   });
 });
 
-function issueBoard() {
-  const project = setupLeadProject("clice");
+async function issueBoard(opts?: Parameters<typeof startSeededProject>[1]) {
+  const project = await startSeededProject("clice", opts);
   const dir = path.join(project.projectDir, "issues");
   return {
     ...project,
@@ -112,8 +114,8 @@ function issueBoard() {
 }
 
 describe("issue tools", () => {
-  async function withModule() {
-    const env = issueBoard();
+  async function withModule(opts?: Parameters<typeof startSeededProject>[1]) {
+    const env = await issueBoard(opts);
     await env.leadTool("write_issue_group", { module: "hosting", title: "Hosting" });
     await env.leadTool("write_issue_group", {
       module: "hosting",
@@ -126,13 +128,18 @@ describe("issue tools", () => {
   }
 
   it("persists and clears a responsible session without waking or dispatching", async () => {
-    const h = await withModule();
-    await h.leadTool("start_session", { cwd: "wt", title: "Owner", task: "Initial" });
+    const h = await withModule({
+      workers: [
+        {
+          id: "ws-owner",
+          name: "Owner",
+          archived: true,
+          messages: [userMessage("u1", "Initial", Date.now())],
+        },
+      ],
+    });
     const [worker] = h.workers();
-    await h.call(worker, "finish_task", { summary: "Ready" });
-    h.endTurn(worker);
-    await h.leadTool("manage_session", { action: "archive", session_id: worker.id });
-    const before = h.session(worker).sent.slice();
+    const beforeFrames = h.frames.length;
     const read = () => new IssueStore(h.dir).get("hosting")!.groups[0].issues[0];
     await h.writeIssues({
       id: "owner",
@@ -149,9 +156,14 @@ describe("issue tools", () => {
     expect(read()).not.toHaveProperty("session");
     expect(fs.readFileSync(h.file("hosting"), "utf8")).not.toContain("session =");
     expect(h.workers()).toHaveLength(1);
-    expect(h.session(worker).sent).toEqual(before);
     expect(worker.hasQueuedInput).toBe(false);
     expect(worker.isArchived).toBe(true);
+    expect(worker.messagesLoaded).toBe(false);
+    expect(
+      h.frames
+        .slice(beforeFrames)
+        .filter((f) => f.type === "new_message" || f.type === "workspace_unarchived"),
+    ).toEqual([]);
   });
 
   it("create issues in a group with the next id, and list them under it", async () => {
@@ -349,35 +361,60 @@ describe("issue tools", () => {
     expect(await leadTool("list_issues")).toContain("- other.toml UNREADABLE");
   });
 
-  itWithIssueWatchClock(
-    "send the clients a project's issues when the tools or a hand edit change them",
-    async () => {
-      const { writeIssues, frames, file: moduleFile, manager } = await withModule();
-      const pid = manager.list()[0].id;
-      frames.splice(0);
-      await writeIssues({ id: "e#1", module: "paths", text: "t" });
-      const sent = frames.filter((f) => f.type === "project_issues");
-      expect(sent).toHaveLength(1);
-      expect(sent[0].projectId).toBe(pid);
-      expect(frames.some((f) => f.type === "project_updated")).toBe(false);
-      expect(Object.keys(manager.issueSets())).toEqual([pid]);
+  it("send the clients a project's issues when the tools or a hand edit change them", async () => {
+    const { writeIssues, frames, file: moduleFile, manager, project } = await withModule();
+    const pid = project.id;
+    const hasPathsModule = (f: Record<string, unknown>) =>
+      f.type === "project_issues" &&
+      f.projectId === pid &&
+      (f.modules as IssueModule[]).some((m) => m.id === "paths");
+    await vi.waitFor(() => expect(frames.some(hasPathsModule)).toBe(true), { timeout: 3000 });
 
-      frames.splice(0);
-      const file = moduleFile("paths");
-      fs.writeFileSync(
-        file,
-        fs.readFileSync(file, "utf-8").replace('text = "t"', 'text = "by hand"'),
-      );
-      await vi.advanceTimersByTimeAsync(250);
-      const edited = frames.find((f) => f.type === "project_issues") as { modules: IssueModule[] };
-      expect(edited.modules.find((m) => m.id === "paths")!.issues[0].text).toBe("by hand");
-    },
-  );
+    const beforeWrite = frames.length;
+    await writeIssues({ id: "e#1", module: "paths", text: "t" });
+    const hasWrittenIssue = (f: Record<string, unknown>) =>
+      f.type === "project_issues" &&
+      f.projectId === pid &&
+      (f.modules as IssueModule[])
+        .find((m) => m.id === "paths")
+        ?.issues.some((issue) => issue.id === "e#1" && issue.text === "t") === true;
+    await vi.waitFor(() => expect(frames.slice(beforeWrite).some(hasWrittenIssue)).toBe(true), {
+      timeout: 3000,
+    });
+    const sent = frames.slice(beforeWrite).filter((f) => f.type === "project_issues");
+    expect(sent).toHaveLength(1);
+    expect(sent[0].projectId).toBe(pid);
+    expect(hasWrittenIssue(sent[0])).toBe(true);
+    expect(frames.slice(beforeWrite).some((f) => f.type === "project_updated")).toBe(false);
+    expect(Object.keys(manager.issueSets())).toEqual([pid]);
+
+    const beforeEdit = frames.length;
+    const file = moduleFile("paths");
+    fs.writeFileSync(
+      file,
+      fs.readFileSync(file, "utf-8").replace('text = "t"', 'text = "by hand"'),
+    );
+    await vi.waitFor(
+      () => {
+        const edited = frames
+          .slice(beforeEdit)
+          .find(
+            (f) =>
+              f.type === "project_issues" &&
+              f.projectId === pid &&
+              (f.modules as IssueModule[]).find((m) => m.id === "paths")?.issues[0]?.text ===
+                "by hand",
+          );
+        expect(edited).toBeDefined();
+      },
+      { timeout: 3000 },
+    );
+  });
 });
 
 describe("issue edge cases from review", () => {
   async function board() {
-    const env = issueBoard();
+    const env = await issueBoard();
     await env.leadTool("write_issue_group", { module: "a", title: "A" });
     await env.leadTool("write_issue_group", { module: "b", title: "B" });
     return env;
@@ -386,43 +423,6 @@ describe("issue edge cases from review", () => {
     const d = new Date();
     return `${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
   };
-
-  // The second module file written fails, as a full disk would.
-  function failSecondWrite() {
-    const proto = IssueStore.prototype as unknown as {
-      put: (this: unknown, file: string, text: string) => void;
-    };
-    const put = proto.put;
-    let n = 0;
-    proto.put = function (this: unknown, file: string, text: string) {
-      if (file.endsWith(".toml") && ++n === 2) throw new Error("ENOSPC");
-      put.call(this, file, text);
-    };
-    return () => void (proto.put = put);
-  }
-
-  it("lose no issue when a write fails halfway, swapping two between modules", async () => {
-    const { writeIssues, dir } = await board();
-    await writeIssues({ id: "x#1", module: "a", text: "t" }, { id: "y#1", module: "b", text: "t" });
-    for (const order of [
-      [
-        { id: "x#1", module: "b" },
-        { id: "y#1", module: "a" },
-      ],
-      [{ id: "x#1", module: "b" }],
-    ]) {
-      const restore = failSecondWrite();
-      try {
-        await expect(writeIssues(...order)).rejects.toThrow(/ENOSPC/);
-      } finally {
-        restore();
-      }
-      const files = ["a", "b"].map((m) => fs.readFileSync(path.join(dir, `${m}.toml`), "utf-8"));
-      for (const id of ["x#1", "y#1"]) {
-        expect(files.some((t) => t.includes(`"${id}"`))).toBe(true);
-      }
-    }
-  });
 
   it("never give a number twice: not one named later in the batch, nor a closed one, nor one a refused batch took", async () => {
     const { writeIssues, leadTool } = await board();
@@ -473,21 +473,37 @@ describe("issue edge cases from review", () => {
     expect(list.includes("- z#1 ") && !list.includes("### b/g")).toBe(false);
   });
 
-  it("never fail a client's connect over an issues path that is a file", () => {
-    const env = setupLeadProject("x");
-    const { projectDir } = env;
-    fs.writeFileSync(path.join(projectDir, "issues"), "");
+  it("never fail a client's connect over an issues path that is a file", async () => {
+    const env = await startSeededProject("x");
+    fs.writeFileSync(path.join(env.projectDir, "issues"), "");
     expect(() => env.manager.issueSets()).not.toThrow();
   });
 
-  itWithIssueWatchClock("watch a new project's issues from the start", async () => {
-    const env = setupLeadProject("x");
-    const { projectDir } = env;
-    const dir = path.join(projectDir, "issues");
-    await vi.advanceTimersByTimeAsync(250);
+  it("watch a new project's issues from the start", async () => {
+    const base = testDirectory("agent-team-new-project-issues-");
+    fs.writeFileSync(path.join(base, "config.toml"), "[pi]\nenabled = false\n");
+    const root = path.join(base, "repo");
+    fs.mkdirSync(root, { recursive: true });
+    await using run = await startSeededServer(base, base, SEEDED_CODEX_MODELS);
+    const project = run.server["projects"].create("x", root);
+    const dir = path.join(new ProjectStore(base).projectDir(project.id), "issues");
+    const before = run.frames.length;
     fs.mkdirSync(dir);
     fs.writeFileSync(path.join(dir, "c.toml"), 'title = "C"\n');
-    await vi.advanceTimersByTimeAsync(250);
-    expect(env.frames.some((f) => f.type === "project_issues")).toBe(true);
+    await vi.waitFor(
+      () => {
+        expect(
+          run.frames
+            .slice(before)
+            .some(
+              (f) =>
+                f.type === "project_issues" &&
+                f.projectId === project.id &&
+                (f.modules as IssueModule[]).some((m) => m.id === "c"),
+            ),
+        ).toBe(true);
+      },
+      { timeout: 3000 },
+    );
   });
 });

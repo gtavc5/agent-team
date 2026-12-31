@@ -22,6 +22,7 @@ import {
   type PendingTurnFailure,
   type AgentEntry,
   type TurnInput,
+  type UserSubmission,
   type ManualInputAdmission,
   type WorkspaceInfo,
   type WorkspaceRateLimit,
@@ -157,7 +158,14 @@ export type { PreparedPiFork, WorkspaceRateLimit };
 type MessageDonePatch = Partial<
   Pick<
     Message,
-    "context" | "outputSpeed" | "effort" | "fast" | "thinking" | "discussion" | "interrupted"
+    | "context"
+    | "memory"
+    | "outputSpeed"
+    | "effort"
+    | "fast"
+    | "thinking"
+    | "discussion"
+    | "interrupted"
   >
 >;
 
@@ -178,6 +186,7 @@ export interface WorkspaceCallbacks extends DispatchCallbacks {
     content: string,
     events?: StreamEvent[],
     patch?: MessageDonePatch & {
+      to?: string | null;
       queuedFor?: string | null;
       quote?: MessageQuote | null;
       steering?: boolean;
@@ -234,6 +243,8 @@ export class Workspace {
   projectedAttention = { pendingDecision: false, needsReview: false };
   pendingLeadReview = false;
   reviewStatus?: import("../../../shared/workspace-types").ReviewStatus;
+  reviewAssignments?: import("../../../shared/workspace-types").WireWorkspaceInfo["reviewAssignments"];
+  pendingReviewItems?: import("../../../shared/workspace-types").WireWorkspaceInfo["pendingReviewItems"];
   // False once the history has been unloaded (archived workspace). Every
   // path that touches `messages` must call ensureLoaded via the server first.
   messagesLoaded = true;
@@ -244,6 +255,15 @@ export class Workspace {
 
   private cb?: WorkspaceCallbacks;
   private readonly dispatcher: WorkspaceDispatcher;
+  // Original prose is not recoverable from the assembled Pi messages. Keep only
+  // this live agent's last three delivered submissions, never transcript copies.
+  private readonly memorySubmissions = new WeakMap<
+    AgentEntry,
+    (UserSubmission & { inputId: string })[]
+  >();
+  // Track full touched active card IDs per reply so multi-plan carried counts stay
+  // exact even after persisted display entries are bounded to 12.
+  private readonly memoryReplyTouched = new WeakMap<TurnInput, Set<string>>();
   private hostRegistry: HostRegistry;
   private disposed = false;
   // Messages changed since the history was last saved; new and dropped
@@ -304,6 +324,22 @@ export class Workspace {
         stopRoomTurn: (entry) => this.stopRoomTurn(entry),
         recordAdmission: (msg) =>
           this.recordAdmission(msg.clientRequestId, msg.clientRequestConversational),
+        recordSubmission: (msg, submission, first) => {
+          if (this.projectLink?.isolated || this.aside) return;
+          // Each @all recipient gets only its own delivered query window. Extraction
+          // uses the visible parent ID once, on the first confirmed delivery.
+          const source = {
+            ...submission,
+            workspaceId: this.id,
+            messageId: msg.roomParent ?? msg.id,
+            inputId: msg.id,
+            timestamp: msg.timestamp,
+          };
+          const entry = msg.to && this.agents.get(msg.to);
+          const turns = entry ? this.memorySubmissions.get(entry) : undefined;
+          if (entry) this.memorySubmissions.set(entry, [...(turns?.slice(-2) ?? []), source]);
+          if (first) cb?.onUserSubmission?.(source, turns);
+        },
       },
       cb,
     );
@@ -620,6 +656,96 @@ export class Workspace {
     return this.agents.get(agentId)?.turns.input;
   }
 
+  recordMemory(
+    agentId: string,
+    summary: NonNullable<Message["memory"]>,
+    owner: TurnInput | undefined,
+    detail?: {
+      activeIds: ReadonlySet<string>;
+      touchedIds: ReadonlySet<string>;
+      revokedIds: ReadonlySet<string>;
+    },
+  ): void {
+    const entry = this.agents.get(agentId);
+    if (!owner || !entry || this.sealed || this.disposed) return;
+    // Codex can deliver Core before the prompt write creates a reply. Keep it
+    // on that opening so cancellation cannot leak it to a later dispatch.
+    const current = owner === entry.turns.input;
+    const opening = current && this.dispatcher.opening(entry);
+    const pending = opening && !opening.replied ? opening : undefined;
+    let message = current ? entry.live.currentMsg : undefined;
+    if (!pending && !message) {
+      const id = owner.replies.at(-1);
+      if (!id || (!this.messagesLoaded && !this.cb?.ensureLoaded?.(this))) return;
+      message = this.hydrateMessage(id);
+    }
+    const target = pending ?? message;
+    if (!target) return;
+    const prev = target.memory;
+    const entries = new Map((prev?.entries ?? []).map((e) => [e.cardId, e]));
+    for (const item of summary.entries) {
+      entries.delete(item.cardId);
+      entries.set(item.cardId, item);
+    }
+    const touched = this.memoryReplyTouched.get(owner) ?? new Set<string>();
+    this.memoryReplyTouched.set(owner, touched);
+    if (detail) {
+      for (const id of detail.touchedIds) touched.add(id);
+      for (const id of detail.revokedIds) touched.delete(id);
+    } else {
+      for (const item of summary.entries) {
+        if (item.action === "revoked") touched.delete(item.cardId);
+        else touched.add(item.cardId);
+      }
+    }
+    let carried: number | undefined;
+    if (detail) {
+      let unchanged = 0;
+      for (const id of detail.activeIds) if (!touched.has(id)) unchanged++;
+      carried = unchanged;
+    } else if (summary.carried !== undefined) {
+      const incomingIds = new Set(summary.entries.map((e) => e.cardId));
+      const priorTouchedActive = (prev?.entries ?? []).filter(
+        (e) => e.action !== "revoked" && !incomingIds.has(e.cardId),
+      ).length;
+      carried = prev
+        ? Math.min(
+            prev.carried ?? summary.carried,
+            Math.max(0, summary.carried - priorTouchedActive),
+          )
+        : summary.carried;
+    }
+    target.memory = {
+      ...summary,
+      ...(carried !== undefined && { carried }),
+      entries: [...entries.values()].slice(-12),
+    };
+    if (!pending && message && message.status !== "streaming")
+      this.finishMessage(message, message.status);
+  }
+
+  memoryQuery(agentId: string): { id: string; recentTurns: string[] } | undefined {
+    const entry = this.agents.get(agentId);
+    const id = entry?.turns.input?.id;
+    if (!entry || !id) return;
+    const turns = (this.memorySubmissions.get(entry) ?? []).filter(
+      (source) => source.projectId === this.projectLink?.projectId,
+    );
+    const recentTurns = turns.map((source) => source.text);
+    // Codex plans before the write fence, Pi may race its receipt. Only the current
+    // opening may supply a pending submission, never a queued draft.
+    const input = this.dispatcher.opening(entry)?.input;
+    if (
+      input?.id === id &&
+      (input.status === "dispatching" || input.status === "starting") &&
+      input.pendingSubmission &&
+      input.pendingSubmission.projectId === this.projectLink?.projectId
+    )
+      recentTurns.push(input.pendingSubmission.text);
+    else if (turns.at(-1)?.inputId !== id) return;
+    return { id, recentTurns: recentTurns.slice(-3) };
+  }
+
   takeChanged(): Set<string> {
     const changed = this.changed;
     this.changed = new Set();
@@ -764,7 +890,11 @@ export class Workspace {
             ...(msg.pendingDelivery && { pendingDelivery: msg.pendingDelivery }),
           }
         : undefined;
-    this.cb?.onMessageDone(this.id, id, status, content, events, { ...patch, ...queue });
+    this.cb?.onMessageDone(this.id, id, status, content, events, {
+      ...patch,
+      ...queue,
+      ...(message.memory && { memory: message.memory }),
+    });
   }
 
   private finishMessage(msg: Message, status: MessageStatus, patch?: MessageDonePatch): void {
@@ -831,7 +961,10 @@ export class Workspace {
     this.messagesLoaded = false;
     this.admittedRequestIds.clear();
     this.dispatcher.clearRuntimeState();
-    for (const entry of this.agents.values()) entry.live.currentMsg = null;
+    for (const entry of this.agents.values()) {
+      entry.live.currentMsg = null;
+      this.memorySubmissions.delete(entry);
+    }
   }
 
   setMessages(messages: Message[]): void {
@@ -930,6 +1063,7 @@ export class Workspace {
     if (!entry.live.currentMsg) {
       const opening = this.dispatcher.replyOpened(entry);
       entry.live.currentMsg = this.makeAgentMsg(entry.info.id, entry.live.turnFast);
+      if (opening?.memory) entry.live.currentMsg.memory = opening.memory;
       if (opening?.replyTo) entry.live.currentMsg.replyTo = opening.replyTo;
       else if (opening?.input) entry.live.currentMsg.replyTo = opening.input.id;
       else if (opening?.envelope.inputId) {
@@ -1418,12 +1552,17 @@ export class Workspace {
     info: AgentInfo,
     session: HostSessionHandle,
     handler: AgentEntry["handler"],
-    persisted?: Pick<AgentState, "clearCount" | "retiredSessions" | "codexHandoff">,
+    persisted?: Pick<
+      AgentState,
+      "clearCount" | "retiredSessions" | "codexHandoff" | "memoryBlockedIds" | "memoryDelivery"
+    >,
   ): AgentEntry {
     return {
       info,
       session,
       codexHandoff: persisted?.codexHandoff,
+      memoryBlockedIds: persisted?.memoryBlockedIds,
+      memoryDelivery: persisted?.memoryDelivery,
       clearCount: persisted?.clearCount ?? 0,
       retiredSessions:
         persisted?.retiredSessions?.map((retired) => ({
@@ -1809,6 +1948,7 @@ export class Workspace {
     rounds: DiscussionRounds = 0,
     files?: Array<{ name: string; url: string; path: string }>,
     requestId?: string,
+    authored?: { text: string; timeZone: string },
   ): Promise<void> {
     this.dispatcher.assertWritable();
     const intentId = isAdmittedIntentId(requestId) ? requestId : undefined;
@@ -1817,16 +1957,11 @@ export class Workspace {
       onAccepted?.(previousAdmission);
       return;
     }
-    const room = parseRoomTargets(
-      content,
-      [...this.agents.values()].map(({ info }) => info),
-    );
+    const roster = [...this.agents.values()].map(({ info }) => info);
+    const room = parseRoomTargets(content, roster);
     // Only an explicit @all fans out to the room; prose mentions route to the first recipient.
     const group = room.targets.length > 1 && isAllMention(room.first ?? "");
-    const routed = routeMessage(
-      content,
-      [...this.agents.values()].map(({ info }) => info),
-    );
+    const routed = routeMessage(content, roster);
     const msgImages = images?.length ? images.map(({ name, url }) => ({ name, url })) : undefined;
     const msgFiles = files?.length ? files.map(({ name, url }) => ({ name, url })) : undefined;
     if (group && !room.slash) {
@@ -1850,6 +1985,10 @@ export class Workspace {
         {
           images: msgImages,
           files: msgFiles,
+          authored: authored && {
+            ...authored,
+            text: parseRoomTargets(authored.text, roster).clean,
+          },
           forwardRef,
           quote,
           ...(intentId && { clientRequestId: intentId }),
@@ -1930,11 +2069,15 @@ export class Workspace {
       content,
       input.text,
       {
-        images: images?.length ? images.map(({ name, url }) => ({ name, url })) : undefined,
-        files: files?.map(({ name, url }) => ({ name, url })),
+        images: msgImages,
+        files: msgFiles,
         forwardRef,
         quote,
         attachmentIds: input.attachmentIds,
+        authored:
+          authored && conversational && cmdResult === null
+            ? { ...authored, text: routeMessage(authored.text, roster).content }
+            : undefined,
         clientRequestId: intentId,
       },
       conversational,
@@ -2602,6 +2745,8 @@ export class Workspace {
       sessionFile,
       backend === "pi" ? { sessionId, dataDir: this.storage?.dataDir } : undefined,
     );
+    this.memorySubmissions.delete(entry);
+    delete entry.memoryDelivery;
     if (!destination) entry.clearCount++;
     if (backend === "codex" ? !sessionId : !materialized && acpSessionIds.length === 0) return;
     const retired: RetiredAgentSession = {
@@ -2869,6 +3014,8 @@ export class Workspace {
           ...a.info,
           session: a.session.getState(),
           ...(a.codexHandoff && { codexHandoff: a.codexHandoff }),
+          ...(a.memoryDelivery && { memoryDelivery: a.memoryDelivery }),
+          ...(a.memoryBlockedIds?.length && { memoryBlockedIds: a.memoryBlockedIds }),
           ...(a.clearCount > 0 && { clearCount: a.clearCount }),
           ...(a.retiredSessions.length > 0 && { retiredSessions: a.retiredSessions }),
           ...(delivered && { delivered }),
