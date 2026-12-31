@@ -1104,10 +1104,10 @@ describe("state/memory.db, retrieval, Channel A import & dual-mode Embedder", ()
       },
     });
 
-    // API key is stored privately (0600) and masked in public settings!
+    // API key is stored privately (0600) and returned in plaintext to the authenticated owner UI.
     const pubSettings = svc.getSettings().settings;
     expect(pubSettings.openaiCompatible.hasApiKey).toBe(true);
-    expect(JSON.stringify(pubSettings)).not.toContain("secret-key-should-never-echo");
+    expect(pubSettings.openaiCompatible.apiKey).toBe("secret-key-should-never-echo");
 
     // Before rebuild: previous local-onnx embeddings are marked stale and NOT mixed!
     const preRebuildStats = svc.getStats();
@@ -1342,9 +1342,9 @@ it("keeps one private shared credential, independent role opt-ins and destinatio
   const defaults = loadMemorySettings(dir);
   expect(defaults.shared).toEqual({
     baseUrl: "",
+    apiKey: "",
     apiKeyEnv: "",
     hasApiKey: false,
-    hasStoredApiKey: false,
   });
   const shared = {
     baseUrl: "https://first.invalid/v1",
@@ -1360,12 +1360,12 @@ it("keeps one private shared credential, independent role opt-ins and destinatio
       mode: "offline",
       connection: "shared",
       baseUrl: shared.baseUrl,
-      hasStoredApiKey: true,
+      apiKey: shared.apiKey,
       hasApiKey: true,
     });
   }
   expect(settings.extract.source).toBe("settings");
-  expect(JSON.stringify(settings)).not.toContain("secret");
+  expect(JSON.stringify(settings)).not.toContain("env-secret");
   expect(fs.readFileSync(file, "utf8").split(shared.apiKey)).toHaveLength(2);
   if (process.platform !== "win32") expect(fs.statSync(file).mode & 0o777).toBe(0o600);
   saveMemorySettings(dir, {
@@ -1377,15 +1377,19 @@ it("keeps one private shared credential, independent role opt-ins and destinatio
   expect(resolveSleepSynthesizerApiKey(stored)).toBe(shared.apiKey);
   expect(resolveChannelBDistillerApiKey(stored)).toBeNull();
   const moved = "https://new.invalid/v1";
-  expect(() => saveMemorySettings(dir, { shared: { baseUrl: moved } })).toThrow(/Destination/);
-  expect(() =>
-    saveMemorySettings(dir, { shared: { ...shared, baseUrl: moved, apiKey: "" } }),
-  ).toThrow(/Destination/);
+  expect(saveMemorySettings(dir, { shared: { baseUrl: moved } }).shared).toMatchObject({
+    baseUrl: moved,
+    apiKey: shared.apiKey,
+    apiKeyEnv: shared.apiKeyEnv,
+    hasApiKey: true,
+  });
   saveMemorySettings(dir, { shared: { apiKey: "", baseUrl: "https://first.invalid/v2" } });
   expect(resolveOpenAiApiKey(loadStoredMemorySettings(dir))).toBe("env-secret");
-  expect(saveMemorySettings(dir, { shared: { baseUrl: moved } }).shared).toMatchObject({
+  expect(
+    saveMemorySettings(dir, { shared: { baseUrl: moved, apiKeyEnv: "" } }).shared,
+  ).toMatchObject({
+    apiKey: "",
     hasApiKey: false,
-    hasStoredApiKey: false,
     apiKeyEnv: "",
   });
   saveMemorySettings(dir, {
@@ -1530,8 +1534,8 @@ it("migrates legacy custom roles without sharing keys or persisting an environme
   expect(settings.shared.hasApiKey).toBe(false);
   expect(settings.extract).toMatchObject({
     source: "environment",
+    apiKey: "",
     hasApiKey: true,
-    hasStoredApiKey: false,
   });
   const stored = loadStoredMemorySettings(dir);
   expect(resolveSleepSynthesizerApiKey(stored)).toBe("sleep-secret");

@@ -45,7 +45,7 @@ const target = { mode: "offline", model: "", baseUrl: "" };
 const endpoint = {
   ...target,
   connection: "shared",
-  hasStoredApiKey: false,
+  apiKey: "",
   hasApiKey: false,
   apiKeyEnv: "",
 };

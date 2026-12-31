@@ -121,6 +121,29 @@ export function ChannelBSection({
   const paused = active?.status === "paused";
   const jobTarget = job?.detail.target as MemoryTarget | undefined;
   const warnings = job?.detail.warnings;
+  const rawFailureCounts = job?.detail.failureCounts;
+  const failureEntries =
+    rawFailureCounts && typeof rawFailureCounts === "object" && !Array.isArray(rawFailureCounts)
+      ? Object.entries(rawFailureCounts as Record<string, unknown>).filter(
+          (entry): entry is [string, number] =>
+            typeof entry[1] === "number" && Number.isFinite(entry[1]) && entry[1] > 0,
+        )
+      : [];
+  const countedReasons = new Set(failureEntries.map(([reason]) => reason));
+  const extraWarnings = Array.isArray(warnings)
+    ? warnings.filter((w): w is string => typeof w === "string" && !countedReasons.has(w))
+    : [];
+  const legacyPartial = Boolean(
+    job &&
+    job.status === "failed" &&
+    job.total > 0 &&
+    job.processed === job.total &&
+    job.failed > 0 &&
+    job.failed < job.total &&
+    job.error?.includes("successful chunks committed"),
+  );
+  const partial = Boolean(job && ((job.status === "completed" && job.failed > 0) || legacyPartial));
+  const succeeded = job ? Math.max(0, job.processed - job.failed) : 0;
   function distill(expectedTarget: MemoryTarget, count?: number) {
     setScan(undefined);
     command(async () => startChannelBRun(await request(expectedTarget, count)));
@@ -296,7 +319,7 @@ export function ChannelBSection({
           </PanelButton>
         </div>
       )}
-      {remote && !active && (
+      {remote && !active && !scan && (
         <p className="mem-footnote">
           Scan first. Each new chunk can incur a paid request, even when no card is created.
         </p>
@@ -325,26 +348,65 @@ export function ChannelBSection({
       )}
       {job && !active && (
         <article className="mem-job-banner" role="status">
-          <strong>
-            {humanCategoryLabel(job.status)} · {job.processed} / {job.total} processed ·{" "}
-            {job.failed} failed
-          </strong>
-          {jobTarget && <span>{targetLabel(jobTarget)}</span>}
-          <span>
-            Cards created: {Number(job.detail.cardsCreated ?? 0)} · Duplicates:{" "}
-            {Number(job.detail.duplicateChunks ?? 0)} · Noise filtered:{" "}
-            {Number(job.detail.filteredNoiseCount ?? 0)}
-          </span>
-          {job.error && <ErrorBanner message={job.error} />}
-          {Array.isArray(warnings) &&
-            warnings.map(
-              (w) =>
-                typeof w === "string" && (
-                  <p key={w} className="mem-warnings">
-                    {w}
-                  </p>
-                ),
+          <div className="mem-job-head">
+            <strong className="mem-model-label">
+              <Icon
+                name={
+                  partial
+                    ? "alert"
+                    : job.status === "completed"
+                      ? "check"
+                      : job.status === "failed"
+                        ? "rejected"
+                        : "stop"
+                }
+              />
+              {partial ? "Completed with warnings" : humanCategoryLabel(job.status)}
+            </strong>
+            {partial ? (
+              <span className="mem-pill mem-pill-warn tnum">
+                {job.failed.toLocaleString()} failed
+              </span>
+            ) : (
+              <span className="tnum mem-muted">
+                {job.processed.toLocaleString()} / {job.total.toLocaleString()} processed
+                {job.failed > 0 ? ` · ${job.failed.toLocaleString()} failed` : ""}
+              </span>
             )}
+          </div>
+          {partial && (
+            <span className="tnum">
+              {succeeded.toLocaleString()} / {job.total.toLocaleString()} chunks committed
+            </span>
+          )}
+          {jobTarget && <span className="mem-muted">{targetLabel(jobTarget)}</span>}
+          <span className="tnum">
+            Cards created: {Number(job.detail.cardsCreated ?? 0).toLocaleString()} · Duplicates:{" "}
+            {Number(job.detail.duplicateChunks ?? 0).toLocaleString()} · Noise filtered:{" "}
+            {Number(job.detail.filteredNoiseCount ?? 0).toLocaleString()}
+          </span>
+          {job.error && !legacyPartial && <ErrorBanner message={job.error} />}
+          {failureEntries.length > 0 && (
+            <ul className="mem-warnings">
+              {failureEntries.map(([reason, count]) => (
+                <li key={reason} className="tnum">
+                  {reason} ({count.toLocaleString()})
+                </li>
+              ))}
+            </ul>
+          )}
+          {extraWarnings.map((w) => (
+            <p key={w} className="mem-warnings">
+              {w}
+            </p>
+          ))}
+          {(partial || (job.status === "failed" && job.failed > 0 && job.processed > 0)) && (
+            <p className="mem-footnote">
+              Failed chunks were not watermarked. Run Scan (Dry-run), then Distill to skip
+              already-handled chunks for this target and retry failed chunks (along with any new
+              chunks).
+            </p>
+          )}
         </article>
       )}
       {scan && <ScanSummary scan={scan} />}

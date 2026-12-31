@@ -605,11 +605,10 @@ it("previews and commits imports idempotently and masks the API key in HTTP sett
   });
   expect(await request("cards")).toEqual(cards);
 
-  const apiKey = "test-private-key-never-echo";
+  const apiKey = "test-private-key-plaintext";
   const patched = await request("settings", "PATCH", { openaiCompatible: { apiKey } });
   for (const response of [patched, await request("settings")]) {
-    expect(response).toMatchObject({ settings: { openaiCompatible: { hasApiKey: true } } });
-    expect(JSON.stringify(response)).not.toContain(apiKey);
+    expect(response).toMatchObject({ settings: { openaiCompatible: { apiKey, hasApiKey: true } } });
   }
 });
 

@@ -1,4 +1,4 @@
-import { useLayoutEffect, useState } from "react";
+import { useState } from "react";
 import type {
   MemoryConnectionPatch,
   MemoryConnectionSettings,
@@ -10,71 +10,47 @@ import { Disclosure } from "./primitives";
 
 const blank: MemoryConnectionSettings = {
   baseUrl: "",
+  apiKey: "",
   apiKeyEnv: "",
   hasApiKey: false,
-  hasStoredApiKey: false,
 };
-
-function origin(url: string) {
-  return URL.parse(url)?.origin;
-}
 
 export function useConnection(saved: MemoryConnectionSettings) {
   const [url, setUrl] = useState<string>();
+  const [key, setKey] = useState<string>();
   const [env, setEnv] = useState<string>();
-  const [action, setAction] = useState("keep");
-  const [key, setKey] = useState("");
   const baseUrl = url ?? saved.baseUrl;
-  const moved = !!saved.baseUrl && origin(baseUrl) !== origin(saved.baseUrl);
-  const apiKeyEnv = env ?? (moved ? "" : saved.apiKeyEnv);
-  const needsDecision = moved && saved.hasStoredApiKey && action === "keep";
-  const oldEnv = moved && !!apiKeyEnv.trim() && apiKeyEnv.trim() === saved.apiKeyEnv;
+  const apiKey = key ?? saved.apiKey;
+  const apiKeyEnv = env ?? saved.apiKeyEnv;
   const patch: MemoryConnectionPatch = {};
   if (baseUrl.trim() !== saved.baseUrl) patch.baseUrl = baseUrl.trim();
+  if (apiKey.trim() !== saved.apiKey) patch.apiKey = apiKey.trim();
   if (apiKeyEnv.trim() !== saved.apiKeyEnv) patch.apiKeyEnv = apiKeyEnv.trim();
-  if (action === "clear") patch.apiKey = "";
-  else if (key.trim()) patch.apiKey = key.trim();
   function resetKey() {
-    setAction("keep");
-    setKey("");
+    setKey(undefined);
   }
-  // A refresh may change the destination while a write-only key is being edited.
-  useLayoutEffect(() => {
-    resetKey();
-    setEnv(undefined);
-  }, [saved.baseUrl]);
   function reset() {
     setUrl(undefined);
+    setKey(undefined);
     setEnv(undefined);
-    resetKey();
   }
   return {
     saved,
     baseUrl,
+    apiKey,
     apiKeyEnv,
-    key,
-    action,
-    moved,
-    oldEnv,
-    needsDecision,
     patch,
     reset,
     resetKey,
-    invalid: needsDecision || oldEnv || (action === "replace" && !key.trim()),
+    invalid: false,
     setUrl(value: string) {
-      if (origin(value) !== origin(baseUrl)) {
-        resetKey();
-        setEnv(undefined);
-      }
       setUrl(value === saved.baseUrl ? undefined : value);
     },
-    setEnv(value: string) {
-      setEnv(!moved && value === saved.apiKeyEnv ? undefined : value);
+    setKey(value: string) {
+      setKey(value === saved.apiKey ? undefined : value);
     },
-    setKey,
-    setAction(value: string) {
-      setAction(value);
-      setKey("");
+    setEnv(value: string) {
+      setEnv(value === saved.apiKeyEnv ? undefined : value);
     },
   };
 }
@@ -100,35 +76,18 @@ export function ConnectionFields({
         />
       </label>
       <div className="mem-form-row">
-        {c.saved.hasStoredApiKey && (
-          <label className="mem-field">
-            Stored key
-            <select
-              className="mem-select"
-              value={c.action}
-              onChange={(e) => c.setAction(e.target.value)}
-            >
-              <option value="keep" disabled={c.moved}>
-                Keep
-              </option>
-              <option value="replace">Replace</option>
-              <option value="clear">Clear</option>
-            </select>
-          </label>
-        )}
-        {(!c.saved.hasStoredApiKey || c.action === "replace") && (
-          <label className="mem-field">
-            API key (write only)
-            <input
-              className="mem-input"
-              type="password"
-              autoComplete="new-password"
-              placeholder={c.saved.hasStoredApiKey ? "Enter replacement" : "Optional"}
-              value={c.key}
-              onChange={(e) => c.setKey(e.target.value)}
-            />
-          </label>
-        )}
+        <label className="mem-field">
+          API key
+          <input
+            className="mem-input"
+            type="text"
+            autoComplete="off"
+            spellCheck={false}
+            placeholder="Optional"
+            value={c.apiKey}
+            onChange={(e) => c.setKey(e.target.value)}
+          />
+        </label>
         <label className="mem-field">
           Fallback env variable
           <input
@@ -138,20 +97,13 @@ export function ConnectionFields({
           />
         </label>
       </div>
-      {c.moved ? (
-        <p className="mem-warnings">
-          New origin. {c.needsDecision && "Replace or clear the stored key. "}Use a different
-          environment variable or leave it blank.
-        </p>
-      ) : (
-        <p className="mem-footnote">
-          {c.saved.hasStoredApiKey
-            ? "Stored key takes priority. Clearing it enables the fallback, if set."
-            : c.saved.hasApiKey
-              ? "Using the environment key."
-              : "No key configured."}
-        </p>
-      )}
+      <p className="mem-footnote">
+        {c.saved.apiKey
+          ? "Stored key takes priority. Clearing it enables the fallback, if set."
+          : c.saved.hasApiKey
+            ? "Using the environment key."
+            : "No key configured."}
+      </p>
     </div>
   );
 }

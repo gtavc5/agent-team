@@ -298,15 +298,15 @@ export interface MemoryRetrievalSettings {
 
 export interface MemoryConnectionSettings {
   baseUrl: string;
+  apiKey: string;
   apiKeyEnv: string;
   hasApiKey: boolean;
-  hasStoredApiKey: boolean;
 }
 
 export interface MemoryConnectionPatch {
   baseUrl?: string;
   apiKeyEnv?: string;
-  /** Omit to keep, send an empty string to clear. Never returned. */
+  /** Omit to keep, send an empty string to clear. */
   apiKey?: string;
 }
 

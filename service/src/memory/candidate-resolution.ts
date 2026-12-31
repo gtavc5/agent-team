@@ -8,7 +8,7 @@ import {
 } from "./candidate-match";
 import type { MemoryCard, MemoryCardCreate, MemoryRetrievalSettings } from "../../../shared/memory";
 import {
-  cleanMemoryText,
+  cleanMemoryCardText,
   requestExtractionJson,
   type MemoryExtractionOperation,
   type MemoryExtractionTarget,
@@ -143,7 +143,7 @@ export async function resolveMemoryCandidate(
   if (!options.search) return add("add");
   const target = options.target;
   const text = op.operation === "add" ? op.card.content : op.target;
-  if (!cleanMemoryText(text)) return { kind: "skip" };
+  if (!cleanMemoryCardText(text)) return { kind: "skip" };
   const local = options.search.localEmbedder();
   // Even if the selected embedder changes after lookup, never authorize a
   // remote embedding query to rank material for an automatic write.
@@ -187,8 +187,8 @@ export async function resolveMemoryCandidate(
         card.status === "active" &&
         store.getCard(card.id)?.version === card.version &&
         (op.operation === "add" || card.projectScope === projectId) &&
-        cleanMemoryText(card.content) &&
-        (!card.scopeCondition || cleanMemoryText(card.scopeCondition)),
+        cleanMemoryCardText(card.content) &&
+        (!card.scopeCondition || cleanMemoryCardText(card.scopeCondition)),
     )
     .slice(0, 6);
   if (!candidates.length) return add("add");

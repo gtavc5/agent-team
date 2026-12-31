@@ -25,7 +25,12 @@ import {
   type StoredMemorySettings,
 } from "./settings";
 import { memoryJobTarget, MemoryDraftError } from "./provider";
-import { extractMemoryOperations, type MemoryExtractionTarget } from "./extraction-evidence";
+import {
+  cleanMemoryText,
+  extractMemoryOperations,
+  hasLikelyCredential,
+  type MemoryExtractionTarget,
+} from "./extraction-evidence";
 import { resolveMemoryCandidate, type MemoryCandidateSearch } from "./candidate-resolution";
 import type { MemoryResolution } from "./candidate-match";
 import { MemoryStateConflictError, type MemoryStore } from "./store";
@@ -663,13 +668,11 @@ function clean(m: Message): { reason: string } | { text: string } {
         /^(?:ok|thanks|thank you|继续|好的|嗯|yes|lgtm)[.!。！]*$/i.test(body)))
   )
     return { reason: "empty" };
-  if (
-    /(?:password|secret|api[_ -]?key|access[_ -]?token|bearer\s|private key|\bsk-[\w-]+|密码|密钥|令牌)/i.test(
-      body,
-    )
-  )
-    return { reason: "credential" };
+  if (hasLikelyCredential(body)) return { reason: "credential" };
   if (body.length > MAX_TARGET_CHARS) return { reason: "oversized" };
+  // Keep scan eligibility aligned with extractMemoryOperations so locally
+  // filtered chunks never get advertised or written as provider abstentions.
+  if (m.role !== "assistant" && !cleanMemoryText(body)) return { reason: "wrapper" };
   return { text: body };
 }
 
@@ -1135,10 +1138,22 @@ export class ChannelBManager {
           created = 0;
           const warnings = [...(job.detail.warnings as string[])];
           warn(warnings, error.message);
+          const prevCounts =
+            job.detail.failureCounts &&
+            typeof job.detail.failureCounts === "object" &&
+            !Array.isArray(job.detail.failureCounts)
+              ? (job.detail.failureCounts as Record<string, number>)
+              : {};
+          const failureCounts = { ...prevCounts };
+          const bucket =
+            error.message in failureCounts || Object.keys(failureCounts).length < 12
+              ? error.message
+              : "Other chunk validation errors";
+          failureCounts[bucket] = (failureCounts[bucket] ?? 0) + 1;
           job = this.store.updateJob(id, {
             processed: job.processed + 1,
             failed: job.failed + 1,
-            detail: { ...job.detail, warnings },
+            detail: { ...job.detail, warnings, failureCounts },
           })!;
         }
         active.index++;
@@ -1147,14 +1162,9 @@ export class ChannelBManager {
         if (signal.aborted) return;
       }
       signal.throwIfAborted();
-      if (job.failed)
-        this.finish(
-          id,
-          "failed",
-          `${job.failed} chunk(s) failed; successful chunks committed`,
-          job.failed,
-        );
-      else this.finish(id, "completed");
+      if (job.failed && job.processed > 0 && job.failed >= job.processed)
+        this.finish(id, "failed", `All ${job.failed} chunk(s) failed`, job.failed);
+      else this.finish(id, "completed", undefined, job.failed);
     } catch (error) {
       if (!signal.aborted)
         this.finish(
@@ -1175,7 +1185,7 @@ export class ChannelBManager {
   ) {
     const job = this.transaction(() => {
       this.store.deleteWatermark(`channel_b:paused:${id}`);
-      return this.store.updateJob(id, { status, error, failed })!;
+      return this.store.updateJob(id, { status, error: error ?? null, failed })!;
     });
     this.active = undefined;
     return this.progress(job);

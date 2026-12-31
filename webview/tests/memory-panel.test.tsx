@@ -126,7 +126,7 @@ const stats: MemoryStats = {
   pendingEmbeddings: 0,
   staleEmbeddingsOtherModels: 0,
 };
-const shared = { baseUrl: "", apiKeyEnv: "", hasApiKey: false, hasStoredApiKey: false };
+const shared = { baseUrl: "", apiKey: "", apiKeyEnv: "", hasApiKey: false };
 const role = { ...shared, mode: "offline" as const, connection: "shared" as const, model: "" };
 const settings: MemorySettings = {
   shared,
@@ -142,7 +142,7 @@ const settings: MemorySettings = {
   embedderMode: "local-onnx",
   localOnnx: { modelId: "local-e5", hfBaseUrl: "https://huggingface.co", idleUnloadMs: 60000 },
   openaiCompatible: {
-    hasStoredApiKey: false,
+    apiKey: "",
     connection: "custom",
     baseUrl: "https://example.com/v1",
     model: "remote-e5",
@@ -647,12 +647,13 @@ it("clears the draft key when changing endpoints or leaving remote mode", async 
   });
 });
 
-it("switches embedding engines and clears the write-only API key after saving settings", async () => {
+it("switches embedding engines and displays the saved plaintext API key after saving settings", async () => {
   const { routes, writes } = mountPanel();
+  const key = "test-only-embedding-key";
   const saved: MemorySettings = {
     ...settings,
     embedderMode: "openai-compatible",
-    openaiCompatible: { ...settings.openaiCompatible, hasApiKey: true, hasStoredApiKey: true },
+    openaiCompatible: { ...settings.openaiCompatible, apiKey: key, hasApiKey: true },
   };
   routes["PATCH settings"] = () => ({
     settings: saved,
@@ -670,7 +671,7 @@ it("switches embedding engines and clears the write-only API key after saving se
   click("Local model options");
   expect(screen.getByRole("textbox", { name: "Multilingual ONNX model" })).toBeTruthy();
   click("Remote Endpoint");
-  const key = "test-only-embedding-key";
+  expect(embeddingField(/^API key/).type).toBe("text");
   changeEmbedding(/^API key/, key);
   click("Save settings");
   await screen.findByText("Settings saved.");
@@ -684,8 +685,7 @@ it("switches embedding engines and clears the write-only API key after saving se
       },
     }),
   );
-  expect(embeddingField("Stored key").value).toBe("keep");
-  expect(document.body.innerHTML).not.toContain(key);
+  expect(embeddingField(/^API key/).value).toBe(key);
   click("Save settings");
   await screen.findByText("No settings changed.");
   expect(writes).toHaveBeenCalledTimes(1);
@@ -1439,7 +1439,7 @@ it("saves only the chosen remote roles and shared connection, preserving draft f
   const baseUrl = "https://provider.example/v1";
   const saved = {
     ...settings,
-    shared: { ...shared, baseUrl, hasApiKey: true, hasStoredApiKey: true },
+    shared: { ...shared, baseUrl, apiKey: "draft-token", hasApiKey: true },
     sleep: {
       ...settings.sleep,
       synthesizer: { ...role, model: "chat", mode: "openai-compatible" },
@@ -1473,18 +1473,18 @@ it("saves only the chosen remote roles and shared connection, preserving draft f
     shared: { baseUrl, apiKey: "draft-token" },
     sleep: { synthesizer: { mode: "openai-compatible", model: "chat" } },
   });
-  expect(document.body.innerHTML).not.toContain("draft-token");
+  expect(screen.getByLabelText<HTMLInputElement>(/^API key/).value).toBe("draft-token");
   change("Sleep model", "unsaved");
   expect(screen.queryByText("Settings saved.")).toBeNull();
 });
 
-it("guards indexing against unsaved shared credentials and requires an explicit key decision on origin changes", async () => {
+it("guards indexing against unsaved shared credentials and lets plaintext keys stay editable across URL edits", async () => {
   const connection = {
     ...shared,
     baseUrl: "https://old.example/v1",
+    apiKey: "saved-key",
     apiKeyEnv: "OLD_KEY",
     hasApiKey: true,
-    hasStoredApiKey: true,
   };
   const config: MemorySettings = {
     ...settings,
@@ -1502,19 +1502,17 @@ it("guards indexing against unsaved shared credentials and requires an explicit 
   const rebuild = screen.getByRole<HTMLButtonElement>("button", { name: /Rebuild all/ });
   const save = screen.getByRole<HTMLButtonElement>("button", { name: "Save settings" });
   expect(rebuild.disabled).toBe(false);
-  change("Stored key", "replace");
+  expect(screen.getByLabelText<HTMLInputElement>(/^API key/).value).toBe("saved-key");
   change(/^API key/, "old-draft");
   expect(rebuild.disabled).toBe(true);
-  change("Stored key", "keep");
+  change(/^API key/, "saved-key");
   expect(rebuild.disabled).toBe(false);
   change("Fallback env variable", "ANOTHER_KEY");
   expect(rebuild.disabled).toBe(true);
   change("Endpoint Base URL", "https://new.example/v1");
-  expect(save.disabled).toBe(true);
-  expect(screen.getByLabelText<HTMLInputElement>("Fallback env variable").value).toBe("");
-  change("Stored key", "clear");
-  change("Fallback env variable", "OLD_KEY");
-  expect(save.disabled).toBe(true);
+  expect(screen.getByLabelText<HTMLInputElement>(/^API key/).value).toBe("saved-key");
+  expect(save.disabled).toBe(false);
+  change(/^API key/, "");
   change("Fallback env variable", "");
   change(/Dimensions/, "512");
   click("Save settings");

@@ -112,7 +112,11 @@ export function useMemoryJob<
         return;
       latest.current = next;
       setJob(next);
-      if (next.status === "completed") onCompleted?.();
+      if (
+        next.status === "completed" ||
+        (!isJobActive(next) && Number(next.detail.cardsCreated ?? 0) > 0)
+      )
+        onCompleted?.();
       if (kind === "sleep" && !isJobActive(next)) refresh();
     },
     [kind, onCompleted],

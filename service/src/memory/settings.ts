@@ -131,31 +131,11 @@ function endpoint(value: string): string {
 
 const blank: Connection = { baseUrl: "", apiKey: "", apiKeyEnv: "" };
 
-function changedOrigin(current: Connection, baseUrl: string) {
-  return !!current.baseUrl && URL.parse(baseUrl)?.origin !== new URL(current.baseUrl).origin;
-}
-
-function checkDestination(current: Connection, next: Connection) {
-  if (
-    changedOrigin(current, next.baseUrl) &&
-    ((next.apiKey && next.apiKey === current.apiKey) ||
-      (next.apiKeyEnv && next.apiKeyEnv === current.apiKeyEnv))
-  ) {
-    throw new RangeError(
-      "Destination changed. Replace or clear the saved API key and environment variable.",
-    );
-  }
-}
-
 function connection(current: Connection, patch: MemoryConnectionPatch = {}): Connection {
   const baseUrl = endpoint(patch.baseUrl ?? current.baseUrl);
   const apiKey = (patch.apiKey ?? current.apiKey).trim();
-  const apiKeyEnv = (
-    patch.apiKeyEnv ?? (changedOrigin(current, baseUrl) ? "" : current.apiKeyEnv)
-  ).trim();
-  const next = { baseUrl, apiKey, apiKeyEnv };
-  checkDestination(current, next);
-  return next;
+  const apiKeyEnv = (patch.apiKeyEnv ?? current.apiKeyEnv).trim();
+  return { baseUrl, apiKey, apiKeyEnv };
 }
 
 function modelSettings(
@@ -187,7 +167,6 @@ function modelSettings(
   // Never start a custom override from effective shared credentials.
   const previous = current?.connection === "custom" ? current : blank;
   const next = connection(previous, patch);
-  if (current?.connection === "shared") checkDestination(current, next);
   if (legacy && !next.apiKeyEnv) next.apiKeyEnv = legacyEnv;
   return { ...next, model, connection: kind };
 }
@@ -240,8 +219,6 @@ function merge(patch: MemorySettingsPatch, current?: StoredMemorySettings): Stor
           ),
           source: explicitExtract ? "settings" : "default",
         };
-  if (current?.extract.source === "environment" && extract.connection === "custom")
-    checkDestination(current.extract, extract);
   return {
     embedderMode: patch.embedderMode ?? current?.embedderMode ?? "local-onnx",
     localOnnx: {
@@ -303,9 +280,9 @@ function keyOf({ apiKey, apiKeyEnv }: Connection): string | null {
 function publicConnection(value: Connection): MemoryConnectionSettings {
   return {
     baseUrl: value.baseUrl,
+    apiKey: value.apiKey,
     apiKeyEnv: value.apiKeyEnv,
     hasApiKey: !!keyOf(value),
-    hasStoredApiKey: !!value.apiKey,
   };
 }
 
