@@ -16,6 +16,7 @@ import type { ServerWsMessage } from "../../shared/ws-protocol";
 import { MemoryPanel } from "../src/memory/MemoryPanel";
 import { ServerProvider } from "../src/state/serverContext";
 import { FakeSocket } from "./fakeSocket";
+import { deferred } from "./helpers/deferred";
 import { agent } from "./helpers/fixtures";
 
 afterEach(() => {
@@ -310,7 +311,7 @@ it("rechecks availability before refreshing a previously enabled library on reco
   await screen.findByText(rule.title);
   setConnected(false);
   vi.mocked(fetch).mockClear();
-  const pending = Promise.withResolvers<SessionTokenSummaryResponse>();
+  const pending = deferred<SessionTokenSummaryResponse>();
   routes["GET session-summary"] = () => pending.promise;
   setConnected(true);
   // The reconnect snapshot settles a previously running turn before HTTP responds.
@@ -615,7 +616,7 @@ function changeEmbedding(label: string | RegExp, value: string) {
   fireEvent.change(embeddingField(label), { target: { value } });
 }
 
-it("clears the draft key when changing endpoints or leaving remote mode", async () => {
+it("keeps the draft key while editing the endpoint and clears it when leaving remote mode", async () => {
   const { routes, writes } = mountPanel();
   const baseUrl = "https://new.example/v1";
   routes["PATCH settings"] = () => ({
@@ -631,7 +632,8 @@ it("clears the draft key when changing endpoints or leaving remote mode", async 
   click("Remote Endpoint");
   changeEmbedding(/^API key/, "previous-endpoint-key");
   changeEmbedding("Endpoint Base URL", baseUrl);
-  expect(embeddingField(/^API key/).value).toBe("");
+  expect(embeddingField(/^API key/).value).toBe("previous-endpoint-key");
+  expect(writes).not.toHaveBeenCalled();
   changeEmbedding(/^API key/, "unsaved-key");
   click("Local E5");
   click("Remote Endpoint");
@@ -640,10 +642,7 @@ it("clears the draft key when changing endpoints or leaving remote mode", async 
   await screen.findByText("Settings saved.");
   expect(writes.mock.lastCall?.[2]).toEqual({
     embedderMode: "openai-compatible",
-    openaiCompatible: {
-      baseUrl,
-      apiKeyEnv: "",
-    },
+    openaiCompatible: { baseUrl },
   });
 });
 
@@ -719,7 +718,7 @@ it("waits for another client's indexing target and refreshes its missing count",
     mode: remote.embedderMode,
     activeModelId: "openai:https://example.com/v1:remote-e5",
   };
-  const refresh = Promise.withResolvers<{
+  const refresh = deferred<{
     settings: MemorySettings;
     embedder: EmbedderRuntimeStatus;
   }>();
@@ -763,6 +762,129 @@ it("waits for another client's indexing target and refreshes its missing count",
   expect(screen.getByText(/Imports stay local.*Settings → Vector Index/)).toBeTruthy();
 });
 
+it("uses Sandbox backfill consent and requires a fresh Sleep preview when vectors change", async () => {
+  const remote = { ...settings.openaiCompatible, mode: "openai-compatible" as const };
+  const config = {
+    ...settings,
+    embedderMode: remote.mode,
+    sleep: { ...settings.sleep, synthesizer: remote },
+  };
+  const { routes, socket, writes } = mountPanel(undefined, [], config);
+  let indexed = 339;
+  routes["GET stats"] = () => ({
+    ...stats,
+    activeCards: 350,
+    embeddedForActiveModel: indexed,
+    pendingEmbeddings: 350 - indexed,
+  });
+  routes["POST sleep/dry-run"] = () => ({
+    jobId: "preview",
+    dryRun: true,
+    status: "completed",
+    clustersFound: 1,
+    unindexedBehaviors: 350 - indexed,
+    behaviorMerges: [],
+    factDiffs: [],
+  });
+  const backfill: MemoryJobSummary = {
+    ...job,
+    kind: "embed_backfill",
+    total: 11,
+    detail: { modelId: embedder.activeModelId, mode: remote.mode },
+  };
+  routes["POST embedder/rebuild"] = () => ({ job: backfill });
+  await screen.findByText(rule.title);
+  click("Sandbox");
+  await screen.findByText("Vectors 339/350 · 11 pending");
+  click("Local preview");
+  await screen.findByText(/11 unindexed Behavior cards/);
+  const draft = screen.getByRole<HTMLButtonElement>("button", { name: "Generate paid draft" });
+  expect(draft.disabled).toBe(true);
+  click("Index now");
+  expect(screen.getByRole("dialog").textContent).toContain("11 missing or outdated active cards");
+  expect(writes).not.toHaveBeenCalledWith(
+    "POST",
+    "/api/memory/embedder/rebuild",
+    expect.anything(),
+  );
+  click("Send cards");
+  await screen.findByRole("button", { name: "Indexing…" });
+  expect(writes).toHaveBeenCalledWith("POST", "/api/memory/embedder/rebuild", {
+    mode: "backfill",
+    expectedMode: remote.mode,
+    expectedModelId: embedder.activeModelId,
+  });
+  indexed = 350;
+  act(() =>
+    socket.receive({
+      type: "memory_event",
+      event: {
+        kind: "job_progress",
+        job: { ...backfill, status: "completed", processed: 11, updatedAt: 2, finishedAt: 2 },
+      },
+    } satisfies ServerWsMessage),
+  );
+  await screen.findByText("Vector coverage changed. Run a fresh local preview.");
+  expect(draft.disabled).toBe(true);
+  click("Local preview");
+  await waitFor(() => expect(draft.disabled).toBe(false));
+  click("Generate paid draft");
+  expect(screen.getByRole<HTMLButtonElement>("button", { name: "Generate draft" }).disabled).toBe(
+    false,
+  );
+  // The library changed even though the refreshed vector count is the same.
+  act(() =>
+    socket.receive({
+      type: "memory_event",
+      event: { kind: "cards_changed", reason: "embeddings_updated" },
+    } satisfies ServerWsMessage),
+  );
+  const confirmation = within(screen.getByRole("dialog"));
+  await confirmation.findByText("Vector coverage changed. Run a fresh local preview.");
+  expect(
+    confirmation.getByRole<HTMLButtonElement>("button", { name: "Generate draft" }).disabled,
+  ).toBe(true);
+  expect(writes).not.toHaveBeenCalledWith("POST", "/api/memory/sleep/run", expect.anything());
+});
+
+it("shows Channel B indexing progress until refreshed coverage confirms indexed cards", async () => {
+  const { routes, socket } = mountPanel();
+  const emit = (next: MemoryJobSummary) =>
+    act(() =>
+      socket.receive({
+        type: "memory_event",
+        event: { kind: "job_progress", job: next },
+      } satisfies ServerWsMessage),
+    );
+  const pending = deferred<MemoryStats>();
+  const backfill: MemoryJobSummary = {
+    ...job,
+    kind: "embed_backfill",
+    total: 3,
+    processed: 1,
+    detail: { modelId: embedder.activeModelId },
+  };
+  await screen.findByText(rule.title);
+  click("Import");
+  await screen.findByText(/Saved distiller/);
+  routes["GET stats"] = () => pending.promise;
+  emit({
+    ...job,
+    id: "channel",
+    kind: "channel_b",
+    status: "completed",
+    detail: { cardsCreated: 3 },
+  });
+  await screen.findByText("3 cards · checking index…");
+  expect(screen.queryByText("3 cards · indexed")).toBeNull();
+  emit(backfill);
+  await screen.findByText("3 cards · indexing… (1/3)");
+  emit({ ...backfill, status: "completed", processed: 3, updatedAt: 2, finishedAt: 2 });
+  expect(screen.queryByText("3 cards · indexed")).toBeNull();
+  pending.resolve({ ...stats, activeCards: 5, embeddedForActiveModel: 5 });
+  await screen.findByText("3 cards · indexed");
+});
+
 it("blocks indexing across same-engine model changes and ignores a superseded settings response", async () => {
   const { routes, socket } = mountPanel();
   fireEvent.click(await screen.findByRole("button", { name: "Settings" }));
@@ -782,13 +904,16 @@ it("blocks indexing across same-engine model changes and ignores a superseded se
       embedder: status,
     };
   };
-  const first = Promise.withResolvers<ReturnType<typeof switchModel>>();
-  const second = Promise.withResolvers<ReturnType<typeof switchModel>>();
+  const first = deferred<ReturnType<typeof switchModel>>();
+  const second = deferred<ReturnType<typeof switchModel>>();
   routes["GET settings"] = () => first.promise;
   const old = switchModel("old");
   expect(backfill.disabled).toBe(true);
   routes["GET settings"] = () => second.promise;
-  second.resolve(switchModel("latest"));
+  const coverage = deferred<MemoryStats>();
+  routes["GET stats"] = () => coverage.promise;
+  const latest = switchModel("latest");
+  second.resolve(latest);
   click("Local model options");
   await screen.findByDisplayValue("latest");
   await act(async () => {
@@ -796,7 +921,9 @@ it("blocks indexing across same-engine model changes and ignores a superseded se
     await first.promise;
   });
   expect(screen.getByText("Target: Local ONNX (latest)")).toBeTruthy();
-  expect(backfill.disabled).toBe(false);
+  expect(backfill.disabled).toBe(true);
+  coverage.resolve({ ...stats, activeModelId: latest.embedder.activeModelId });
+  await waitFor(() => expect(backfill.disabled).toBe(false));
 });
 
 it.each(["completed", "missing"])("clears a %s rebuild on reconnect", async (state) => {
@@ -859,7 +986,7 @@ it("keeps replacement rebuild progress and cancels it by ID after a late cancell
 it("keeps a completed rebuild finished when its running start response arrives late", async () => {
   const { routes, socket } = mountPanel();
   const running = { ...job, id: "job-2" };
-  const start = Promise.withResolvers<{ job: MemoryJobSummary }>();
+  const start = deferred<{ job: MemoryJobSummary }>();
   routes["POST embedder/rebuild"] = () => start.promise;
   fireEvent.click(await screen.findByRole("button", { name: "Settings" }));
   const rebuild = await screen.findByRole<HTMLButtonElement>("button", {
@@ -1096,7 +1223,7 @@ it("discards content and checkbox drafts on Cancel", async () => {
 
 it.each([false, true])("ignores a late first card GET (after save: %s)", async (afterSave) => {
   const { routes, writes } = mountPanel();
-  const pending = Promise.withResolvers<void>();
+  const pending = deferred<void>();
   const getRule = routes["GET cards/rule-1"];
   routes["GET cards/rule-1"] = (query, body) => pending.promise.then(() => getRule(query, body));
   fireEvent.click(await screen.findByRole("button", { name: /Review style/ }));
@@ -1150,7 +1277,7 @@ it("invalidates previews on payload and option changes, including a pending dry 
     edit();
     expect(screen.queryByText("New cards")).toBeNull();
   }
-  const pending = Promise.withResolvers<ImportDryRunResponse>();
+  const pending = deferred<ImportDryRunResponse>();
   routes["POST import/dry-run"] = () => pending.promise;
   click("Dry-run preview");
   expect(writes.mock.lastCall?.[2]).toMatchObject({
@@ -1253,7 +1380,7 @@ it("refreshes totals only on settlement and drops stale usage and context immedi
   expect(getSummary).toHaveBeenCalledTimes(1);
   await screen.findByText("1.1k total");
   expect(screen.getByText("512 / 1.0k (50%)")).toBeTruthy();
-  const pending = Promise.withResolvers<void>();
+  const pending = deferred<void>();
   const clear = vi.fn(() =>
     pending.promise.then(() => ({
       ...summary,
@@ -1277,7 +1404,7 @@ it("refreshes totals only on settlement and drops stale usage and context immedi
   expect(screen.queryByText(/512 \//)).toBeNull();
 });
 
-it("clears an unsaved draft API key when a cross-client refresh switches remote endpoints", async () => {
+it("keeps an unsaved key editable when a cross-client refresh switches remote endpoints", async () => {
   const endpointA: MemorySettings = {
     ...settings,
     embedderMode: "openai-compatible",
@@ -1315,7 +1442,9 @@ it("clears an unsaved draft API key when a cross-client refresh switches remote 
     } satisfies ServerWsMessage),
   );
   await screen.findByDisplayValue("https://endpoint-b.example/v1");
-  expect(embeddingField(/^API key/).value).toBe("");
+  expect(embeddingField(/^API key/).value).toBe("endpoint-a-secret");
+  expect(writes).not.toHaveBeenCalled();
+  changeEmbedding(/^API key/, "");
   changeEmbedding("Fallback env variable", "OTHER_EMBED_KEY");
   click("Save settings");
   await screen.findByText("Settings saved.");
@@ -1327,7 +1456,7 @@ it("refetches authoritative settings instead of letting a late save overwrite a 
   fireEvent.click(await screen.findByRole("button", { name: "Settings" }));
   await screen.findByRole("button", { name: "Local E5" });
 
-  const saveDeferred = Promise.withResolvers<{
+  const saveDeferred = deferred<{
     settings: MemorySettings;
     embedder: EmbedderRuntimeStatus;
   }>();
@@ -1552,6 +1681,7 @@ it("keeps a local Sleep preview across tabs and recovers each job's terminal sta
     error: "Restarted",
   };
   routes["GET jobs"] = () => ({ jobs: [terminal] });
+  routes["GET stats"] = () => ({ ...stats, activeCards: 3, pendingEmbeddings: 1 });
   routes["GET channel-b/status"] = () => ({
     settings: settings.channelB,
     activeJob: null,
@@ -1567,10 +1697,12 @@ it("keeps a local Sleep preview across tabs and recovers each job's terminal sta
     activeJob: null,
   });
   setConnected(true);
-  await screen.findByText(/Cards created: 1/);
+  await screen.findByText("1 card · index pending");
   click("Sandbox");
-  expect(screen.getByText("Zero writes")).toBeTruthy();
-  await screen.findByText("Interrupted");
+  const sleep = within(screen.getByRole("region", { name: "Sleep Consolidation" }));
+  expect(sleep.getByText("Zero writes")).toBeTruthy();
+  expect(sleep.getByText("Vector coverage changed. Run a fresh local preview.")).toBeTruthy();
+  await sleep.findByText("Interrupted");
   click("Settings");
   await screen.findByText(/Rebuild interrupted · 1 \/ 2 processed/);
 });
@@ -1652,7 +1784,7 @@ it("shows the environment Extract failure and can opt out without changing other
 
 it("keeps the in-flight local preview cancellable after switching tabs", async () => {
   const { routes } = mountPanel();
-  const response = Promise.withResolvers<unknown>();
+  const response = deferred<unknown>();
   routes["POST sleep/dry-run"] = () => response.promise;
   await screen.findByText(rule.title);
   click("Sandbox");

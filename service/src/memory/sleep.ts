@@ -346,6 +346,7 @@ async function cluster(
   threshold: number,
   limit: number,
   signal: AbortSignal,
+  nearMiss: SleepRunSummary["nearMiss"],
 ) {
   cards.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   const cosine = similarity(cards, slab);
@@ -358,6 +359,9 @@ async function cluster(
     for (let j = i + 1; j < cards.length; j++) {
       const score = cosine(i, j);
       if (score >= threshold) edges.push({ i, j, score });
+      else if (nearMiss) {
+        for (const entry of nearMiss) if (score >= entry.threshold) entry.pairs++;
+      }
     }
   }
   edges.sort((a, b) => b.score - a.score || a.i - b.i || a.j - b.j);
@@ -726,6 +730,14 @@ function newSummary(jobId: string, dryRun: boolean, startedAt: number): SleepRun
     error: null,
   };
 }
+function hasChanges({
+  factsSuperseded,
+  behaviorCardsCreated,
+  behaviorCardsArchived,
+  conflictsQueued,
+}: SleepRunSummary) {
+  return factsSuperseded + behaviorCardsCreated + behaviorCardsArchived + conflictsQueued > 0;
+}
 function planChange(change: Change, detail: RunDetail, automatic: Change[]) {
   const { cards, merge, redundancy, reason, similarity } = change;
   const { summary } = detail;
@@ -1091,6 +1103,8 @@ export class SleepManager {
             reviewOnly: summary.dryRun,
             scannedFacts: summary.scannedFacts,
             scannedBehaviors: summary.scannedBehaviors,
+            unindexedFacts: summary.unindexedFacts,
+            unindexedBehaviors: summary.unindexedBehaviors,
           },
         })!;
         this.notify(job);
@@ -1108,21 +1122,29 @@ export class SleepManager {
     if (!Number.isFinite(limit) || !(threshold >= 0 && threshold <= 1))
       throw new RangeError("Invalid clustering settings");
     const model = settings.modelId;
-    const slab = runtime.externalVectors ?? (model ? this.store.getVectorSlab(model) : null);
+    const slab =
+      model === null || runtime.externalVectors?.modelId === model
+        ? (runtime.externalVectors ?? null)
+        : this.store.getVectorSlab(model);
     const cards = this.store.listAllCards({ status: "active", track: req.tracks });
     function groups(track: MemoryCard["track"]) {
       const byScope = new Map<string, MemoryCard[]>();
-      for (const card of cards)
-        if (card.track === track) {
-          const key = JSON.stringify(
-            track === "fact"
-              ? [card.projectScope]
-              : [card.projectScope, card.alwaysOnCore, card.durability, behaviorWindow(card)],
-          );
-          const group = byScope.get(key) ?? [];
-          group.push(card);
-          byScope.set(key, group);
+      for (const card of cards) {
+        if (card.track !== track) continue;
+        if (model !== null && !slab?.indexById.has(card.id)) {
+          const field = track === "fact" ? "unindexedFacts" : "unindexedBehaviors";
+          summary[field] = (summary[field] ?? 0) + 1;
+          continue;
         }
+        const key = JSON.stringify(
+          track === "fact"
+            ? [card.projectScope]
+            : [card.projectScope, card.alwaysOnCore, card.durability, behaviorWindow(card)],
+        );
+        const group = byScope.get(key) ?? [];
+        group.push(card);
+        byScope.set(key, group);
+      }
       return byScope.values();
     }
     await stage("fact_track");
@@ -1133,11 +1155,19 @@ export class SleepManager {
     }
     await stage("behavior_clustering");
     const clusters = [];
+    if (!tracked && req.tracks !== "fact") {
+      summary.nearMiss = [3, 6, 8].map((points) => ({
+        threshold: Math.min(0.99, Math.max(0.5, Number((threshold - points / 100).toFixed(12)))),
+        pairs: 0,
+      }));
+    }
     // Isolate always_on_core from regular dynamic cards so Core designation never leaks
     // onto non-Core replacements and Core stays bounded to its 500-char prompt budget.
     for (const behaviors of groups("behavior")) {
       summary.scannedBehaviors += behaviors.length;
-      clusters.push(...(await cluster(behaviors, slab, threshold, limit, signal)));
+      clusters.push(
+        ...(await cluster(behaviors, slab, threshold, limit, signal, summary.nearMiss)),
+      );
     }
     const fresh = clusters.filter(({ cards }) => !decisions.has(decisionKey(cards)));
     summary.clustersFound = fresh.length;
@@ -1357,8 +1387,11 @@ export class SleepManager {
       false,
     );
     if (summary.target.mode === "offline") {
-      summary.planId = summary.jobId;
-      this.localPreview = plan;
+      this.localPreview = undefined;
+      if (hasChanges(summary)) {
+        summary.planId = summary.jobId;
+        this.localPreview = plan;
+      }
     }
     return structuredClone({
       ...summary,
@@ -1462,6 +1495,8 @@ export class SleepManager {
         const preview = reviewed.detail.summary;
         summary.scannedBehaviors = preview.scannedBehaviors;
         summary.scannedFacts = preview.scannedFacts;
+        summary.unindexedBehaviors = preview.unindexedBehaviors;
+        summary.unindexedFacts = preview.unindexedFacts;
         summary.clustersFound = preview.clustersFound;
         summary.behaviorDiagnostics = preview.behaviorDiagnostics;
         plan = {
@@ -1491,8 +1526,10 @@ export class SleepManager {
         this.checkPlanBudget(automatic, proposals, budget);
         if (summary.dryRun) {
           for (const change of automatic) this.checkSources(change.cards);
-          detail.automatic = automatic;
-          summary.planId = job.id;
+          if (hasChanges(summary)) {
+            detail.automatic = automatic;
+            summary.planId = job.id;
+          }
         } else {
           for (const change of automatic) this.apply(change, detail.undo, budget);
           if (reviewed && reviewed.detail.automatic) {
@@ -1627,6 +1664,8 @@ export class SleepManager {
         target: job.detail.target as MemoryTarget,
         scannedFacts: Number(job.detail.scannedFacts ?? 0),
         scannedBehaviors: Number(job.detail.scannedBehaviors ?? 0),
+        unindexedFacts: job.detail.unindexedFacts as number | undefined,
+        unindexedBehaviors: job.detail.unindexedBehaviors as number | undefined,
         clustersFound: job.total,
         processedClusters: job.processed,
         stage: job.status === "interrupted" ? "interrupted" : (job.detail.stage as SleepStage),

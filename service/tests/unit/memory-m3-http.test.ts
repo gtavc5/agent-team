@@ -196,6 +196,7 @@ describe("M3 HTTP routes: Archive Restore, JSONL Export round-trip, Sleep & Chan
 
   it("handles Sleep dry-run, run, protected conflict resolution + undo, and run undo over HTTP", async () => {
     const { memory, port } = await startMemoryHttpServer();
+    await memory.updateSettings({ embedderMode: "fts-only" });
     // Unprotected older fact + newer fact -> auto-supersede
     const oldUnprotected = memory.createCard({
       track: "fact",
@@ -302,6 +303,7 @@ describe("M3 HTTP routes: Archive Restore, JSONL Export round-trip, Sleep & Chan
     const { memory, port } = await startMemoryHttpServer({
       config: { enabled: true, budget_chars: 200 },
     });
+    await memory.updateSettings({ embedderMode: "fts-only" });
     for (const id of ["rule-a", "rule-b"]) {
       memory.createCard({
         id,

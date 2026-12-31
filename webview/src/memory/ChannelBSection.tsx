@@ -2,6 +2,8 @@ import { useRef, useState } from "react";
 import type {
   ChannelBDryRunResponse,
   MemoryChannelBSettings,
+  MemoryJobSummary,
+  MemoryStats,
   MemoryTarget,
   ChannelBSourceType,
   ChannelBScanRequest,
@@ -23,7 +25,14 @@ import {
   humanCategoryLabel,
 } from "./primitives";
 import { ConfirmDialog } from "../workspace/ConfirmDialog";
-import { JobProgress, savedTarget, targetLabel, sameTarget, useMemoryJob } from "./jobs";
+import {
+  isJobActive,
+  JobProgress,
+  savedTarget,
+  targetLabel,
+  sameTarget,
+  useMemoryJob,
+} from "./jobs";
 import "./ChannelBSection.css";
 
 const sources: Record<ChannelBSourceType, string> = {
@@ -81,10 +90,16 @@ export function ChannelBSection({
   onCompleted,
   ready = true,
   settings,
+  embeddingJob = null,
+  activeModelId = null,
+  stats = null,
 }: {
   onCompleted?: () => void;
   ready?: boolean;
   settings?: MemoryChannelBSettings;
+  embeddingJob?: MemoryJobSummary | null;
+  activeModelId?: string | null;
+  stats?: MemoryStats | null;
 }) {
   const { active, status, busy, command, error, previewLocally, cancelPreview, job, refresh } =
     useMemoryJob("channel_b", fetchChannelBStatus, ready, settings, onCompleted);
@@ -144,6 +159,21 @@ export function ChannelBSection({
   );
   const partial = Boolean(job && ((job.status === "completed" && job.failed > 0) || legacyPartial));
   const succeeded = job ? Math.max(0, job.processed - job.failed) : 0;
+  const cardsCreated = Number(job?.detail.cardsCreated ?? 0);
+  const showingIndex = !!activeModelId && cardsCreated > 0;
+  const indexingJob =
+    activeModelId && embeddingJob?.detail.modelId === activeModelId && isJobActive(embeddingJob)
+      ? embeddingJob
+      : null;
+  const coverage = stats?.activeModelId === activeModelId ? stats : null;
+  const indexingState =
+    coverage?.pendingEmbeddings === 0
+      ? "indexed"
+      : indexingJob
+        ? `indexing…${indexingJob.total > 0 ? ` (${indexingJob.processed.toLocaleString()}/${indexingJob.total.toLocaleString()})` : ""}`
+        : coverage
+          ? "index pending"
+          : "checking index…";
   function distill(expectedTarget: MemoryTarget, count?: number) {
     setScan(undefined);
     command(async () => startChannelBRun(await request(expectedTarget, count)));
@@ -380,9 +410,15 @@ export function ChannelBSection({
             </span>
           )}
           {jobTarget && <span className="mem-muted">{targetLabel(jobTarget)}</span>}
+          {showingIndex && (
+            <span className="mem-muted tnum">
+              {cardsCreated.toLocaleString()} {cardsCreated === 1 ? "card" : "cards"} ·{" "}
+              {indexingState}
+            </span>
+          )}
           <span className="tnum">
-            Cards created: {Number(job.detail.cardsCreated ?? 0).toLocaleString()} · Duplicates:{" "}
-            {Number(job.detail.duplicateChunks ?? 0).toLocaleString()} · Noise filtered:{" "}
+            {!showingIndex && `Cards created: ${cardsCreated.toLocaleString()} · `}
+            Duplicates: {Number(job.detail.duplicateChunks ?? 0).toLocaleString()} · Noise filtered:{" "}
             {Number(job.detail.filteredNoiseCount ?? 0).toLocaleString()}
           </span>
           {job.error && !legacyPartial && <ErrorBanner message={job.error} />}

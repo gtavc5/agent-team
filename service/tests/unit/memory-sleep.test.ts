@@ -156,6 +156,123 @@ it("prefers the active embedding over lexical matches and restores the vector sl
   await manager.close();
 });
 
+it("excludes unindexed cards from both Sleep tracks when an embedding model is selected", async () => {
+  const { baseDir, store, fact, rule, manager: lexical } = setup();
+  const indexed = [
+    rule("a"),
+    rule("b"),
+    fact("host-old", "Host OS: macOS", "2025-01-01"),
+    fact("host-new", "Host OS: Linux", "2026-01-01"),
+    fact("editor-new", "Editor: Vim", "2026-01-01"),
+  ];
+  const otherModel = [rule("c"), rule("d"), fact("editor-old", "Editor: Emacs", "2025-01-01")];
+  for (const [modelId, cards] of [
+    ["active", indexed],
+    ["old", otherModel],
+  ] as const)
+    store.upsertEmbeddingsBatch(
+      cards.map((card) => ({
+        memoryId: card.id,
+        modelId,
+        dimensions: 1,
+        vector: new Float32Array([1]),
+        contentHash: cardContentHash(card),
+      })),
+    );
+  let modelId = "active";
+  const manager = new SleepManager(store, { baseDir, getActiveModelId: () => modelId });
+  onTestFinished(() => manager.close());
+  const preview = await manager.dryRun();
+  expect(preview).toMatchObject({
+    scannedBehaviors: 2,
+    scannedFacts: 3,
+    unindexedBehaviors: 2,
+    unindexedFacts: 1,
+    behaviorMerges: [{ sourceCardIds: ["a", "b"] }],
+    factDiffs: [{ supersededId: "host-old", winnerId: "host-new" }],
+  });
+  expect(await lexical.dryRun()).toMatchObject({
+    scannedBehaviors: 4,
+    scannedFacts: 4,
+    factsSuperseded: 2,
+    behaviorCardsArchived: 4,
+  });
+  modelId = "empty";
+  expect(await manager.dryRun()).toMatchObject({
+    scannedBehaviors: 0,
+    scannedFacts: 0,
+    unindexedBehaviors: 4,
+    unindexedFacts: 4,
+    clustersFound: 0,
+    factsSuperseded: 0,
+  });
+});
+
+it("counts additional same-bucket Behavior pairs at lower preview thresholds", async () => {
+  const { baseDir, store, rule } = setup();
+  const pairs = [0.85, 0.76, 0.73, 0.71, 0.69];
+  store.upsertEmbeddingsBatch(
+    pairs.flatMap((cosine, i) => {
+      const scope = `project-${i}`;
+      return [rule(`a-${i}`, false, scope), rule(`b-${i}`, false, scope)].map((card, j) => ({
+        memoryId: card.id,
+        modelId: "active",
+        dimensions: 2,
+        vector: new Float32Array(j ? [cosine, Math.sqrt(1 - cosine ** 2)] : [1, 0]),
+        contentHash: cardContentHash(card),
+      }));
+    }),
+  );
+  const manager = new SleepManager(store, { baseDir, getActiveModelId: () => "active" });
+  onTestFinished(() => manager.close());
+  expect(await manager.dryRun()).toMatchObject({
+    clustersFound: 1,
+    nearMiss: [
+      { threshold: 0.75, pairs: 1 },
+      { threshold: 0.72, pairs: 2 },
+      { threshold: 0.7, pairs: 3 },
+    ],
+  });
+  expect((await manager.dryRun({ cosineThreshold: 0.54 })).nearMiss).toEqual([
+    { threshold: 0.51, pairs: 0 },
+    { threshold: 0.5, pairs: 0 },
+    { threshold: 0.5, pairs: 0 },
+  ]);
+  expect((await manager.dryRun({ cosineThreshold: 0.57 })).nearMiss?.[0].threshold).toBe(0.54);
+  expect((await manager.dryRun({ tracks: "fact" })).nearMiss).toBeUndefined();
+});
+
+it("does not offer to apply a zero-change local preview", async () => {
+  const { manager, rule } = setup();
+  rule("a");
+  const preview = await manager.dryRun();
+  expect(preview.planId).toBeUndefined();
+  expect(() => manager.startRun({ planId: preview.jobId })).toThrow(/expired/);
+});
+
+it("does not offer to apply a completed review that keeps all originals", async () => {
+  const { manager, rule, store } = setup({
+    synthesize: () => ({ keep: ["1", "2"], redundancies: [], syntheses: [] }),
+  });
+  rule("a");
+  rule("b");
+  const job = manager.startRun({ reviewOnly: true });
+  await manager.waitForActiveRun();
+  const draft = manager.getStatus().history.find(({ jobId }) => jobId === job.id)!;
+  expect(draft).toMatchObject({
+    status: "completed",
+    clustersFound: 1,
+    factsSuperseded: 0,
+    behaviorCardsCreated: 0,
+    behaviorCardsArchived: 0,
+    conflictsQueued: 0,
+    behaviorDiagnostics: [{ reason: "uncertain" }],
+  });
+  expect(draft.planId).toBeUndefined();
+  expect(() => manager.startRun({ planId: job.id })).toThrow(/expired/);
+  expect(store.listAllCards({ status: "active" })).toHaveLength(2);
+});
+
 it("requires consent for both tracks and reverses individual resolutions and the entire job", async () => {
   const { store, manager, fact, rule, lineage } = setup();
   fact("old", "GPU: A100", "2025-01-01", true);
@@ -393,7 +510,9 @@ it("previews locally, reviews paid drafts once, and never applies malformed, rej
     },
   ]);
   expect(requests[0].body).not.toContain("temperature");
-  expect(JSON.stringify(manager.getStatus())).not.toContain("loopback");
+  const { settings, ...status } = manager.getStatus();
+  expect(settings.synthesizer.apiKey).toBe("loopback");
+  expect(JSON.stringify(status)).not.toContain("loopback");
   expect(validateBehaviorSynthesis({ ...merge, lineageSources: ["a"] }, cards)).toBe(false);
   expect(
     validateBehaviorSynthesis(
@@ -476,10 +595,17 @@ it("applies only the exact current preview; uncommitted drafts are not pending c
 
 it("rejects changes in clustering settings, embedding identity or effective budget even just before commit", async () => {
   const { baseDir, store, rule } = setup();
-  rule("a");
-  rule("b");
   let modelId = "one",
     budgetChars = 2400;
+  store.upsertEmbeddingsBatch(
+    [rule("a"), rule("b")].map((card) => ({
+      memoryId: card.id,
+      modelId,
+      dimensions: 1,
+      vector: new Float32Array([1]),
+      contentHash: cardContentHash(card),
+    })),
+  );
   const manager = new SleepManager(store, {
     baseDir,
     getActiveModelId: () => modelId,
@@ -905,6 +1031,7 @@ it("preserves additive facts, distinct scope conditions, and numeric epoch order
 
 it("isolates always-on Core rules from non-Core merges and enforces the 500-char Core prompt budget", async () => {
   const baseDir = testDirectory("memory-sleep-core-");
+  saveMemorySettings(baseDir, { embedderMode: "fts-only" });
   const sessionState: { memoryBlockedIds?: string[] } = { memoryBlockedIds: [] };
   const service = new MemoryService(baseDir, {
     sessionState: () => sessionState,
@@ -984,6 +1111,7 @@ it("isolates always-on Core rules from non-Core merges and enforces the 500-char
 
 it("never lets a Core merge evict another active protected Core rule from the shared 500-char Core prefix", async () => {
   const baseDir = testDirectory("memory-sleep-core-evict-");
+  saveMemorySettings(baseDir, { embedderMode: "fts-only" });
   const sessionState: { memoryBlockedIds?: string[] } = { memoryBlockedIds: [] };
   const service = new MemoryService(baseDir, {
     sessionState: () => sessionState,
@@ -1042,7 +1170,9 @@ it("never lets a Core merge evict another active protected Core rule from the sh
 
 it("keeps a project Core rule deliverable on cold Codex and ACP after global Sleep", async () => {
   const state = {};
-  const service = new MemoryService(testDirectory("sleep-framing-"), { sessionState: () => state });
+  const baseDir = testDirectory("sleep-framing-");
+  saveMemorySettings(baseDir, { embedderMode: "fts-only" });
+  const service = new MemoryService(baseDir, { sessionState: () => state });
   onTestFinished(() => service.close());
   // Pi can fit the combined draft. The two native version headers push it over 500.
   const policy = service.createCard({

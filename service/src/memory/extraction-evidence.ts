@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { MemoryDraftError, requestMemoryDraft } from "./provider";
-import type { MemoryTarget } from "../../../shared/memory";
+import type { MemoryCardCreate, MemoryTarget } from "../../../shared/memory";
 
 export type MemoryExtractionTarget = MemoryTarget & { apiKey: string | null; batch?: boolean };
 
@@ -14,6 +14,22 @@ export interface MemoryEvidence {
 
 const ENVELOPE_OR_RECEIPT =
   /^\s*["'“‘「『]*\s*(?:>|```|~~~|(?:system|assistant|tool|user|developer):|\[(?:Core memory|Relevant memory|Quoted from|Attached files|From the project lead|From the panel)\b|<\/?(?:quote|system|tool)\b)|\b(?:source_?ids|memory_?lineage|import_?record_?key)\b|\b(?:receipts?|lineage|sources)["']?\s*[:=]\s*\[/imu;
+const CREDENTIAL_CUE =
+  /(?:账户密码|账号密码|账号和密码|用户名(?:和|及)?密码|登录(?:信息|凭据)|密码如下|\b(?:credentials?|username and password|login)\b)(?:\s*(?:如下|来看|below))?\s*[:：]?$/iu;
+const BARE_CREDENTIAL =
+  /^(?!.*[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}])\S{4,64}$/u;
+
+function hasMultilineCredential(text: string): boolean {
+  const lines = text
+    .split(/\r\n?|\n/u)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  return lines.some(
+    (line, index) =>
+      CREDENTIAL_CUE.test(line) &&
+      lines.slice(index + 1, index + 4).some((next) => BARE_CREDENTIAL.test(next)),
+  );
+}
 
 // Block actual token/key material and explicit credential assignments without
 // rejecting ordinary prose discussing key hygiene, auth policy, or UI.
@@ -25,9 +41,13 @@ export function hasLikelyCredential(text: string): boolean {
     /\b(?:[Bb]earer|[Bb]asic)\s+(?=[A-Za-z0-9._~+/=-]*(?:[0-9._~+/=-]|[a-z][A-Z]{2,}|[a-z][A-Z][A-Za-z]*[a-z][A-Z]))[A-Za-z0-9._~+/=-]{8,}/.test(
       text,
     ) ||
-    /(?:\b(?:password|passwd|pwd|secret|api[_ -]?key|access[_ -]?token|refresh[_ -]?token|auth[_ -]?token|private[_ -]?key)\b|密码|密钥|令牌)["'`”」』]?\s*(?:[:=：]\s*|(?:为|是)\s*|\s+is\s+)(?:["'`“「『][^"'`”」』\r\n]{4,}["'`”」』]|[A-Za-z0-9._~+/!@#$%^&*-]{6,})/i.test(
+    /(?:\b(?:password|passwd|pwd|api[_ -]?key|(?:access|refresh|auth)[_ -]?token)\b|密码)["'`”」』]?\s*(?:[:=：]\s*|(?:为|是)\s*|\s+is\s+)(?:["'`“「『][^"'`”」』\r\n]{4,}["'`”」』]|[A-Za-z0-9._~+/!@#$%^&*-]{6,})/i.test(
       text,
-    )
+    ) ||
+    /(?:\b(?:secret|token|private[_ -]?key)\b|密钥|令牌)["'`”」』]?\s*(?:[:=：]\s*|(?:为|是)\s*|\s+is\s+)(?!["'`“‘「『]?(?:YubiKey|CanoKey|Nitrokey|SoloKey|Titan|FIDO2?|U2F|WebAuthn|passkey|PIV|OpenPGP|GPG|PGP|SSH|TPM|HSM)(?![\w~=+/!@#$%^&*-]|[.:][\w~=+/!@#$%^&*.-]))(?:["'`“「『][^"'`”」』\r\n]{4,}["'`”」』]|[A-Za-z0-9._~+/!@#$%^&*-]{6,})/i.test(
+      text,
+    ) ||
+    hasMultilineCredential(text)
   );
 }
 
@@ -69,7 +89,7 @@ const cardProse = z
   .refine(cleanMemoryCardText, "blocked text pattern");
 const card = z
   .strictObject({
-    track: z.enum(["fact", "behavior"]),
+    track: z.unknown().optional(), // Provider-supplied track is advisory; category determines the track.
     category: z.enum([
       "user_profile",
       "environment_infra",
@@ -82,27 +102,23 @@ const card = z
       .string()
       .trim()
       .max(300)
-      .refine((text) => !text || cleanMemoryCardText(text), "blocked text pattern"),
+      .refine((text) => !text || cleanMemoryCardText(text), "blocked text pattern")
+      .nullable()
+      .transform((text) => text ?? ""),
     durability: z.enum(["stable", "permanent", "temporary"]),
-    asOf: date.nullable(),
+    asOf: date.nullable().or(z.literal("").transform(() => null)),
   })
-  .refine(
-    ({ track, category }) =>
-      track === "fact"
-        ? category === "user_profile" || category === "environment_infra"
-        : category === "preference_taste" || category === "lesson_antipattern",
-    "track/category mismatch",
-  )
-  .transform(({ durability, ...rest }) => ({
-    ...rest,
-    // Normalize explicit enduring synonyms so fact/permanent or behavior/stable do not drop valid cards.
-    durability:
-      durability === "temporary"
-        ? ("temporary" as const)
-        : rest.track === "fact"
-          ? ("stable" as const)
-          : ("permanent" as const),
-  }));
+  .transform(({ durability, category, ...rest }) => {
+    const track =
+      category === "user_profile" || category === "environment_infra" ? "fact" : "behavior";
+    return {
+      ...rest,
+      category,
+      track,
+      durability:
+        durability === "temporary" ? durability : track === "fact" ? "stable" : "permanent",
+    } satisfies MemoryCardCreate;
+  });
 
 const operation = z.discriminatedUnion("operation", [
   z.strictObject({ operation: z.literal("add"), card }),

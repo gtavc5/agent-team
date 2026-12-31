@@ -385,6 +385,83 @@ const remoteTarget = {
 };
 const remoteEndpoint = { ...endpoint, ...remoteTarget };
 
+it("blocks a paid Sleep draft when no cluster qualifies and points to lower thresholds", async () => {
+  const requests = routes({
+    "GET sleep/status": () => ({
+      ...sleep,
+      settings: { ...sleep.settings, synthesizer: remoteEndpoint },
+    }),
+    "POST sleep/dry-run": () => ({
+      ...summary,
+      dryRun: true,
+      target: remoteTarget,
+      clustersFound: 0,
+      nearMiss: [{ threshold: 0.75, pairs: 3 }],
+    }),
+  });
+  await render(<SleepSection />).findByText(/Saved synthesizer: chat/);
+  click("Local preview");
+  await screen.findByText("No Behavior clusters at 0.78.");
+  expect(screen.getByText("Similar pairs at lower thresholds: 3 at 0.75.")).toBeTruthy();
+  const draft = screen.getByRole<HTMLButtonElement>("button", { name: "Generate paid draft" });
+  expect(draft.disabled).toBe(true);
+  fireEvent.click(draft);
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(requests).not.toHaveBeenCalledWith("POST sleep/run", expect.anything());
+});
+
+it("blocks a paid Sleep draft based on server coverage even before embedder status arrives", async () => {
+  routes({
+    "GET sleep/status": () => ({
+      ...sleep,
+      settings: { ...sleep.settings, synthesizer: remoteEndpoint },
+    }),
+    "POST sleep/dry-run": () => ({
+      ...summary,
+      dryRun: true,
+      target: remoteTarget,
+      clustersFound: 1,
+      unindexedBehaviors: 1,
+    }),
+  });
+  await render(<SleepSection />).findByText(/Saved synthesizer: chat/);
+  click("Local preview");
+  await screen.findByText(/1 unindexed Behavior card/);
+  expect(
+    screen.getByRole<HTMLButtonElement>("button", { name: "Generate paid draft" }).disabled,
+  ).toBe(true);
+});
+
+it("labels only the zero-change Sleep draft as empty when reviewed plans are absent", async () => {
+  const draft = {
+    ...summary,
+    dryRun: true,
+    factsSuperseded: 0,
+    behaviorCardsCreated: 0,
+    behaviorCardsArchived: 0,
+    conflictsQueued: 0,
+    behaviorMerges: [],
+    factDiffs: [],
+    conflictProposals: [],
+  };
+  routes({
+    "GET sleep/status": () => ({
+      ...sleep,
+      history: [
+        draft,
+        { ...draft, jobId: "unavailable", factsSuperseded: 1 },
+        { ...draft, jobId: "failed", status: "failed", error: "Provider unavailable" },
+      ],
+    }),
+  });
+  render(<SleepSection />);
+  await screen.findByText("No changes to apply");
+  expect(screen.getAllByText("No changes to apply")).toHaveLength(1);
+  expect(screen.getByText("Plan no longer available")).toBeTruthy();
+  expect(screen.getByText("Provider unavailable")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Apply reviewed plan" })).toBeNull();
+});
+
 it("shows where to compare a protected proposal from its source cluster", async () => {
   const preview = {
     ...summary,

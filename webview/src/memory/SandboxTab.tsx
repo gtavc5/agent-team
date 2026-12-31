@@ -1,7 +1,10 @@
 import { SleepSection } from "./SleepSection";
 import { useState } from "react";
 import type {
+  EmbedderRuntimeStatus,
+  MemoryJobSummary,
   MemorySettings,
+  MemoryStats,
   RetrievalMode,
   RetrievalSandboxResponse,
 } from "../../../shared/memory";
@@ -21,9 +24,23 @@ import {
 export function SandboxTab({
   settings,
   ready,
+  stats,
+  embedder,
+  embeddingJob,
+  checkingCoverage,
+  cardRevision,
+  canIndex,
+  onIndex,
 }: {
   settings: MemorySettings | null;
   ready: boolean;
+  stats: MemoryStats | null;
+  embedder: EmbedderRuntimeStatus | null;
+  embeddingJob: MemoryJobSummary | null;
+  checkingCoverage: boolean;
+  cardRevision: number;
+  canIndex: boolean;
+  onIndex: () => void;
 }) {
   const [lastTurn, setLastTurn] = useState("");
   const [recentText, setRecentText] = useState("");
@@ -216,7 +233,17 @@ export function SandboxTab({
           )}
         </section>
       )}
-      <SleepSection ready={ready} settings={settings?.sleep} />
+      <SleepSection
+        ready={ready}
+        settings={settings?.sleep}
+        stats={stats}
+        embedder={embedder}
+        embeddingJob={embeddingJob}
+        checkingCoverage={checkingCoverage}
+        cardRevision={cardRevision}
+        canIndex={canIndex}
+        onIndex={onIndex}
+      />
     </div>
   );
 }

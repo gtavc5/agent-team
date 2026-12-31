@@ -7,16 +7,10 @@ import type {
   MemorySettingsPatch,
   MemoryStats,
 } from "../../../shared/memory";
-import { ConfirmDialog } from "../workspace/ConfirmDialog";
 import { ConnectionFields, ModelFields, useConnection, useModel } from "./ProviderFields";
 import { Icon } from "../ui/Icon";
 import "./LibraryTools.css";
-import {
-  triggerDownloadLocalModel,
-  triggerRebuildEmbeddings,
-  triggerUnloadEmbedder,
-  updateMemorySettings,
-} from "./api";
+import { triggerDownloadLocalModel, triggerUnloadEmbedder, updateMemorySettings } from "./api";
 import { EmbeddingProgress, isJobActive } from "./jobs";
 import { Disclosure, ErrorBanner, PanelButton, SectionHeader } from "./primitives";
 
@@ -34,6 +28,10 @@ export interface SettingsTabProps {
   ) => void;
   onEmbedderChanged: (status: EmbedderRuntimeStatus) => void;
   onEmbeddingJob: (job: MemoryJobSummary) => void;
+  canIndex: boolean;
+  indexBusy: boolean;
+  indexTarget: string;
+  onIndex: (operation: "backfill" | "rebuild") => void;
 }
 
 export function SettingsTab({
@@ -47,16 +45,15 @@ export function SettingsTab({
   onUpdated,
   onEmbedderChanged,
   onEmbeddingJob,
+  canIndex,
+  indexBusy,
+  indexTarget,
+  onIndex,
 }: SettingsTabProps) {
   const [engine, setMode] = useState<EmbedderMode>();
   const [modelId, setLocalModelId] = useState<string>();
   const [mirror, setHfBaseUrl] = useState<string>();
   const [width, setWidth] = useState<string>();
-  const [confirm, setConfirm] = useState<{
-    mode: "backfill" | "rebuild";
-    modelId: string | null;
-    count: number;
-  }>();
   const mode = engine ?? settings.embedderMode;
   const localModelId = modelId ?? settings.localOnnx.modelId;
   const hfBaseUrl = mirror ?? settings.localOnnx.hfBaseUrl;
@@ -66,7 +63,8 @@ export function SettingsTab({
   const extract = useModel(settings.extract);
   const sleep = useModel(settings.sleep.synthesizer);
   const channel = useModel(settings.channelB.distiller);
-  const [busy, setBusy] = useState<string | null>(null);
+  const [settingsBusy, setBusy] = useState<string | null>(null);
+  const busy = settingsBusy ?? (indexBusy ? "index" : null);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   // The server also announces our own save over WS, yielding a fresh snapshot.
@@ -166,48 +164,14 @@ export function SettingsTab({
     !patch.openaiCompatible &&
     !(remote && (embedding.invalid || (!embedding.custom && (patch.shared || shared.invalid))));
 
-  const handleRebuild = async (rebuildMode: "rebuild" | "backfill") => {
-    if (!targetSynced) return;
-    setBusy(rebuildMode);
-    setError(null);
-    setNotice(null);
-    try {
-      const { job } = await triggerRebuildEmbeddings(rebuildMode, {
-        expectedMode: settings.embedderMode,
-        expectedModelId: embedder.activeModelId,
-      });
-      if (job) onEmbeddingJob(job);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not start embedding job.");
-    } finally {
-      setBusy(null);
-    }
-  };
-
   const activeCards = stats?.activeCards ?? 0;
   const unindexed = stats?.pendingEmbeddings ?? 0;
-  const target =
-    settings.embedderMode === "openai-compatible"
-      ? `Remote endpoint (${settings.openaiCompatible.model || "unconfigured"} · ${settings.openaiCompatible.baseUrl || "no URL"})`
-      : settings.embedderMode === "local-onnx"
-        ? `Local ONNX (${settings.localOnnx.modelId})`
-        : "Offline text search only";
   const jobRunning = !!embeddingJob && isJobActive(embeddingJob);
-  const canIndex = !!(
-    targetSynced &&
-    stats &&
-    !busy &&
-    !jobRunning &&
-    embedder.ready &&
-    mode !== "fts-only"
-  );
+  const indexDisabled = !targetSynced || !canIndex || !!busy;
   function index(operation: "backfill" | "rebuild") {
-    if (!remote) return void handleRebuild(operation);
-    setConfirm({
-      mode: operation,
-      modelId: settingsModelId,
-      count: operation === "backfill" ? unindexed : activeCards,
-    });
+    setError(null);
+    setNotice(null);
+    onIndex(operation);
   }
 
   return (
@@ -447,7 +411,7 @@ export function SettingsTab({
       {(settings.embedderMode !== "fts-only" || embeddingJob) && (
         <section className="mem-surface">
           <SectionHeader icon="diagram" title="Vector Index" />
-          <p className="mem-footnote mem-index-target">Target: {target}</p>
+          <p className="mem-footnote mem-index-target">Target: {indexTarget}</p>
           {!targetSynced && (
             <p className="mem-footnote">
               {ready && engineSynced
@@ -476,32 +440,18 @@ export function SettingsTab({
                 </p>
               )}
               <div className="mem-detail-actions">
-                <PanelButton disabled={!canIndex} icon="plus" onClick={() => index("backfill")}>
+                <PanelButton disabled={indexDisabled} icon="plus" onClick={() => index("backfill")}>
                   Backfill missing ({unindexed.toLocaleString()})
                 </PanelButton>
-                <PanelButton disabled={!canIndex} icon="refresh" onClick={() => index("rebuild")}>
+                <PanelButton
+                  disabled={indexDisabled}
+                  icon="refresh"
+                  onClick={() => index("rebuild")}
+                >
                   Rebuild all embeddings ({activeCards.toLocaleString()})
                 </PanelButton>
               </div>
             </>
-          )}
-          {confirm && (
-            <ConfirmDialog
-              title="Send cards for indexing?"
-              danger
-              disabledReason={
-                !canIndex ||
-                !remote ||
-                settingsModelId !== confirm.modelId ||
-                confirm.count !== (confirm.mode === "backfill" ? unindexed : activeCards)
-                  ? "Index or target changed. Cancel and check the saved target again."
-                  : undefined
-              }
-              body={`${target}. Send ${confirm.mode === "backfill" ? `${confirm.count} missing or outdated` : `all ${confirm.count}`} active cards. Provider charges may apply.`}
-              confirmLabel="Send cards"
-              onClose={() => setConfirm(undefined)}
-              onConfirm={() => void handleRebuild(confirm.mode)}
-            />
           )}
           {embeddingJob && (
             <EmbeddingProgress

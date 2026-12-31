@@ -139,60 +139,64 @@ it("rejects a local model that reduces the batch axis instead of persisting misa
   expect(svc.getStats().embeddedForActiveModel).toBe(0);
 });
 
-it("coalesces local writes and indexes active edits, explicit saves, both extraction paths and Sleep without a manual backfill", async () => {
-  const state = {};
-  const svc = new MemoryService(testDirectory("memory-local-auto-"), { sessionState: () => state });
-  onTestFinished(() => svc.close());
-  const dir = svc.embedder.localModelDir();
-  fs.mkdirSync(dir, { recursive: true });
-  fs.writeFileSync(path.join(dir, "model.onnx"), reduceMeanModel);
-  expect((await svc.embedder.checkStatus()).ready).toBe(true);
-  const edited = svc.createCard({ track: "fact", content: "First draft" });
-  svc.patchCard(edited.id, { content: "Final draft" });
-  const removed = svc.createCard({ track: "fact", content: "Retired" });
-  svc.deleteCard(removed.id);
-  // Observe the real scheduled job, not just an explicit queue drain.
-  await vi.waitFor(() => expect(svc.getCardDetail(edited.id)?.hasActiveEmbedding).toBe(true));
-  expect(svc.listJobs()).toMatchObject([
-    { kind: "embed_backfill", processed: 1, status: "completed" },
-  ]);
-  expect(svc.getCardDetail(removed.id)?.hasActiveEmbedding).toBe(false);
-  svc.restoreCard(removed.id);
-  const tool = svc.recall
-    .tools("chat", "a", undefined, () => true)
-    .tools.find((t) => t.name === "memory_save")!;
-  await tool.handler({ track: "behavior", content: "Verify review citations first." });
-  svc.capture({
-    workspaceId: "chat",
-    messageId: "1",
-    text: "Remember that I prefer short reviews.",
-    timestamp: Date.now(),
-    timeZone: "UTC",
-  });
-  await vi.waitFor(() => expect(svc.store.getWatermark("extract:chat")).toBe("1"));
-  const job = svc.channelB.startRun({ sourceType: "markdown", content: "My name is Avery." });
-  expect(await svc.channelB.waitForJob(job.id)).toMatchObject({
-    status: "completed",
-    detail: { cardsCreated: 1 },
-  });
-  await svc.waitForActiveEmbedJob();
-  expect(svc.getStats()).toMatchObject({ activeCards: 5, embeddedForActiveModel: 5 });
-  svc.sleep.startRun({ tracks: "behavior" });
-  await svc.sleep.waitForActiveRun();
-  await svc.waitForActiveEmbedJob();
-  expect(svc.listCards({ track: "behavior", status: "active" }).cards).toMatchObject([
-    { origin: "synthesized", hasActiveEmbedding: true },
-  ]);
-  await svc.updateSettings({
-    embedderMode: "openai-compatible",
-    openaiCompatible: { baseUrl: "http://127.0.0.1:1/v1", model: "paid" },
-  });
-  const before = svc.listJobs().length;
-  svc.patchCard(edited.id, { content: "Local only" });
-  await svc.waitForActiveEmbedJob();
-  expect(svc.listJobs()).toHaveLength(before);
-  expect(svc.getStats().embeddedForActiveModel).toBe(0);
-});
+it.each(["local-onnx", "openai-compatible"] as const)(
+  "coalesces %s indexing for active edits, explicit saves, delivered extraction, Channel B and Sleep",
+  async (embedderMode) => {
+    const state = {};
+    const svc = new MemoryService(testDirectory("memory-auto-"), { sessionState: () => state });
+    onTestFinished(() => svc.close());
+    if (embedderMode === "local-onnx") {
+      const dir = svc.embedder.localModelDir();
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, "model.onnx"), reduceMeanModel);
+    } else {
+      const server = embeddingServer((input, res) => sendEmbeddings(res, input));
+      const port = await listenOnLoopback(server);
+      onTestFinished(() => closeLoopback(server));
+      await svc.updateSettings({
+        embedderMode,
+        openaiCompatible: { baseUrl: `http://127.0.0.1:${port}/v1`, model: "auto" },
+      });
+    }
+    expect((await svc.embedder.checkStatus()).ready).toBe(true);
+    const edited = svc.createCard({ track: "fact", content: "First draft" });
+    svc.patchCard(edited.id, { content: "Final draft" });
+    const removed = svc.createCard({ track: "fact", content: "Retired" });
+    svc.deleteCard(removed.id);
+    // Observe the real scheduled job, not just an explicit queue drain.
+    await vi.waitFor(() => expect(svc.getCardDetail(edited.id)?.hasActiveEmbedding).toBe(true));
+    expect(svc.listJobs()).toMatchObject([
+      { kind: "embed_backfill", processed: 1, status: "completed" },
+    ]);
+    expect(svc.getCardDetail(removed.id)?.hasActiveEmbedding).toBe(false);
+    svc.restoreCard(removed.id);
+    const tool = svc.recall
+      .tools("chat", "a", undefined, () => true)
+      .tools.find((t) => t.name === "memory_save")!;
+    await tool.handler({ track: "behavior", content: "Verify review citations first." });
+    svc.capture({
+      workspaceId: "chat",
+      messageId: "1",
+      text: "Remember that I prefer short reviews.",
+      timestamp: Date.now(),
+      timeZone: "UTC",
+    });
+    await vi.waitFor(() => expect(svc.store.getWatermark("extract:chat")).toBe("1"));
+    const job = svc.channelB.startRun({ sourceType: "markdown", content: "My name is Avery." });
+    expect(await svc.channelB.waitForJob(job.id)).toMatchObject({
+      status: "completed",
+      detail: { cardsCreated: 1 },
+    });
+    await svc.waitForActiveEmbedJob();
+    expect(svc.getStats()).toMatchObject({ activeCards: 5, embeddedForActiveModel: 5 });
+    svc.sleep.startRun({ tracks: "behavior" });
+    await svc.sleep.waitForActiveRun();
+    await svc.waitForActiveEmbedJob();
+    expect(svc.listCards({ track: "behavior", status: "active" }).cards).toMatchObject([
+      { origin: "synthesized", hasActiveEmbedding: true },
+    ]);
+  },
+);
 
 it("runs the external YAAT_BUILD_OUT_DIR memory worker with only the host ONNX runtime", async () => {
   const workerPath = buildWorker();
@@ -251,24 +255,98 @@ it("keeps echoed bearer credentials out of embedding status and failed jobs", as
   }
 });
 
-it("does not restore obsolete vectors when a card changes during inference", async () => {
-  const svc = new MemoryService(testDirectory("memory-edit-"));
-  onTestFinished(() => svc.close());
-  const card = svc.createCard({ track: "fact", content: "before" });
-  const server = http.createServer((_req, res) => {
-    svc.patchCard(card.id, { content: "after" });
-    res.end(JSON.stringify({ data: [{ embedding: [1] }] }));
+function embeddingServer(respond: (input: string[], res: http.ServerResponse) => void) {
+  return http.createServer((req, res) => {
+    let body = "";
+    req.setEncoding("utf8").on("data", (chunk: string) => (body += chunk));
+    req.on("end", () => respond((JSON.parse(body) as { input: string[] }).input, res));
+  });
+}
+
+function sendEmbeddings(res: http.ServerResponse, input: string[]) {
+  res.end(JSON.stringify({ data: input.map((_, index) => ({ index, embedding: [1] })) }));
+}
+
+it("queues the edited card and never restores the obsolete vector after inference", async () => {
+  const first = deferred<() => void>();
+  const second = deferred<() => void>();
+  const inputs: string[][] = [];
+  const server = embeddingServer((input, res) => {
+    inputs.push(input);
+    const held = inputs.length === 1 ? first : second;
+    held.resolve(() => sendEmbeddings(res, input));
   });
   const port = await listenOnLoopback(server);
   onTestFinished(() => closeLoopback(server));
+  const svc = new MemoryService(testDirectory("memory-edit-"));
+  onTestFinished(() => svc.close());
   await svc.updateSettings({
     embedderMode: "openai-compatible",
     openaiCompatible: { baseUrl: `http://127.0.0.1:${port}/v1`, model: "edit" },
   });
+  const card = svc.createCard({ track: "fact", content: "before" });
   const job = svc.startEmbeddingJob("rebuild")!;
-  await svc.waitForActiveEmbedJob();
+  const releaseFirst = await first.promise;
+  svc.patchCard(card.id, { content: "after" });
+  const settled = svc.waitForActiveEmbedJob();
+  expect(svc.listJobs()).toMatchObject([{ id: job.id, status: "running" }]);
+  releaseFirst();
+  const releaseSecond = await second.promise;
   expect(svc.getJob(job.id)?.status).toBe("completed");
   expect(svc.getCardDetail(card.id)).toMatchObject({ content: "after", hasActiveEmbedding: false });
+  releaseSecond();
+  await settled;
+  expect(inputs).toEqual([["before"], ["after"]]);
+  expect(svc.getCardDetail(card.id)).toMatchObject({ content: "after", hasActiveEmbedding: true });
+});
+
+it.each([
+  [400, "manual"],
+  [401, "settings"],
+  [403, "manual"],
+  [404, "settings"],
+  [422, "manual"],
+] as const)("suspends auto-indexing after HTTP %d and recovers via %s", async (code, recovery) => {
+  const inputs: string[][] = [];
+  let reject = true;
+  const server = embeddingServer((input, res) => {
+    inputs.push(input);
+    if (reject) res.writeHead(code).end();
+    else sendEmbeddings(res, input);
+  });
+  const port = await listenOnLoopback(server);
+  onTestFinished(() => closeLoopback(server));
+  const svc = new MemoryService(testDirectory("memory-auto-suspend-"));
+  onTestFinished(() => svc.close());
+  await svc.updateSettings({
+    embedderMode: "openai-compatible",
+    openaiCompatible: { baseUrl: `http://127.0.0.1:${port}/v1`, model: "auto" },
+  });
+  svc.createCard({ track: "fact", content: "first" });
+  await svc.waitForActiveEmbedJob();
+  expect(svc.listJobs()).toMatchObject([{ kind: "embed_backfill", status: "failed", failed: 1 }]);
+  expect(svc.listJobs()[0].error).toContain(`HTTP ${code}`);
+  await svc.updateSettings({ retrieval: { budgetChars: 2600 } });
+  svc.createCard({ track: "fact", content: "held" });
+  await svc.waitForActiveEmbedJob();
+  expect(inputs).toEqual([["first"]]);
+  expect(svc.getStats().pendingEmbeddings).toBe(2);
+
+  reject = false;
+  if (recovery === "manual") {
+    const manual = svc.startEmbeddingJob("backfill")!;
+    await svc.waitForActiveEmbedJob();
+    expect(svc.getJob(manual.id)?.status).toBe("completed");
+    expect(svc.getStats().pendingEmbeddings).toBe(0);
+  } else {
+    // A credential change resets the breaker without changing the vector fingerprint.
+    await svc.updateSettings({ openaiCompatible: { apiKey: "masked-new-key" } });
+  }
+  const card = svc.createCard({ track: "fact", content: "recovered" });
+  await svc.waitForActiveEmbedJob();
+  expect(inputs.at(-1)).toEqual(["recovered"]);
+  expect(svc.getCardDetail(card.id)?.hasActiveEmbedding).toBe(true);
+  expect(svc.getStats().pendingEmbeddings).toBe(recovery === "manual" ? 0 : 2);
 });
 
 it("cancels an in-flight rebuild before another provider can receive the next batch", async () => {
@@ -845,23 +923,13 @@ it("records loaded state and schedules idle unload when a cold local rebuild is 
   await vi.waitFor(() => expect(svc.embedder.getStatusSync().modelLoaded).toBe(false));
 });
 
-it("accounts for skipped stale snapshots so completed scoped jobs report processed === total", async () => {
+it("counts a stale import snapshot as skipped and indexes the manual edit in a separate job", async () => {
   const gate = deferred();
-  const received: string[] = [];
-  let callIndex = 0;
-  const server = http.createServer((req, res) => {
-    let body = "";
-    req.setEncoding("utf8").on("data", (chunk: string) => {
-      body += chunk;
-    });
-    req.on("end", () => {
-      const { input } = JSON.parse(body) as { input: string[] };
-      received.push(...input);
-      const reply = () =>
-        res.end(JSON.stringify({ data: input.map((_, index) => ({ index, embedding: [1] })) }));
-      if (callIndex++ === 0) void gate.promise.then(reply);
-      else reply();
-    });
+  const received: string[][] = [];
+  const server = embeddingServer((input, res) => {
+    received.push(input);
+    if (received.length === 1) void gate.promise.then(() => sendEmbeddings(res, input));
+    else sendEmbeddings(res, input);
   });
   const port = await listenOnLoopback(server);
   onTestFinished(() => closeLoopback(server));
@@ -881,8 +949,8 @@ it("accounts for skipped stale snapshots so completed scoped jobs report process
     content: JSON.stringify(rows),
     options: { triggerEmbeddingBackfill: true },
   });
-  await vi.waitFor(() => expect(received.length).toBe(32));
-  svc.patchCard("BATCH-32", { content: "Mutated locally before batch 2" });
+  await vi.waitFor(() => expect(received[0]).toHaveLength(32));
+  svc.patchCard("BATCH-32", { content: "Edited before batch 2" });
   gate.resolve();
   await svc.waitForActiveEmbedJob();
 
@@ -892,7 +960,14 @@ it("accounts for skipped stale snapshots so completed scoped jobs report process
   expect(job.processed).toBe(33);
   expect(job.failed).toBe(0);
   expect(job.detail.skipped).toBe(1);
-  expect(received).not.toContain("Mutated locally before batch 2");
+  expect(received).toEqual([
+    rows.slice(0, 32).map(({ content }) => content),
+    ["Edited before batch 2"],
+  ]);
+  expect(svc.listJobs().filter((entry) => entry.kind === "embed_backfill")).toMatchObject([
+    { status: "completed", total: 1, processed: 1 },
+    { id: job.id },
+  ]);
 });
 
 it("never echoes invalid credentials or overwrites unreadable or malformed settings", async () => {

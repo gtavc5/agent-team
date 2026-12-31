@@ -37,6 +37,28 @@ it("keeps multiline paths eligible without admitting injected messages", () => {
   expect(cleanMemoryText("My deployment layout:\n> Not my statement")).toBe(false);
 });
 
+it("blocks multiline credential values within three nonempty lines without blocking hardware-key prose", () => {
+  expect(cleanMemoryText("登录凭据如下：\r\n\r\n请查看下面一行\r\n用户名示例\r\nmask")).toBe(false);
+  expect(cleanMemoryText("账户密码：\n这里只讨论政策\n另有一行说明\n请咨询管理员\nmask")).toBe(
+    true,
+  );
+  expect(cleanMemoryText("登录信息\n这里只讨论政策\n请咨询管理员")).toBe(true);
+  expect(cleanMemoryText("Retain this secret: “YubiKey kept offline”.")).toBe(true);
+  expect(cleanMemoryText("Recovery token: YubiKey kept offline.")).toBe(true);
+  expect(cleanMemoryText("Recovery token: masked-value")).toBe(false);
+  expect(cleanMemoryText("Recovery password: YubiKey kept offline.")).toBe(false);
+  expect(cleanMemoryText("Recovery token: SSH_masked12345")).toBe(false);
+  expect(cleanMemoryText('Recovery secret: "PGP-masked12345"')).toBe(false);
+  expect(cleanMemoryText('Recovery secret: "SSH=masked12345"')).toBe(false);
+  expect(cleanMemoryText('Recovery secret: "PGP:masked12345"')).toBe(false);
+  expect(cleanMemoryText('Recovery secret: "YubiKey: kept offline"')).toBe(true);
+  expect(cleanMemoryText("Recovery access_token: YubiKey")).toBe(false);
+  expect(cleanMemoryText("Recovery private key: YubiKey.")).toBe(true);
+  expect(cleanMemoryText("Recovery token: YubiKey uses sk-MaskedExample123 for this test.")).toBe(
+    false,
+  );
+});
+
 it("distinguishes invalid output and provider failures from calibrated abstention and authored operations", async () => {
   const store = new MemoryStore(testDirectory("extract-operations-"));
   onTestFinished(() => store.close());
@@ -53,7 +75,10 @@ it("distinguishes invalid output and provider failures from calibrated abstentio
         "NO_MEMORY",
         [
           { operation: "add", card: fact("Builds use the Madrid server.") },
-          { operation: "add", card: behavior("Prefer concise review summaries.") },
+          {
+            operation: "add",
+            card: { ...behavior("Prefer concise review summaries."), track: "fact" },
+          },
         ],
         [],
       ][requests.length - 3];

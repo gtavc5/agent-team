@@ -593,6 +593,10 @@ export interface SleepRunSummary {
   canUndo: boolean;
   scannedFacts: number;
   scannedBehaviors: number;
+  unindexedFacts?: number;
+  unindexedBehaviors?: number;
+  /** Additional same-bucket Behavior pairs that meet each lower preview threshold. */
+  nearMiss?: { threshold: number; pairs: number }[];
   clustersFound: number;
   /** Progress before interruption or failure, not a count of applied changes. */
   processedClusters?: number;

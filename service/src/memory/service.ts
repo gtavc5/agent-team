@@ -62,9 +62,10 @@ export class MemoryService {
   private readonly onEvent?: (event: MemoryWsEvent) => void;
   private readonly pendingLocal = new Set<string>();
   private localFlush?: NodeJS.Timeout;
+  private autoIndexSuspended = false;
   private readonly queuedBackfillEntries = new Map<
     string,
-    CardSnapshot & { mode: EmbedderMode; modelId: string }
+    CardSnapshot & { mode: EmbedderMode; modelId: string; automatic: boolean }
   >();
   private activeEmbedJob: {
     id: string;
@@ -184,6 +185,7 @@ export class MemoryService {
       prevStored.localOnnx.hfBaseUrl !== nextStored.localOnnx.hfBaseUrl ||
       !isDeepStrictEqual(prevStored.openaiCompatible, nextStored.openaiCompatible);
     if (engineChanged) {
+      this.autoIndexSuspended = false;
       this.pendingLocal.clear();
       this.queuedBackfillEntries.clear();
       const active = this.activeEmbedJob;
@@ -306,18 +308,20 @@ export class MemoryService {
     if (!this.pendingLocal.size) return;
     const cardIds = [...this.pendingLocal];
     this.pendingLocal.clear();
+    if (this.autoIndexSuspended) return;
     try {
       const status = this.embedder.getStatusSync();
-      if (status.mode === "local-onnx" && status.ready && status.activeModelId) {
+      if (status.ready && status.activeModelId) {
         this.startEmbeddingJob("backfill", {
           cardIds,
-          expectedMode: "local-onnx",
+          automatic: true,
+          expectedMode: status.mode,
           expectedModelId: status.activeModelId,
         });
       }
     } catch {
       // The write is already committed. Leave the cards pending for manual backfill.
-      console.warn("[memory] Could not schedule local embedding backfill");
+      console.warn("[memory] Could not schedule automatic embedding backfill");
     }
   }
 
@@ -325,6 +329,7 @@ export class MemoryService {
     mode: "backfill" | "rebuild",
     options?: {
       cardIds?: readonly string[];
+      automatic?: boolean;
       expectedSnapshots?: ReadonlyMap<string, CardSnapshot>;
       expectedMode?: EmbedderMode;
       expectedModelId?: string | null;
@@ -348,37 +353,8 @@ export class MemoryService {
     }
 
     if (!options?.cardIds) this.pendingLocal.clear();
-    let snapshots = options?.expectedSnapshots;
-    if (mode === "backfill" && options?.cardIds) {
-      if (!snapshots) {
-        const current = new Map<string, CardSnapshot>();
-        for (const id of options.cardIds) {
-          const card = this.store.getCard(id);
-          if (card?.status === "active")
-            current.set(id, { version: card.version, contentHash: cardContentHash(card) });
-        }
-        snapshots = current;
-      }
-      if (
-        this.activeEmbedJob?.mode === status.mode &&
-        this.activeEmbedJob.modelId === activeModelId
-      ) {
-        const running = this.store.getJob(this.activeEmbedJob.id);
-        if (running?.status === "running") {
-          for (const [id, snapshot] of snapshots) {
-            this.queuedBackfillEntries.set(id, {
-              ...snapshot,
-              mode: status.mode,
-              modelId: activeModelId,
-            });
-          }
-          return running;
-        }
-      }
-    }
-
-    this.queuedBackfillEntries.clear();
-    this.activeEmbedJob?.finalizeCancel();
+    const snapshots = options?.expectedSnapshots;
+    const automatic = options?.automatic ?? false;
 
     // One row per card. Replace it only after the new batch is validated;
     // all readers already join on the selected model ID.
@@ -395,7 +371,32 @@ export class MemoryService {
         return mode === "rebuild" || c.existingHash !== c.hash;
       });
 
-    if (!workItems.length && options?.cardIds && status.mode === "local-onnx") return null;
+    if (mode === "backfill" && options?.cardIds) {
+      if (!workItems.length) return null;
+      if (
+        this.activeEmbedJob?.mode === status.mode &&
+        this.activeEmbedJob.modelId === activeModelId
+      ) {
+        const running = this.store.getJob(this.activeEmbedJob.id);
+        if (running?.status === "running") {
+          for (const { id, version, hash } of workItems) {
+            const previous = this.queuedBackfillEntries.get(id);
+            this.queuedBackfillEntries.set(id, {
+              version,
+              contentHash: hash,
+              mode: status.mode,
+              modelId: activeModelId,
+              automatic:
+                automatic && !(previous?.version === version && previous.automatic === false),
+            });
+          }
+          return running;
+        }
+      }
+    }
+
+    this.queuedBackfillEntries.clear();
+    this.activeEmbedJob?.finalizeCancel();
     const job = this.store.createJob(
       mode === "rebuild" ? "embed_rebuild" : "embed_backfill",
       workItems.length,
@@ -407,7 +408,13 @@ export class MemoryService {
     let failed = 0;
     let finalized = false;
     let failure: string | null = null;
+    let nonRetryableFailure = false;
+    let receivedVectors = false;
     const report = (status: "running" | "completed" | "cancelled" | "failed") => {
+      // A request rejection leaves cards pending without making every edit retry it.
+      if (automatic && status === "failed" && nonRetryableFailure) this.autoIndexSuspended = true;
+      if (!automatic && mode === "backfill" && status === "completed" && receivedVectors)
+        this.autoIndexSuspended = false;
       const updated = this.store.updateJob(job.id, {
         status,
         processed,
@@ -429,7 +436,6 @@ export class MemoryService {
       abort.abort();
       return report("cancelled");
     };
-    let receivedVectors = false;
     const runBatch = async (chunk: typeof workItems): Promise<number | undefined> => {
       if (finalized) return;
       if (this.embedder.getActiveModelId() !== activeModelId) {
@@ -463,6 +469,7 @@ export class MemoryService {
         failure = rejection?.error ?? this.embedder.getFallbackReason();
         const code = rejection?.status;
         if (code !== 400 && code !== 413 && code !== 422) {
+          nonRetryableFailure ||= code === 401 || code === 403 || code === 404;
           failed += batch.length;
           report("failed");
           return;
@@ -488,6 +495,7 @@ export class MemoryService {
           }
           return;
         }
+        nonRetryableFailure ||= code === 400 || code === 422;
         failed++;
       } else {
         receivedVectors = true;
@@ -522,15 +530,18 @@ export class MemoryService {
           if (this.queuedBackfillEntries.size > 0) {
             const target = this.embedder.getStatusSync();
             const expectedSnapshots = new Map<string, CardSnapshot>();
+            let automatic = true;
             for (const [id, entry] of this.queuedBackfillEntries) {
-              if (entry.mode === target.mode && entry.modelId === target.activeModelId)
-                expectedSnapshots.set(id, entry);
+              if (entry.mode !== target.mode || entry.modelId !== target.activeModelId) continue;
+              expectedSnapshots.set(id, entry);
+              automatic &&= entry.automatic;
             }
             this.queuedBackfillEntries.clear();
             if (expectedSnapshots.size) {
               this.startEmbeddingJob("backfill", {
                 cardIds: [...expectedSnapshots.keys()],
                 expectedSnapshots,
+                automatic,
               });
             }
           }

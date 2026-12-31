@@ -7,6 +7,7 @@ import type {
   ImportDryRunResponse,
   ImportFormat,
   MemoryJobSummary,
+  MemoryStats,
   MemoryTrack,
 } from "../../../shared/memory";
 import { Icon } from "../ui/Icon";
@@ -34,6 +35,7 @@ export interface ImportTabProps {
   settings: MemorySettings | null;
   embedder: EmbedderRuntimeStatus | null;
   embeddingJob: MemoryJobSummary | null;
+  stats: MemoryStats | null;
   onCommitted: () => void;
   onEmbeddingJob: (job: MemoryJobSummary) => void;
   ready: boolean;
@@ -43,6 +45,7 @@ export function ImportTab({
   settings,
   embedder,
   embeddingJob,
+  stats,
   onCommitted,
   onEmbeddingJob,
   ready,
@@ -420,7 +423,14 @@ export function ImportTab({
           )}
         </section>
       )}
-      <ChannelBSection onCompleted={onCommitted} ready={ready} settings={settings?.channelB} />
+      <ChannelBSection
+        onCompleted={onCommitted}
+        ready={ready}
+        settings={settings?.channelB}
+        embeddingJob={embeddingJob}
+        activeModelId={embedder?.mode !== "fts-only" ? embedder?.activeModelId : null}
+        stats={stats}
+      />
     </div>
   );
 }

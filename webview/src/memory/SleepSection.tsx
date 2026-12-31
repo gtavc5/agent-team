@@ -1,14 +1,18 @@
-import { useState } from "react";
+import { useLayoutEffect, useState } from "react";
 import { ConfirmDialog } from "../workspace/ConfirmDialog";
 import {
   JobProgress,
   MemoryFold,
+  isJobActive,
   savedTarget,
   sameTarget,
   targetLabel,
   useMemoryJob,
 } from "./jobs";
 import type {
+  EmbedderRuntimeStatus,
+  MemoryJobSummary,
+  MemoryStats,
   MemoryTarget,
   MemorySleepSettings,
   SleepRunSummary,
@@ -257,13 +261,43 @@ function Conflict({ proposal }: { proposal: SleepConflictProposal }) {
 export function SleepSection({
   ready = true,
   settings: providerSettings,
+  stats = null,
+  embedder = null,
+  embeddingJob = null,
+  checkingCoverage = false,
+  cardRevision = 0,
+  canIndex = false,
+  onIndex,
 }: {
   ready?: boolean;
   settings?: MemorySleepSettings;
+  stats?: MemoryStats | null;
+  embedder?: EmbedderRuntimeStatus | null;
+  embeddingJob?: MemoryJobSummary | null;
+  checkingCoverage?: boolean;
+  cardRevision?: number;
+  canIndex?: boolean;
+  onIndex?: () => void;
 }) {
   const { status, active, busy, error, perform, command, refresh, previewLocally, cancelPreview } =
     useMemoryJob("sleep", fetchSleepStatus, ready, providerSettings);
-  const [preview, setPreview] = useState<SleepRunSummary>();
+  const [preview, setPreview] = useState<{
+    run: SleepRunSummary;
+    modelId: string | null | undefined;
+    embedded: number | undefined;
+    cardRevision: number;
+    stale?: boolean;
+  }>();
+  const previewStale =
+    !!preview &&
+    (!!preview.stale ||
+      preview.modelId !== stats?.activeModelId ||
+      preview.embedded !== stats?.embeddedForActiveModel ||
+      (!!preview.modelId && preview.cardRevision !== cardRevision));
+  // Card changes can replace vectors without changing the count. A stale preview stays stale.
+  useLayoutEffect(() => {
+    if (preview && previewStale && !preview.stale) setPreview({ ...preview, stale: true });
+  }, [preview, previewStale]);
   const [threshold, setThreshold] = useState<string>();
   const [size, setSize] = useState<string>();
   const [confirmation, setConfirmation] = useState<{
@@ -296,16 +330,54 @@ export function SleepSection({
   const disabled = busy || !!active || !ready;
   const currentPreview =
     preview &&
-    preview.settingsId === status.settingsId &&
-    (!preview.target || sameTarget(preview.target, expectedTarget))
-      ? preview
+    preview.run.settingsId === status.settingsId &&
+    (!preview.run.target || sameTarget(preview.run.target, expectedTarget))
+      ? preview.run
       : undefined;
-  function applyPlan(run: SleepRunSummary) {
-    if (!run.planId || !run.dryRun) return null;
+  const activeModelId = embedder?.mode !== "fts-only" ? embedder?.activeModelId : null;
+  const coverage = activeModelId && stats?.activeModelId === activeModelId ? stats : null;
+  const indexing =
+    !!embeddingJob && embeddingJob.detail.modelId === activeModelId && isJobActive(embeddingJob);
+  const unindexed = currentPreview?.unindexedBehaviors ?? 0;
+  const paidDraftBlocked = previewStale
+    ? "Vector coverage changed. Run a fresh local preview."
+    : checkingCoverage && currentPreview
+      ? "Checking vector coverage…"
+      : unindexed > 0
+        ? `${unindexed.toLocaleString()} unindexed Behavior ${unindexed === 1 ? "card" : "cards"}. Index them, then preview again.`
+        : currentPreview?.clustersFound === 0
+          ? `No Behavior clusters at ${cosineThreshold}.`
+          : undefined;
+  const nearMiss = new Map(
+    currentPreview?.nearMiss
+      ?.filter(({ pairs }) => pairs > 0)
+      .map(({ threshold, pairs }) => [threshold, pairs]),
+  );
+  function applyPlan(run: SleepRunSummary, stale = false) {
+    if (!run.dryRun) return null;
+    if (!run.planId) {
+      if (run.status !== "completed" || run.error || stale) return null;
+      const hasChanges =
+        run.factsSuperseded ||
+        run.behaviorCardsCreated ||
+        run.behaviorCardsArchived ||
+        run.conflictsQueued ||
+        run.factDiffs.length ||
+        run.behaviorMerges.length ||
+        run.behaviorRedundancies?.length ||
+        run.conflictProposals?.length;
+      return (
+        <span className="mem-muted">
+          {hasChanges ? "Plan no longer available" : "No changes to apply"}
+        </span>
+      );
+    }
     return (
       <PanelButton
         icon="check"
-        disabled={disabled || dirty || !!(run.target && !sameTarget(run.target, expectedTarget))}
+        disabled={
+          disabled || dirty || stale || !!(run.target && !sameTarget(run.target, expectedTarget))
+        }
         onClick={() =>
           command(async () => {
             const result = await startSleepRun({ planId: run.planId, expectedTarget });
@@ -435,6 +507,20 @@ export function SleepSection({
         )}
       </div>
       {error && <ErrorBanner message={error} actionLabel="Refresh" onAction={refresh} />}
+      {coverage && (
+        <div className="mem-detail-actions mem-footnote tnum">
+          <span>
+            Vectors {coverage.embeddedForActiveModel.toLocaleString()}/
+            {coverage.activeCards.toLocaleString()}
+            {` · ${coverage.pendingEmbeddings.toLocaleString()} pending`}
+          </span>
+          {coverage.pendingEmbeddings > 0 && onIndex && (
+            <PanelButton disabled={!canIndex || indexing} onClick={onIndex}>
+              {indexing ? "Indexing…" : "Index now"}
+            </PanelButton>
+          )}
+        </div>
+      )}
       <div className="mem-detail-actions">
         {cancelPreview ? (
           <PanelButton icon="stop" onClick={cancelPreview}>
@@ -443,10 +529,17 @@ export function SleepSection({
         ) : (
           <PanelButton
             icon="eye"
-            disabled={disabled || dirty}
+            disabled={disabled || dirty || checkingCoverage}
             onClick={() => {
               setPreview(undefined);
-              previewLocally((signal) => dryRunSleep({ expectedTarget }, signal), setPreview);
+              const modelId = stats?.activeModelId;
+              const embedded = stats?.embeddedForActiveModel;
+              previewLocally(
+                (signal) => dryRunSleep({ expectedTarget }, signal),
+                (run) => {
+                  setPreview({ run, modelId, embedded, cardRevision });
+                },
+              );
             }}
           >
             Local preview
@@ -463,7 +556,7 @@ export function SleepSection({
         ) : remote ? (
           <PanelButton
             icon="play"
-            disabled={disabled || !currentPreview || dirty}
+            disabled={disabled || !currentPreview || dirty || !!paidDraftBlocked}
             onClick={() => setConfirmation({ kind: "draft", target: expectedTarget })}
           >
             Generate paid draft
@@ -492,7 +585,9 @@ export function SleepSection({
             !sameTarget(confirmation.target, expectedTarget) ||
             (confirmation.kind === "draft" && (!currentPreview || dirty))
               ? "Status changed. Cancel and check the saved synthesizer again."
-              : undefined
+              : confirmation.kind === "draft"
+                ? paidDraftBlocked
+                : undefined
           }
           title={
             confirmation.kind === "draft"
@@ -529,7 +624,21 @@ export function SleepSection({
           </span>
           <Counts run={currentPreview} />
           {currentPreview.error && <ErrorBanner message={currentPreview.error} />}
-          {applyPlan(currentPreview)}
+          {(remote || previewStale) && paidDraftBlocked && (
+            <span className="mem-muted" role="status">
+              {paidDraftBlocked}
+            </span>
+          )}
+          {remote && !previewStale && currentPreview.clustersFound === 0 && nearMiss.size > 0 && (
+            <span className="mem-muted tnum">
+              Similar pairs at lower thresholds:{" "}
+              {[...nearMiss]
+                .map(([threshold, pairs]) => `${pairs.toLocaleString()} at ${threshold}`)
+                .join(" · ")}
+              .
+            </span>
+          )}
+          {!remote && applyPlan(currentPreview, previewStale)}
           <MemoryFold label="Compare sources and changes">
             <Diffs run={currentPreview} />
           </MemoryFold>
@@ -607,7 +716,9 @@ export function SleepSection({
                   />
                 )}
               </div>
-              {run.dryRun && <strong>Review draft · not applied</strong>}
+              {run.dryRun && (
+                <strong>{run.planId ? "Review draft · not applied" : "Review draft"}</strong>
+              )}
               {run.target && <span className="mem-muted">{targetLabel(run.target)}</span>}
               <Counts run={run} />
               {applyPlan(run)}

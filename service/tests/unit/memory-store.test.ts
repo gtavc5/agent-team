@@ -764,6 +764,39 @@ describe("state/memory.db, retrieval, Channel A import & dual-mode Embedder", ()
     expect(await search()).toEqual([other.id]);
   });
 
+  it("does not create a scoped backfill job for already indexed, archived or deleted cards", async () => {
+    let requests = 0;
+    const server = http.createServer((_req, res) => {
+      requests++;
+      res.end(JSON.stringify({ data: [{ embedding: [1] }] }));
+    });
+    const port = await listenOnLoopback(server);
+    onTestFinished(() => closeLoopback(server));
+    const svc = new MemoryService(testDirectory("mem-empty-backfill-"));
+    onTestFinished(() => svc.close());
+    await svc.updateSettings({
+      embedderMode: "openai-compatible",
+      openaiCompatible: { baseUrl: `http://127.0.0.1:${port}/v1`, model: "test" },
+    });
+    const indexed = svc.createCard({ track: "fact", content: "Indexed" });
+    const archived = svc.createCard({ track: "fact", content: "Archived" });
+    const deleted = svc.createCard({ track: "fact", content: "Deleted" });
+    svc.deleteCard(archived.id);
+    svc.deleteCard(deleted.id, true);
+    svc.startEmbeddingJob("rebuild");
+    await svc.waitForActiveEmbedJob();
+    expect(svc.getCardDetail(indexed.id)?.hasActiveEmbedding).toBe(true);
+    const jobs = svc.listJobs();
+    expect(jobs).toMatchObject([
+      { kind: "embed_rebuild", status: "completed", processed: 1, total: 1 },
+    ]);
+    expect(
+      svc.startEmbeddingJob("backfill", { cardIds: [indexed.id, archived.id, deleted.id] }),
+    ).toBeNull();
+    expect(svc.listJobs()).toEqual(jobs);
+    expect(requests).toBe(1);
+  });
+
   it("repairs only matching archive guesses on opt-in reimport and keeps explicit scopes", async () => {
     const dir = testDirectory("memory-project-guess-");
     const before = new MemoryService(dir);
@@ -1244,6 +1277,7 @@ it("filters on inferred categories, normalizes epoch units and separates keyless
 it("recognizes unchanged native exports without granting write authority to ID-only imports", async () => {
   const svc = new MemoryService(testDirectory("memory-export-native-"));
   onTestFinished(() => svc.close());
+  await svc.updateSettings({ embedderMode: "fts-only" });
   const manual = svc.createCard({ track: "fact", content: "manual", alwaysOnCore: true });
   svc.store.commitExtraction(
     {

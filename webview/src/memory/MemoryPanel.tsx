@@ -9,11 +9,13 @@ import type { AgentInfo } from "../domain/client";
 import { useServerClient } from "../state/serverContext";
 import { Icon } from "../ui/Icon";
 import { SegmentedControl } from "../ui/SegmentedControl";
+import { ConfirmDialog } from "../workspace/ConfirmDialog";
 import {
   fetchMemoryJobs,
   fetchMemorySettings,
   fetchMemoryStats,
   fetchSessionTokenSummary,
+  triggerRebuildEmbeddings,
 } from "./api";
 import { CardsTab } from "./CardsTab";
 import { ImportTab } from "./ImportTab";
@@ -143,7 +145,12 @@ export function MemoryPanel({
   const [summaryError, setSummaryError] = useState<string | null>(null);
   const [summaryLoading, setSummaryLoading] = useState(true);
   const [retry, setRetry] = useState(0);
-  const [stats, setStats] = useState<MemoryStats | null>(null);
+  const [statsSnapshot, setStatsSnapshot] = useState<{
+    stats: MemoryStats;
+    version: number;
+    token: number;
+  }>();
+  const stats = statsSnapshot?.stats ?? null;
   const [statsLoading, setStatsLoading] = useState(true);
   const [statsError, setStatsError] = useState<string | null>(null);
   const [snapshot, setSnapshot] = useState<Awaited<ReturnType<typeof fetchMemorySettings>> | null>(
@@ -167,12 +174,80 @@ export function MemoryPanel({
   const [libraryError, setLibraryError] = useState<string | null>(null);
   const [libraryLoading, setLibraryLoading] = useState(true);
   const [refreshVersion, setRefreshVersion] = useState(0);
+  const [cardRevision, setCardRevision] = useState(0);
+  useLayoutEffect(() => {
+    // Reconnect reloads coverage counts, not the card changes missed while disconnected.
+    if (!connected) setCardRevision((revision) => revision + 1);
+  }, [connected]);
+  const currentStats =
+    statsSnapshot?.version === refreshVersion && statsSnapshot.token === refreshToken
+      ? stats
+      : null;
+  // Keep the visible counts during refresh, but don't use them to confirm new indexing.
+  const checkingCoverage =
+    !!embedder?.activeModelId &&
+    embedder.mode !== "fts-only" &&
+    currentStats?.activeModelId !== embedder.activeModelId;
   const refreshCards = () => setRefreshVersion((version) => version + 1);
   const embeddingEpoch = useRef(0);
   function receiveEmbeddingJob(job: MemoryJobSummary) {
     embeddingEpoch.current++;
     setEmbedding((prev) => reconcileEmbeddingJob(prev, job));
     if (!isJobActive(job)) refreshCards();
+  }
+  const [indexBusy, setIndexBusy] = useState(false);
+  const [indexError, setIndexError] = useState<string>();
+  const [indexConfirmation, setIndexConfirmation] = useState<{
+    operation: "backfill" | "rebuild";
+    modelId: string;
+    count: number;
+  }>();
+  const indexTarget =
+    settings?.embedderMode === "openai-compatible"
+      ? `Remote endpoint (${settings?.openaiCompatible.model || "unconfigured"} · ${settings?.openaiCompatible.baseUrl || "no URL"})`
+      : settings?.embedderMode === "local-onnx"
+        ? `Local ONNX (${settings?.localOnnx.modelId})`
+        : "Offline text search only";
+  const canIndex = !!(
+    ready &&
+    !libraryLoading &&
+    stats &&
+    !checkingCoverage &&
+    !indexBusy &&
+    embedder?.activeModelId &&
+    embedder.ready &&
+    embedder.mode !== "fts-only" &&
+    settings?.embedderMode === embedder.mode &&
+    snapshot?.embedder.activeModelId === embedder.activeModelId &&
+    !(embedding && isJobActive(embedding))
+  );
+  function indexCount(operation: "backfill" | "rebuild") {
+    return (operation === "backfill" ? stats?.pendingEmbeddings : stats?.activeCards) ?? 0;
+  }
+  async function startIndex(operation: "backfill" | "rebuild") {
+    if (!canIndex || !embedder) return;
+    setIndexBusy(true);
+    setIndexError(undefined);
+    try {
+      const { job } = await triggerRebuildEmbeddings(operation, {
+        expectedMode: embedder.mode,
+        expectedModelId: embedder.activeModelId,
+      });
+      if (job) receiveEmbeddingJob(job);
+    } catch (err) {
+      setIndexError(err instanceof Error ? err.message : "Could not start embedding job.");
+    } finally {
+      setIndexBusy(false);
+    }
+  }
+  function requestIndex(operation: "backfill" | "rebuild") {
+    if (!canIndex || !embedder?.activeModelId) return;
+    if (embedder.mode !== "openai-compatible") return void startIndex(operation);
+    setIndexConfirmation({
+      operation,
+      modelId: embedder.activeModelId,
+      count: indexCount(operation),
+    });
   }
   const loading = summaryLoading || (ready && (libraryLoading || statsLoading));
 
@@ -244,6 +319,7 @@ export function MemoryPanel({
         }
       } else if (event.kind === "cards_changed") {
         refreshCards();
+        if (event.reason !== "settings") setCardRevision((revision) => revision + 1);
         if (/settings|extract/.test(event.reason)) void loadSettings();
       }
     });
@@ -274,7 +350,7 @@ export function MemoryPanel({
     void fetchMemoryStats(signal)
       .then((result) => {
         if (signal.aborted) return;
-        setStats(result);
+        setStatsSnapshot({ stats: result, version: refreshVersion, token: refreshToken });
         setStatsError(null);
       })
       .catch((error: Error) => {
@@ -336,6 +412,27 @@ export function MemoryPanel({
             />
             {statsError && <ErrorBanner message={statsError} />}
             {libraryError && <ErrorBanner message={libraryError} />}
+            {indexError && (activeTab === "sandbox" || activeTab === "settings") && (
+              <ErrorBanner message={indexError} />
+            )}
+            {indexConfirmation && (
+              <ConfirmDialog
+                title="Send cards for indexing?"
+                danger
+                disabledReason={
+                  !canIndex ||
+                  embedder?.mode !== "openai-compatible" ||
+                  embedder.activeModelId !== indexConfirmation.modelId ||
+                  indexCount(indexConfirmation.operation) !== indexConfirmation.count
+                    ? "Index or target changed. Cancel and check the saved target again."
+                    : undefined
+                }
+                body={`${indexTarget}. Send ${indexConfirmation.operation === "backfill" ? `${indexConfirmation.count} missing or outdated` : `all ${indexConfirmation.count}`} active cards. Provider charges may apply.`}
+                confirmLabel="Send cards"
+                onClose={() => setIndexConfirmation(undefined)}
+                onConfirm={() => void startIndex(indexConfirmation.operation)}
+              />
+            )}
             {activeTab === "cards" && (
               <CardsTab
                 refreshVersion={ready ? refreshVersion + refreshToken : null}
@@ -347,6 +444,7 @@ export function MemoryPanel({
                 settings={settings}
                 embedder={embedder}
                 embeddingJob={embedding}
+                stats={currentStats}
                 onCommitted={refreshCards}
                 onEmbeddingJob={receiveEmbeddingJob}
                 ready={ready}
@@ -356,7 +454,17 @@ export function MemoryPanel({
               <BrowserNote role="status">Loading memory settings…</BrowserNote>
             )}
             <ToolTab active={activeTab === "sandbox"}>
-              <SandboxTab settings={settings} ready={ready} />
+              <SandboxTab
+                settings={settings}
+                ready={ready}
+                stats={stats}
+                embedder={embedder}
+                embeddingJob={embedding}
+                checkingCoverage={checkingCoverage}
+                cardRevision={cardRevision}
+                canIndex={canIndex}
+                onIndex={() => requestIndex("backfill")}
+              />
             </ToolTab>
             <ToolTab active={activeTab === "settings"}>
               {snapshot && (
@@ -387,6 +495,10 @@ export function MemoryPanel({
                   onEmbedderChanged={updateEmbedder}
                   ready={ready && !libraryLoading}
                   onEmbeddingJob={receiveEmbeddingJob}
+                  canIndex={canIndex}
+                  indexBusy={indexBusy}
+                  indexTarget={indexTarget}
+                  onIndex={requestIndex}
                 />
               )}
             </ToolTab>

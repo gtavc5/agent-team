@@ -478,7 +478,9 @@ it("uses the configured loopback distiller on demand and links multiple cards to
   };
   await manager.dryRun(req);
   expect(requests).toHaveLength(0);
-  expect(JSON.stringify(manager.getStatus())).not.toContain("fixture-key");
+  const { settings, ...status } = manager.getStatus();
+  expect(settings.distiller.apiKey).toBe("fixture-key");
+  expect(JSON.stringify(status)).not.toContain("fixture-key");
   expect(await manager.waitForJob(manager.startRun(req).id)).toMatchObject({
     status: "completed",
     processed: 1,
@@ -1105,7 +1107,7 @@ it("quarantines a malformed response without watermarking it, retries a 503, and
   });
   const req = users(preference, fact);
   expect(await manager.waitForJob(manager.startRun(req).id)).toMatchObject({
-    status: "failed",
+    status: "completed",
     processed: 2,
     failed: 1,
     detail: { cardsCreated: 1, warnings: ["Invalid memory provider JSON"] },
@@ -1118,6 +1120,89 @@ it("quarantines a malformed response without watermarking it, retries a 503, and
   expect(failed?.error).toContain("400");
   expect(calls).toBe(4);
   expect(JSON.stringify(manager.getStatus())).not.toContain("raw private");
+});
+
+it("filters credential sources and completes with retryable provider validation failures", async () => {
+  const { manager, baseDir, store } = setup();
+  const sourceBlock = "The deployment login below:\n\noperator-mask\npassword-mask";
+  const cardBlock =
+    "Use these credentials:\n\nThe first line selects the account.\n\noperator-mask\npassword-mask";
+  const keyProse = "Recovery secret: YubiKey kept offline.";
+  const card = {
+    track: "behavior",
+    category: "environment_infra",
+    title: "Recovery hardware",
+    content: keyProse,
+    scopeCondition: null,
+    durability: "stable",
+    asOf: "",
+  };
+  const requests: string[][] = [];
+  const server = createServer((req, res) => {
+    let body = "";
+    req.setEncoding("utf8").on("data", (chunk: string) => (body += chunk));
+    req.on("end", () => {
+      const { messages } = JSON.parse(body) as { messages: { content: string }[] };
+      const texts = (JSON.parse(messages[1].content) as { text: string }[]).map(({ text }) => text);
+      requests.push(texts);
+      const draft =
+        texts.at(-1) === fact
+          ? { ...card, content: cardBlock, scopeCondition: "", asOf: null }
+          : texts.at(-1) === preference
+            ? { ...card, category: "project_architecture", scopeCondition: "", asOf: null }
+            : card;
+      // Provider-shaped fixture with masked values, not a recorded response.
+      const content = JSON.stringify({ operations: [{ operation: "add", card: draft }] });
+      res.end(
+        JSON.stringify({
+          object: "chat.completion",
+          choices: [{ index: 0, message: { role: "assistant", content }, finish_reason: "stop" }],
+        }),
+      );
+    });
+  });
+  const port = await listenOnLoopback(server);
+  onTestFinished(() => closeLoopback(server));
+  saveMemorySettings(baseDir, {
+    channelB: {
+      distiller: { mode: "openai-compatible", baseUrl: `http://127.0.0.1:${port}`, model: "test" },
+    },
+  });
+  const req = users(sourceBlock, fact, preference, keyProse);
+  expect(await manager.dryRun(req)).toMatchObject({
+    newChunks: 3,
+    filteredReasons: { credential: 1 },
+  });
+  const job = await manager.waitForJob(manager.startRun(req).id);
+  expect(requests.map((texts) => texts.at(-1))).toEqual([fact, preference, keyProse]);
+  expect(requests.flat()).not.toContain(sourceBlock);
+  expect(job).toMatchObject({
+    status: "completed",
+    error: null,
+    processed: 3,
+    failed: 2,
+    detail: {
+      cardsCreated: 1,
+      failureCounts: {
+        "Extraction returned invalid memory operations (operations.card.content: blocked text pattern).": 1,
+        "Extraction returned invalid memory operations (invalid operations.card.category).": 1,
+      },
+    },
+  });
+  expect(JSON.stringify(job)).not.toContain("password-mask");
+  expect(store.listCards().cards).toMatchObject([
+    {
+      track: "fact",
+      category: "environment_infra",
+      content: keyProse,
+      scopeCondition: "",
+      asOf: null,
+    },
+  ]);
+  const retry = await manager.dryRun(req);
+  expect(
+    retry.sample.filter((sample) => !sample.duplicate).map((sample) => sample.previewText),
+  ).toEqual([fact, preference]);
 });
 
 it("stops the batch when the provider still cannot accept work after bounded retries", async () => {
