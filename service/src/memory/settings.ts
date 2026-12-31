@@ -107,7 +107,7 @@ const settingsSchema = z
   })
   .partial();
 
-function endpoint(value: string): string {
+function parseEndpoint(value: string): string | null {
   const baseUrl = value.trim().replace(/\/+$/, "");
   if (!baseUrl) return "";
   const url = URL.parse(baseUrl);
@@ -117,9 +117,15 @@ function endpoint(value: string): string {
     url.username ||
     url.password ||
     /[?#]/.test(baseUrl)
-  ) {
+  )
+    return null;
+  return baseUrl;
+}
+
+function endpoint(value: string): string {
+  const baseUrl = parseEndpoint(value);
+  if (baseUrl === null)
     throw new RangeError("Use an HTTP(S) base URL without credentials, query or fragment.");
-  }
   return baseUrl;
 }
 
@@ -186,6 +192,27 @@ function modelSettings(
   return { ...next, model, connection: kind };
 }
 
+function environmentExtract(url: string, model: string): StoredMemorySettings["extract"] {
+  // Keep the opt-in visible for an explicit opt-out, but never carry an invalid
+  // URL or its credential binding into a replacement destination.
+  const baseUrl = parseEndpoint(url) ?? "";
+  return {
+    source: "environment",
+    connection: "custom",
+    mode: "openai-compatible",
+    model,
+    baseUrl,
+    apiKey: "",
+    apiKeyEnv: baseUrl ? "YAAT_MEMORY_EXTRACT_API_KEY" : "",
+  };
+}
+
+function extractError(extract: StoredMemorySettings["extract"]) {
+  return extract.source === "environment" && !extract.baseUrl
+    ? "Invalid YAAT_MEMORY_EXTRACT_BASE_URL. Use an HTTP(S) URL without credentials, query or fragment."
+    : null;
+}
+
 function merge(patch: MemorySettingsPatch, current?: StoredMemorySettings): StoredMemorySettings {
   const shared = connection(current?.shared ?? blank, patch.shared);
   const local = patch.localOnnx;
@@ -200,16 +227,7 @@ function merge(patch: MemorySettingsPatch, current?: StoredMemorySettings): Stor
   const envModel = process.env.YAAT_MEMORY_EXTRACT_MODEL?.trim();
   const extract: StoredMemorySettings["extract"] =
     !explicitExtract && envUrl && envModel
-      ? {
-          ...role(undefined, {
-            connection: "custom",
-            mode: "openai-compatible",
-            baseUrl: envUrl,
-            model: envModel,
-            apiKeyEnv: "YAAT_MEMORY_EXTRACT_API_KEY",
-          }),
-          source: "environment",
-        }
+      ? environmentExtract(envUrl, envModel)
       : {
           ...role(
             // A model-only edit keeps the displayed environment target and the
@@ -313,7 +331,7 @@ export function toPublicMemorySettings(stored: StoredMemorySettings): MemorySett
       ...publicModel(extract),
       mode: extract.mode,
       source: extract.source === "environment" ? "environment" : "settings",
-      lastError: null,
+      lastError: extractError(extract),
       lastErrorAt: null,
     },
   };
@@ -333,6 +351,8 @@ export function resolveChannelBDistillerApiKey(stored: StoredMemorySettings): st
 
 export function resolveExtractTarget(baseDir: string): MemoryTarget & { apiKey: string | null } {
   const { extract } = loadStoredMemorySettings(baseDir);
+  const error = extractError(extract);
+  if (error) throw new RangeError(error);
   return {
     mode: extract.mode,
     baseUrl: extract.baseUrl,

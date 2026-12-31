@@ -1220,7 +1220,7 @@ it("recognizes unchanged native exports without granting write authority to ID-o
   expect(svc.exportCardsJsonl({ status: "active" })).toBe(content);
 });
 
-it("keeps running indexing visible on reconnect even after newer imports fill job history", async () => {
+it("keeps running indexing visible on reconnect even after newer imports fill job history", () => {
   const svc = new MemoryService(testDirectory("memory-job-history-"));
   onTestFinished(() => svc.close());
   const active = svc.store.createJob("embed_backfill", 100);
@@ -1326,6 +1326,74 @@ it("keeps one private shared credential, independent role opt-ins and destinatio
   });
   saveMemorySettings(dir, { extract: { connection: "custom" } });
   expect(resolveExtractTarget(dir)).toMatchObject({ apiKey: null, baseUrl: "" });
+});
+
+it("isolates an invalid Extract environment URL and lets settings opt out", async () => {
+  vi.stubEnv("YAAT_MEMORY_EXTRACT_BASE_URL", "https://user:secret@extract.invalid/v1?key=secret");
+  vi.stubEnv("YAAT_MEMORY_EXTRACT_MODEL", "classifier");
+  vi.stubEnv("YAAT_MEMORY_EXTRACT_API_KEY", "env-secret");
+  onTestFinished(() => {
+    vi.unstubAllEnvs();
+  });
+  const dir = testDirectory("memory-invalid-extract-");
+  const svc = new MemoryService(dir);
+  onTestFinished(() => svc.close());
+  const { extract } = svc.getSettings().settings;
+  expect(extract).toMatchObject({
+    source: "environment",
+    mode: "openai-compatible",
+    baseUrl: "",
+  });
+  expect(extract.lastError).toContain("YAAT_MEMORY_EXTRACT_BASE_URL");
+  svc.capture({
+    workspaceId: "chat",
+    messageId: "msg",
+    text: "I prefer concise replies.",
+    timestamp: Date.now(),
+    timeZone: "UTC",
+  });
+  const { settings } = await svc.updateSettings({
+    shared: { baseUrl: "https://shared.invalid/v1" },
+    retrieval: { maxCards: 3 },
+  });
+  expect(svc.store.getWatermark("extract:chat")).toBeNull();
+  expect(settings.extract.lastError).toContain("YAAT_MEMORY_EXTRACT_BASE_URL");
+  expect(settings.retrieval.maxCards).toBe(3);
+  expect(JSON.stringify(settings)).not.toMatch(/secret|memory-settings\.json/);
+  expect(fs.readFileSync(yaatLayout(dir).memorySettingsFile, "utf8")).not.toContain("extract");
+  expect(() => resolveExtractTarget(dir)).toThrow(/YAAT_MEMORY_EXTRACT_BASE_URL/);
+  await svc.updateSettings({ extract: { mode: "offline" } });
+  expect(svc.getSettings().settings.extract).toMatchObject({
+    source: "settings",
+    mode: "offline",
+    lastError: null,
+  });
+});
+
+it("preserves Sleep deadlines across offline connection and clustering edits, but retimes online targets", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  onTestFinished(() => {
+    vi.useRealTimers();
+  });
+  const svc = new MemoryService(testDirectory("memory-schedule-"));
+  onTestFinished(() => svc.close());
+  const due = () => svc.sleep.getStatus().nextScheduledAt;
+  const cadence = 2 * 3_600_000;
+  await svc.updateSettings({ sleep: { enabled: true, cadenceHours: 2 } });
+  const first = Date.now() + cadence;
+  expect(due()).toBe(first);
+  vi.setSystemTime(Date.now() + 15_000);
+  await svc.updateSettings({ shared: { baseUrl: "https://one.invalid/v1" } });
+  expect(due()).toBe(first);
+  await svc.updateSettings({ sleep: { maxClusterSize: 7 } });
+  expect(due()).toBe(first);
+  await svc.updateSettings({ sleep: { synthesizer: { mode: "openai-compatible" } } });
+  expect(due()).toBeNull();
+  await svc.updateSettings({ sleep: { synthesizer: { model: "sleep" } } });
+  expect(due()).toBe(Date.now() + cadence);
+  vi.setSystemTime(Date.now() + 15_000);
+  await svc.updateSettings({ shared: { baseUrl: "https://two.invalid/v1" } });
+  expect(due()).toBe(Date.now() + cadence);
 });
 
 it("keeps the displayed Extract destination and opt-in on a model-only edit of the environment target", () => {

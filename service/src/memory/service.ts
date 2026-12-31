@@ -128,8 +128,10 @@ export class MemoryService {
 
   getSettings(): { settings: MemorySettings; embedder: EmbedderRuntimeStatus } {
     const settings = loadMemorySettings(this.baseDir, this.overrides);
-    settings.extract.lastError = this.extractor.lastError;
-    settings.extract.lastErrorAt = this.extractor.lastErrorAt;
+    if (settings.extract.mode === "openai-compatible" && !settings.extract.lastError) {
+      settings.extract.lastError = this.extractor.lastError;
+      settings.extract.lastErrorAt = this.extractor.lastErrorAt;
+    }
     return { settings, embedder: this.embedder.getStatusSync() };
   }
 
@@ -151,6 +153,19 @@ export class MemoryService {
     for (const key of Object.keys(patch.retrieval ?? {}) as (keyof MemoryRetrievalSettings)[])
       delete this.overrides[key];
     const nextStored = loadStoredMemorySettings(this.baseDir);
+    const previous = prevStored.sleep;
+    const next = nextStored.sleep;
+    // A new online target gets a full cadence before it can run, even if the
+    // previous deadline falls during embedder teardown.
+    if (
+      previous.enabled !== next.enabled ||
+      previous.cadenceHours !== next.cadenceHours ||
+      previous.synthesizer.mode !== next.synthesizer.mode ||
+      (next.synthesizer.mode === "openai-compatible" &&
+        (previous.synthesizer.baseUrl !== next.synthesizer.baseUrl ||
+          previous.synthesizer.model !== next.synthesizer.model))
+    )
+      this.sleep.refreshSchedule();
     const engineChanged =
       prevStored.embedderMode !== nextStored.embedderMode ||
       prevStored.localOnnx.modelId !== nextStored.localOnnx.modelId ||
@@ -163,7 +178,6 @@ export class MemoryService {
       await this.embedder.unload();
       await active?.promise.catch(() => undefined);
     }
-    if (!isDeepStrictEqual(prevStored.sleep, nextStored.sleep)) this.sleep.refreshSchedule();
     this.emit({ kind: "cards_changed", reason: "settings" });
     return this.getSettings();
   }
