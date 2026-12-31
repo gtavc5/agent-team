@@ -38,6 +38,13 @@ function Version({ label, title, content }: { label: string; title: string; cont
   );
 }
 function Counts({ run }: { run: SleepRunSummary }) {
+  if (run.processedClusters !== undefined)
+    return (
+      <p className="mem-muted">
+        Scanned {run.scannedFacts} Facts and {run.scannedBehaviors} Behaviors. Processed{" "}
+        {run.processedClusters} / {run.clustersFound} clusters. No changes applied.
+      </p>
+    );
   return (
     <div className="mem-sleep-counts">
       <Metric label="Candidate clusters" value={run.clustersFound} />
@@ -54,7 +61,11 @@ function Counts({ run }: { run: SleepRunSummary }) {
 function Diffs({ run }: { run: SleepRunSummary }) {
   const [page, setPage] = useState(0);
   const candidates = run.candidates ?? [];
-  const proposals = run.conflictProposals ?? [];
+  // In previews, protected Behavior changes belong beside the entire source
+  // cluster. History without candidate snapshots still lists them separately.
+  const proposals = (run.conflictProposals ?? []).filter(
+    (p) => !candidates.length || p.kind !== "behavior_merge",
+  );
   const groups = candidates.length || run.behaviorMerges.length;
   const total = run.factDiffs.length + groups + proposals.length;
   const current = Math.min(page, total - 1);
@@ -62,6 +73,11 @@ function Diffs({ run }: { run: SleepRunSummary }) {
   const index = current - run.factDiffs.length;
   const candidate = candidates[index];
   const proposal = proposals[index - groups];
+  const protectedChanges = candidate
+    ? (run.conflictProposals ?? []).filter((p) =>
+        candidate.sources.some((source) => p.relatedCardIds.includes(source.id)),
+      )
+    : [];
   const merges = candidate
     ? run.behaviorMerges.filter((m) =>
         candidate.sources.some((source) => m.sourceCardIds.includes(source.id)),
@@ -125,7 +141,19 @@ function Diffs({ run }: { run: SleepRunSummary }) {
                 {merge.scopeCondition && <p>{merge.scopeCondition}</p>}
               </div>
             ))}
-            {!merges.length && <p className="mem-muted">No automatic merge proposed.</p>}
+            {protectedChanges.map((change) => (
+              <div key={change.id}>
+                <Version
+                  label="Protected · Requires review"
+                  title={change.proposedTitle}
+                  content={change.proposedContent}
+                />
+                {change.proposedScopeCondition && <p>{change.proposedScopeCondition}</p>}
+              </div>
+            ))}
+            {!merges.length && !protectedChanges.length && (
+              <p className="mem-muted">No automatic merge proposed.</p>
+            )}
           </div>
         </div>
       )}
@@ -214,7 +242,9 @@ export function SleepSection({
     maxClusterSize !== settings.maxClusterSize;
   const disabled = busy || !!active || !ready;
   const currentPreview =
-    preview && (!preview.target || sameTarget(preview.target, expectedTarget))
+    preview &&
+    preview.settingsId === status.settingsId &&
+    (!preview.target || sameTarget(preview.target, expectedTarget))
       ? preview
       : undefined;
   function applyPlan(run: SleepRunSummary) {
@@ -222,7 +252,7 @@ export function SleepSection({
     return (
       <PanelButton
         icon="check"
-        disabled={disabled || !!(run.target && !sameTarget(run.target, expectedTarget))}
+        disabled={disabled || dirty || !!(run.target && !sameTarget(run.target, expectedTarget))}
         onClick={() =>
           command(async () => {
             const result = await startSleepRun({ planId: run.planId, expectedTarget });

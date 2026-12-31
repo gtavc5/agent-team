@@ -80,10 +80,9 @@ export async function requestMemoryDraft(
       { model: target.model, messages },
       deadline,
     );
-    if (!response.ok) {
-      const fatal = response.status !== 429 && response.status < 500;
-      throw new MemoryDraftError(`Memory provider HTTP ${response.status}`, fatal);
-    }
+    // Quarantine invalid individual drafts, not provider outages: switching to
+    // the next chunk would bypass Retry-After and restart the retry budget.
+    if (!response.ok) throw new MemoryDraftError(`Memory provider HTTP ${response.status}`, true);
     const result = (await response.json()) as { choices?: { message?: { content?: unknown } }[] };
     const content = result?.choices?.[0]?.message?.content;
     if (typeof content !== "string") throw new MemoryDraftError("Invalid memory provider response");
@@ -93,12 +92,8 @@ export async function requestMemoryDraft(
   } catch (error) {
     signal.throwIfAborted();
     if (error instanceof MemoryDraftError) throw error;
-    throw new MemoryDraftError(
-      deadline.aborted
-        ? "Memory provider timeout"
-        : error instanceof SyntaxError
-          ? "Invalid memory provider JSON"
-          : "Memory provider request failed",
-    );
+    if (deadline.aborted) throw new MemoryDraftError("Memory provider timeout", true);
+    if (error instanceof SyntaxError) throw new MemoryDraftError("Invalid memory provider JSON");
+    throw new MemoryDraftError("Memory provider request failed", true);
   }
 }

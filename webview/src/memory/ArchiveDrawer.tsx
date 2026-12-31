@@ -130,7 +130,7 @@ function InactiveList({
                     : `Superseded by ${card.supersededBy ?? "unknown"}`}
                 </span>
                 <ProjectScope card={card} />
-                <span className="mem-muted">{cardDate(card)}</span>
+                <span className="mem-muted">{cardDate(card).text}</span>
               </div>
             </article>
           ))}

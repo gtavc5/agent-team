@@ -905,7 +905,14 @@ export class ChannelBManager {
         if (signal.aborted) return;
         work.chunks = chunks;
         work.pendingScan = undefined;
-        const { filesScanned, duplicateChunks, warnings, newChunks, estimatedCards } = preview;
+        const {
+          filesScanned,
+          duplicateChunks,
+          filteredNoiseCount,
+          warnings,
+          newChunks,
+          estimatedCards,
+        } = preview;
         job = this.store.updateJob(id, {
           total: job.processed + chunks.length,
           detail: {
@@ -913,6 +920,7 @@ export class ChannelBManager {
             stage: "distilling",
             filesScanned,
             duplicateChunks,
+            filteredNoiseCount,
             warnings,
             newChunks,
             estimatedCards,

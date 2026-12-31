@@ -286,7 +286,7 @@ it("previews locally, reviews paid drafts once, and never applies malformed, rej
         res.end();
         return;
       }
-      if (requests.length === 5) res.statusCode = 401;
+      if (requests.length === 5 || requests.length === 7) res.statusCode = 401;
       res.end(
         JSON.stringify({
           choices: [
@@ -382,6 +382,26 @@ it("previews locally, reviews paid drafts once, and never applies malformed, rej
   expect(requests).toHaveLength(5);
   expect(store.getCard(merge.synthesizedId)).toMatchObject(draft);
   expect(() => manager.startRun({ planId: summary.planId })).toThrow(/expired/);
+
+  // A failed second draft must not make the first look applied, or hide completed work.
+  for (const scope of ["one", "two"]) {
+    rule(`${scope}-1`, false, scope);
+    rule(`${scope}-2`, false, scope);
+  }
+  const partial = manager.startRun({ reviewOnly: true });
+  await manager.waitForActiveRun();
+  const history = manager.getStatus().history.find((s) => s.jobId === partial.id);
+  expect(history).toMatchObject({
+    status: "failed",
+    scannedBehaviors: 5,
+    clustersFound: 2,
+    processedClusters: 1,
+    behaviorCardsArchived: 0,
+    behaviorCardsCreated: 0,
+    conflictProposals: [],
+  });
+  expect(history?.planId).toBeUndefined();
+  expect(store.listAllCards({ status: "active" })).toHaveLength(5);
 });
 
 it("applies only the exact current preview; uncommitted drafts are not pending conflicts", async () => {
@@ -418,7 +438,12 @@ it("rejects changes in clustering settings, embedding identity or effective budg
     getRetrieval: () => ({ ...DEFAULT_RETRIEVAL_SETTINGS, budgetChars }),
   });
   const { planId } = await manager.dryRun();
+  const review = manager.startRun({ reviewOnly: true });
+  await manager.waitForActiveRun();
+  const offered = () => manager.getStatus().history.find((s) => s.jobId === review.id)?.planId;
+  expect(offered()).toBe(review.id);
   modelId = "two";
+  expect(offered()).toBeUndefined();
   expect(() => manager.startRun({ planId })).toThrow(/settings changed/);
   modelId = "one";
   budgetChars = 2200;

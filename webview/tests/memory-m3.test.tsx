@@ -329,6 +329,41 @@ const remoteTarget = {
 };
 const remoteEndpoint = { ...endpoint, ...remoteTarget };
 
+it("shows where to compare a protected proposal from its source cluster", async () => {
+  const preview = {
+    ...summary,
+    dryRun: true,
+    target,
+    factDiffs: [],
+    behaviorMerges: [],
+    candidates: [
+      {
+        avgCosine: 0.9,
+        sources: [
+          { id: "a", title: "Review first", version: 1, content: "First rule", protected: true },
+          { id: "b", title: "Before merge", version: 2, content: "Second rule" },
+        ],
+      },
+    ],
+    conflictProposals: [
+      {
+        ...proposal,
+        kind: "behavior_merge",
+        relatedCardIds: ["a", "b"],
+        proposedContent: "Review before merging",
+      },
+    ],
+  };
+  routes({ "GET sleep/status": () => sleep, "POST sleep/dry-run": () => preview });
+  render(<SleepSection />);
+  await screen.findByText("Scheduled");
+  click("Local preview");
+  await screen.findByText("Zero writes");
+  click("Compare sources and changes");
+  expect(screen.getByText("First rule")).toBeTruthy();
+  expect(screen.getByText("Review before merging")).toBeTruthy();
+});
+
 it("keeps local comparison free, requests a review-only job, and applies the returned plan without regenerating", async () => {
   const candidate = {
     avgCosine: 0.9,

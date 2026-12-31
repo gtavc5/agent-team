@@ -349,7 +349,7 @@ export function CardsTab({ refreshVersion, onDataChanged }: CardsTabProps) {
   ];
 
   const detailNotice = editError ?? staleNotice;
-  const renderDetailPane = (card: MemoryCardDetail) => (
+  const renderDetailPane = (card: MemoryCardDetail, date = cardDate(card)) => (
     <div className="mem-detail-pane">
       <div className="mem-detail-head">
         <div className="mem-detail-badges">
@@ -530,8 +530,7 @@ export function CardsTab({ refreshVersion, onDataChanged }: CardsTabProps) {
           <div className="mem-detail-facts tnum">
             <span>Version {card.version}</span>
             <span>
-              {card.asOfRange || card.asOf || card.sourceSentAt ? "Observed" : "Created"}{" "}
-              {cardDate(card)}
+              {date.label} {date.text}
             </span>
             <span>{card.hasActiveEmbedding ? "Vector indexed" : "Text indexed"}</span>
           </div>
@@ -755,7 +754,7 @@ export function CardsTab({ refreshVersion, onDataChanged }: CardsTabProps) {
               const isSelected = selectedId === card.id;
               const headline = cardHeadline(card);
               const archiveLabel = card.status !== "active" ? "Restore" : "Archive";
-              const date = card.asOfRange || card.asOf || card.sourceSentAt;
+              const date = cardDate(card);
               return (
                 <div
                   key={card.id}
@@ -803,9 +802,9 @@ export function CardsTab({ refreshVersion, onDataChanged }: CardsTabProps) {
                           {card.lineageCount} {card.lineageCount === 1 ? "source" : "sources"}
                         </span>
                       )}
-                      <span className="mem-card-date tnum" title={date ? "Observed" : "Created"}>
+                      <span className="mem-card-date tnum" title={date.label}>
                         <Icon name="clock" />
-                        {cardDate(card)}
+                        {date.text}
                       </span>
                     </span>
                   </button>

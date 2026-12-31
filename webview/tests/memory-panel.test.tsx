@@ -906,6 +906,16 @@ async function openBeforeCorrection() {
   return { pane, correct, writes, routes };
 }
 
+it("dates a historical card by its observed source even when its date range is blank", async () => {
+  const { cards } = mountPanel();
+  Object.assign(cards[1], { asOfRange: " ", sourceSentAt: "1700000000" });
+  const row = await screen.findByRole("button", { name: /Host OS/ });
+  const observed = new Date(1700000000000).toLocaleDateString();
+  expect(within(row).getByTitle("Observed").textContent).toBe(observed);
+  fireEvent.click(row);
+  await inlineDetail().findByText(`Observed ${observed}`);
+});
+
 it("refreshes idle detail and the expanded preview before a Core-only save", async () => {
   const { pane, correct, writes } = await openBeforeCorrection();
   fireEvent.click(pane.getByRole("button", { name: /Model prompt preview/ }));

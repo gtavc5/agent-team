@@ -17,8 +17,8 @@ import type {
 import { memoryJobTarget, requestMemoryDraft, MemoryDraftError } from "./provider";
 import { cardIndexText, renderCardForPrompt } from "./render";
 import {
-  loadMemorySettings,
   loadStoredMemorySettings,
+  toPublicMemorySettings,
   resolveSleepSynthesizerApiKey,
   type StoredMemorySettings,
 } from "./settings";
@@ -909,7 +909,14 @@ export class SleepManager {
         const job = this.store.updateJob(summary.jobId, {
           total: summary.clustersFound,
           processed,
-          detail: { stage: name, target: summary.target, reviewOnly: summary.dryRun },
+          // Persist only completed scanning work, never uncommitted merges or proposals.
+          detail: {
+            stage: name,
+            target: summary.target,
+            reviewOnly: summary.dryRun,
+            scannedFacts: summary.scannedFacts,
+            scannedBehaviors: summary.scannedBehaviors,
+          },
         })!;
         this.notify(job);
       }
@@ -1135,6 +1142,7 @@ export class SleepManager {
     }
     return structuredClone({
       ...summary,
+      settingsId: plan.detail.settingsId,
       status: "completed",
       stage: "completed",
       finishedAt: Date.now(),
@@ -1385,19 +1393,26 @@ export class SleepManager {
     return proposal;
   }
   getStatus(): SleepStatusResponse {
+    const stored = loadStoredMemorySettings(this.options.baseDir);
+    const { settingsId } = this.planSettings(stored);
     const history = this.store.listJobsByKind("sleep").map((job) => {
       const summary = job.detail.summary as SleepRunSummary | undefined;
-      return (
-        summary ?? {
-          ...newSummary(job.id, job.detail.reviewOnly === true, job.startedAt),
-          target: job.detail.target as MemoryTarget,
-          clustersFound: job.total,
-          stage: job.status === "interrupted" ? "interrupted" : (job.detail.stage as SleepStage),
-          status: job.status,
-          error: job.error,
-          finishedAt: job.finishedAt,
-        }
-      );
+      if (summary) {
+        if (summary.planId && job.detail.settingsId !== settingsId) delete summary.planId;
+        return summary;
+      }
+      return {
+        ...newSummary(job.id, job.detail.reviewOnly === true, job.startedAt),
+        target: job.detail.target as MemoryTarget,
+        scannedFacts: Number(job.detail.scannedFacts ?? 0),
+        scannedBehaviors: Number(job.detail.scannedBehaviors ?? 0),
+        clustersFound: job.total,
+        processedClusters: job.processed,
+        stage: job.status === "interrupted" ? "interrupted" : (job.detail.stage as SleepStage),
+        status: job.status,
+        error: job.error,
+        finishedAt: job.finishedAt,
+      };
     });
     // Outstanding decisions outlive the recent history window.
     const proposals = this.store.db
@@ -1408,7 +1423,8 @@ export class SleepManager {
       .map((row) => JSON.parse(String(row.value)) as SleepConflictProposal);
     const activeJob = this.active ? this.store.getJob(this.active.id) : null;
     return {
-      settings: loadMemorySettings(this.options.baseDir).sleep,
+      settings: toPublicMemorySettings(stored).sleep,
+      settingsId,
       activeJob: activeJob?.status === "running" ? activeJob : null,
       nextScheduledAt: this.nextScheduledAt,
       history,

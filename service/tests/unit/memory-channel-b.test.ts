@@ -241,6 +241,8 @@ it("counts noise by reason and preserves only authored text", async () => {
     eligibleChunks: 1,
     sample: [{ previewText: fact }],
   });
+  const job = await manager.waitForJob(manager.startRun({ ...noise, content }).id);
+  expect(job?.detail.filteredNoiseCount).toBe(35);
 });
 
 it("normalizes within sessions, keeps other sessions distinct and checkpoints abstentions", async () => {
@@ -880,6 +882,33 @@ it("quarantines a malformed response without watermarking it, retries a 503, and
   expect(failed?.error).toContain("400");
   expect(calls).toBe(4);
   expect(JSON.stringify(manager.getStatus())).not.toContain("raw private");
+});
+
+it("stops the batch when the provider still cannot accept work after bounded retries", async () => {
+  const { manager, baseDir } = setup();
+  let calls = 0;
+  let throttled = true;
+  const server = createServer((_, res) => {
+    calls++;
+    res.writeHead(throttled ? 429 : 503, { "Retry-After": throttled ? "60" : "0" }).end();
+  });
+  const port = await listenOnLoopback(server);
+  onTestFinished(() => closeLoopback(server));
+  saveMemorySettings(baseDir, {
+    channelB: {
+      distiller: { mode: "openai-compatible", baseUrl: `http://127.0.0.1:${port}`, model: "test" },
+    },
+  });
+  const req = users(preference, fact, "Never merge without review.");
+  const run = () => manager.waitForJob(manager.startRun(req).id);
+  const limited = await run();
+  expect(calls).toBe(1);
+  expect(limited?.error).toContain("429");
+  throttled = false;
+  const unavailable = await run();
+  expect(calls).toBe(4);
+  expect(unavailable?.error).toContain("503");
+  expect((await manager.dryRun(req)).newChunks).toBe(3);
 });
 
 it("exposes corrupt native and text archives, and honors preview cancellation", async () => {

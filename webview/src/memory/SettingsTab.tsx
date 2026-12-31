@@ -69,7 +69,8 @@ export function SettingsTab({
   const [busy, setBusy] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [saved, setSaved] = useState<MemorySettings>();
+  // The server also announces our own save over WS, yielding a fresh snapshot.
+  const [saved, setSaved] = useState<string>();
   const patch: MemorySettingsPatch = {};
   if (mode !== settings.embedderMode) patch.embedderMode = mode;
   if (mode === "local-onnx") {
@@ -116,7 +117,7 @@ export function SettingsTab({
       setHfBaseUrl(undefined);
       setWidth(undefined);
       onUpdated(next, startedEpoch);
-      setSaved(next.settings);
+      setSaved(JSON.stringify(next.settings));
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not save settings.");
     } finally {
@@ -412,7 +413,7 @@ export function SettingsTab({
           />
         </section>
         {error && <ErrorBanner message={error} />}
-        {(notice || saved === settings) && (
+        {!error && (notice || (saved && saved === JSON.stringify(settings))) && (
           <div className="mem-status-note" role="status">
             {notice ?? "Settings saved."}
           </div>

@@ -578,6 +578,10 @@ export interface SleepRunSummary {
   scannedFacts: number;
   scannedBehaviors: number;
   clustersFound: number;
+  /** Progress before interruption or failure, not a count of applied changes. */
+  processedClusters?: number;
+  /** Effective planning inputs of a local preview, compared with live status. */
+  settingsId?: string;
   /** Returned with previews, not broadcast in progress events. */
   candidates?: SleepCandidate[];
   /** Present only while the exact reviewed draft can be applied. */
@@ -595,6 +599,7 @@ export interface SleepRunSummary {
 
 export interface SleepStatusResponse {
   settings: MemorySleepSettings;
+  settingsId: string;
   activeJob: MemoryJobSummary | null;
   nextScheduledAt: number | null;
   history: SleepRunSummary[];

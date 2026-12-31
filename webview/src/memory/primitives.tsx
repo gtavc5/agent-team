@@ -41,12 +41,12 @@ export function ProjectScope({ card }: { card: MemoryCard }) {
 }
 
 export function cardDate(card: MemoryCard) {
-  return (
-    card.asOfRange ||
-    card.asOf ||
-    card.sourceSentAt ||
-    new Date(card.createdAt).toLocaleDateString()
-  );
+  const observed = card.asOfRange?.trim() || card.asOf?.trim() || card.sourceSentAt?.trim();
+  if (!observed) return { label: "Created", text: new Date(card.createdAt).toLocaleDateString() };
+  const text = /^\d{10,13}$/.test(observed)
+    ? new Date(Number(observed) * (observed.length === 10 ? 1000 : 1)).toLocaleDateString()
+    : observed;
+  return { label: "Observed", text };
 }
 
 export function cardHeadline(card: { title: string; content: string }): string {
