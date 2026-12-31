@@ -1,6 +1,7 @@
-import type { UsageFilters } from "../../../shared/usage";
+import type { MemoryUsageFilters, UsageFilters, UsageGranularity } from "../../../shared/usage";
 
 export type UsageRequest = { filters: UsageFilters; refresh?: true };
+export type MemoryUsageRequest = { filters: MemoryUsageFilters; refresh?: true };
 const DAY = 86_400_000;
 
 const USAGE_CONTROL_CHAR = /\p{Cc}/u;
@@ -48,23 +49,12 @@ function parseUsageTimestamp(value: string): number {
   return ms;
 }
 
-/** Windows use [since, until). A preset can pin its exclusive end with `until`. */
-export function parseUsageRequest(params: URLSearchParams, now = Date.now()): UsageRequest {
-  const allowed = new Set([
-    "range",
-    "granularity",
-    "refresh",
-    "since",
-    "until",
-    "source",
-    "channel",
-    "channels",
-    "model",
-    "workspace",
-    "workspaceId",
-    "session",
-    "turn",
-  ]);
+function parseUsageWindow(
+  params: URLSearchParams,
+  allowedKeys: readonly string[],
+  now: number,
+): { since: number; until: number; granularity: UsageGranularity; refresh?: true } {
+  const allowed = new Set(allowedKeys);
   // Delete each allowed key as it is seen so duplicate query parameters fail closed.
   for (const [key, value] of params) {
     if (!allowed.delete(key) || !isValidUsageFilterValue(value))
@@ -74,7 +64,6 @@ export function parseUsageRequest(params: URLSearchParams, now = Date.now()): Us
   const start = params.get("since");
   const end = params.get("until");
   const range = params.get("range") ?? "30d";
-  const source = params.get("source");
   if (!["24h", "7d", "30d", "90d"].includes(range)) throw new RangeError("Invalid usage range");
   let since: number, until: number;
   let defaultHourly: boolean;
@@ -100,6 +89,37 @@ export function parseUsageRequest(params: URLSearchParams, now = Date.now()): Us
     throw new RangeError("Hourly range too long");
   if (params.has("refresh") && params.get("refresh") !== "1")
     throw new RangeError("Invalid refresh");
+
+  return {
+    since,
+    until,
+    granularity,
+    ...(params.has("refresh") && { refresh: true }),
+  };
+}
+
+/** Windows use [since, until). A preset can pin its exclusive end with `until`. */
+export function parseUsageRequest(params: URLSearchParams, now = Date.now()): UsageRequest {
+  const { since, until, granularity, refresh } = parseUsageWindow(
+    params,
+    [
+      "range",
+      "granularity",
+      "refresh",
+      "since",
+      "until",
+      "source",
+      "channel",
+      "channels",
+      "model",
+      "workspace",
+      "workspaceId",
+      "session",
+      "turn",
+    ],
+    now,
+  );
+  const source = params.get("source");
   if (source !== null && source !== "pi" && source !== "acp" && source !== "codex")
     throw new RangeError("Invalid backend source");
 
@@ -123,6 +143,21 @@ export function parseUsageRequest(params: URLSearchParams, now = Date.now()): Us
 
   return {
     filters,
-    ...(params.has("refresh") && { refresh: true }),
+    ...(refresh && { refresh }),
+  };
+}
+
+export function parseMemoryUsageRequest(
+  params: URLSearchParams,
+  now = Date.now(),
+): MemoryUsageRequest {
+  const { since, until, granularity, refresh } = parseUsageWindow(
+    params,
+    ["range", "granularity", "refresh", "since", "until"],
+    now,
+  );
+  return {
+    filters: { since, until, granularity },
+    ...(refresh && { refresh }),
   };
 }

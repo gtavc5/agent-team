@@ -1,38 +1,54 @@
 import { exitPanel } from "../ui/useExitMotion";
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { type UsageOverviewResponse, usageVendors } from "../../../shared/usage";
+import {
+  MEMORY_USAGE_ROLES,
+  type MemoryUsageOverviewResponse,
+  type UsageOverviewResponse,
+  usageVendors,
+} from "../../../shared/usage";
 import { Icon } from "../ui/Icon";
 import { requestBoxCapture, useBoxCaptureAvailable } from "../ui/selectionOverlay";
 import { SegmentedControl, type SegmentedOption } from "../ui/SegmentedControl";
 import { useDialogKeys } from "../workspace/DialogFrame";
+import { UsageMemoryView } from "./UsageMemoryView";
 import { UsageOverview, type TrendMode, type WorkspaceRef } from "./UsageOverview";
 import "./UsageDashboard.css";
+type UsageTab = "chat" | "memory";
 type Preset = "24h" | "7d" | "30d" | "90d";
 type Range = Preset | { since: number; until: number };
 const DAY = 86_400_000;
+const TABS: readonly SegmentedOption<UsageTab>[] = [
+  { value: "chat", label: "Chat" },
+  { value: "memory", label: "Memory" },
+];
 const RANGES = (["24h", "7d", "30d", "90d", "Custom"] as const).map((v) => ({
   value: v,
   label: v,
 }));
 type Retained = { data: UsageOverviewResponse; granularity: "hour" | "day"; channelLabel: string };
+type RetainedMemory = { data: MemoryUsageOverviewResponse; granularity: "hour" | "day" };
 const OVERVIEW_CACHE_LIMIT = 24;
 const overviewCache = new Map<string, Retained>();
+const memoryCache = new Map<string, RetainedMemory>();
 const cacheKey = (range: Range, channels: readonly string[]) =>
   JSON.stringify([range, [...channels].sort()]);
-function putCachedOverview(key: string, value: Retained) {
-  overviewCache.delete(key);
-  overviewCache.set(key, value);
-  if (overviewCache.size > OVERVIEW_CACHE_LIMIT) {
-    const oldest = overviewCache.keys().next().value;
-    if (oldest !== undefined) overviewCache.delete(oldest);
+const memoryCacheKey = (range: Range) => JSON.stringify(["memory", range]);
+function putCached<T>(cache: Map<string, T>, key: string, value: T) {
+  cache.delete(key);
+  cache.set(key, value);
+  if (cache.size > OVERVIEW_CACHE_LIMIT) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
   }
 }
 export function clearUsageOverviewCache() {
   overviewCache.clear();
+  memoryCache.clear();
 }
 const COST_KINDS = ["reported", "channel-estimate", "api-equivalent"] as const;
 const USAGE_SOURCES = new Set<string>(["acp", "pi", "codex"]);
+const MEMORY_ROLES = new Set<string>(MEMORY_USAGE_ROLES);
 const isPlainObject = (v: unknown): v is Record<string, unknown> => {
   if (!v || typeof v !== "object" || Array.isArray(v)) return false;
   const proto: unknown = Object.getPrototypeOf(v);
@@ -41,6 +57,7 @@ const isPlainObject = (v: unknown): v is Record<string, unknown> => {
 const nonNeg = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0;
 const nonNegInt = (v: unknown): v is number =>
   typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
+const costOk = (v: unknown) => v === null || (typeof v === "number" && Number.isFinite(v));
 const validOtherSessions = (v: unknown) =>
   isPlainObject(v) && nonNegInt(v.count) && nonNeg(v.tokens);
 const validUnattributed = (v: unknown) =>
@@ -57,7 +74,6 @@ const validUnattributed = (v: unknown) =>
   );
 function validateOverview(payload: unknown): UsageOverviewResponse {
   const d = payload as UsageOverviewResponse | null;
-  const costOk = (v: unknown) => v === null || (typeof v === "number" && Number.isFinite(v));
   const bad =
     !isPlainObject(d) ||
     typeof d.sourcesPending !== "boolean" ||
@@ -74,6 +90,48 @@ function validateOverview(payload: unknown): UsageOverviewResponse {
   if (bad) throw new Error("Usage overview missing");
   return d;
 }
+function validateMemoryOverview(payload: unknown): MemoryUsageOverviewResponse {
+  const d = payload as MemoryUsageOverviewResponse | null;
+  const bad =
+    !isPlainObject(d) ||
+    typeof d.sourcesPending !== "boolean" ||
+    ![d.incompleteSources, d.since, d.until].every(nonNegInt) ||
+    d.since >= d.until ||
+    ![d.since, d.until].every((ms) => Number.isFinite(new Date(ms).getTime())) ||
+    !isPlainObject(d.totals) ||
+    ![d.totals.calls, d.totals.unpriced].every(nonNegInt) ||
+    ![d.totals.input, d.totals.cacheRead, d.totals.cacheWrite, d.totals.output].every(nonNeg) ||
+    COST_KINDS.some((k) => !costOk(d.totals.costs?.[k])) ||
+    !Array.isArray(d.byRole) ||
+    d.byRole.some(
+      (row) =>
+        !isPlainObject(row) ||
+        typeof row.role !== "string" ||
+        !MEMORY_ROLES.has(row.role) ||
+        (row.model !== null && typeof row.model !== "string") ||
+        (row.channel !== null && typeof row.channel !== "string") ||
+        ![row.calls, row.unpricedCalls].every(nonNegInt) ||
+        ![row.input, row.cacheRead, row.cacheWrite, row.output].every(nonNeg) ||
+        !costOk(row.usd),
+    ) ||
+    !Array.isArray(d.trend) ||
+    d.trend.some(
+      (bucket) =>
+        !isPlainObject(bucket) ||
+        typeof bucket.day !== "string" ||
+        ![bucket.input, bucket.cacheRead, bucket.cacheWrite, bucket.output].every(nonNeg) ||
+        !Array.isArray(bucket.roles) ||
+        bucket.roles.some(
+          (entry) =>
+            !isPlainObject(entry) ||
+            typeof entry.role !== "string" ||
+            !MEMORY_ROLES.has(entry.role) ||
+            !nonNeg(entry.tokens),
+        ),
+    );
+  if (bad) throw new Error("Memory usage overview missing");
+  return d;
+}
 type DashboardProps = {
   onClose: () => void;
   onSelectWorkspace?: (id: string) => void;
@@ -82,6 +140,7 @@ type DashboardProps = {
 export function UsageDashboard({ onClose, onSelectWorkspace, workspaces }: DashboardProps) {
   const page = useRef<HTMLDivElement>(null);
   useDialogKeys(page, { onEscape: onClose });
+  const [tab, setTab] = useState<UsageTab>("chat");
   const [mode, setMode] = useState<TrendMode>("types");
   const [st, setSt] = useState({
     range: "30d" as Range,
@@ -99,7 +158,11 @@ export function UsageDashboard({ onClose, onSelectWorkspace, workspaces }: Dashb
   const canApply =
     fromDate >= 0 && fromDate <= throughDate && Number.isFinite(new Date(customUntil).getTime());
   const key = cacheKey(st.range, st.channels);
+  const memKey = memoryCacheKey(st.range);
   const [shown, setShown] = useState<Retained | null>(() => overviewCache.get(key) ?? null);
+  const [shownMemory, setShownMemory] = useState<RetainedMemory | null>(
+    () => memoryCache.get(memKey) ?? null,
+  );
   const [availableChannels, setAvailableChannels] = useState(
     () => shown?.data.availableChannels ?? [],
   );
@@ -109,8 +172,22 @@ export function UsageDashboard({ onClose, onSelectWorkspace, workspaces }: Dashb
     if (!patch.refresh) {
       const cached = overviewCache.get(cacheKey(nextRange, nextChannels));
       if (cached) setShown({ ...cached, channelLabel: patch.channelLabel ?? st.channelLabel });
+      const cachedMem = memoryCache.get(memoryCacheKey(nextRange));
+      if (cachedMem) setShownMemory(cachedMem);
     }
     setSt((p) => ({ ...p, ...patch, refresh: patch.refresh ?? false, version: p.version + 1 }));
+  };
+  const selectTab = (next: UsageTab) => {
+    if (next === tab) return;
+    if (next === "chat") {
+      const cached = overviewCache.get(key);
+      if (cached) setShown({ ...cached, channelLabel: st.channelLabel });
+    } else {
+      const cachedMem = memoryCache.get(memKey);
+      if (cachedMem) setShownMemory(cachedMem);
+    }
+    setTab(next);
+    setSt((p) => (p.refresh ? { ...p, refresh: false } : p));
   };
   const [keys, setKeys] = useState({ ready: "", failed: "", pending: "" });
   const range = st.range;
@@ -119,15 +196,17 @@ export function UsageDashboard({ onClose, onSelectWorkspace, workspaces }: Dashb
       ? range === "24h" || range === "7d"
       : range.until - range.since <= 7 * DAY;
   const granularity = hourly ? "hour" : "day";
-  const params = new URLSearchParams(
+  const baseParams = new URLSearchParams(
     typeof range === "string"
       ? { range, granularity }
       : { since: String(range.since), until: String(range.until) },
   );
-  if (st.channels.length === 1) params.set("channel", st.channels[0]);
-  if (st.channels.length > 1) params.set("channels", [...st.channels].sort().join(","));
-  if (st.refresh) params.set("refresh", "1");
-  const url = `api/usage/overview?${params}`;
+  if (st.refresh) baseParams.set("refresh", "1");
+  const chatParams = new URLSearchParams(baseParams);
+  if (st.channels.length === 1) chatParams.set("channel", st.channels[0]);
+  if (st.channels.length > 1) chatParams.set("channels", [...st.channels].sort().join(","));
+  const url =
+    tab === "memory" ? `api/usage/memory?${baseParams}` : `api/usage/overview?${chatParams}`;
   useEffect(() => {
     const controller = new AbortController();
     setKeys((k) => ({ ...k, pending: url }));
@@ -136,19 +215,30 @@ export function UsageDashboard({ onClose, onSelectWorkspace, workspaces }: Dashb
         const response = await fetch(url, { signal: controller.signal, cache: "no-store" });
         if (response.status === 401 || response.status === 403) {
           overviewCache.clear();
+          memoryCache.clear();
           if (controller.signal.aborted) return;
           setShown(null);
+          setShownMemory(null);
           setAvailableChannels([]);
           setKeys((k) => ({ ...k, failed: url, pending: k.pending === url ? "" : k.pending }));
           return;
         }
         if (!response.ok) throw new Error("Usage request failed");
-        const payload = validateOverview(await response.json());
-        if (controller.signal.aborted) return;
-        const next: Retained = { data: payload, granularity, channelLabel: st.channelLabel };
-        putCachedOverview(key, next);
-        setShown(next);
-        setAvailableChannels(payload.availableChannels);
+        const raw = (await response.json()) as unknown;
+        if (tab === "memory") {
+          const payload = validateMemoryOverview(raw);
+          if (controller.signal.aborted) return;
+          const next: RetainedMemory = { data: payload, granularity };
+          putCached(memoryCache, memKey, next);
+          setShownMemory(next);
+        } else {
+          const payload = validateOverview(raw);
+          if (controller.signal.aborted) return;
+          const next: Retained = { data: payload, granularity, channelLabel: st.channelLabel };
+          putCached(overviewCache, key, next);
+          setShown(next);
+          setAvailableChannels(payload.availableChannels);
+        }
         setKeys((k) => ({ ...k, ready: url, failed: k.failed === url ? "" : k.failed }));
       } catch {
         if (controller.signal.aborted) return;
@@ -157,13 +247,15 @@ export function UsageDashboard({ onClose, onSelectWorkspace, workspaces }: Dashb
       setKeys((k) => (k.pending === url ? { ...k, pending: "" } : k));
     })();
     return () => controller.abort();
-  }, [url, key, granularity, st.channelLabel, st.version]);
+  }, [tab, url, key, memKey, granularity, st.channelLabel, st.version]);
   const data = shown?.data ?? null;
+  const memoryData = shownMemory?.data ?? null;
+  const hasActiveData = tab === "memory" ? Boolean(memoryData) : Boolean(data);
   const fetching = keys.pending === url,
     isFailed = keys.failed === url;
   const refreshing = st.refresh && fetching;
   const loadState =
-    data &&
+    hasActiveData &&
     !refreshing &&
     (fetching ? "Updating usage…" : isFailed ? "Update failed; showing previous results" : "");
   const vendors = usageVendors(availableChannels);
@@ -228,7 +320,14 @@ export function UsageDashboard({ onClose, onSelectWorkspace, workspaces }: Dashb
       >
         <header className="bp-head usage-head">
           <span className="bp-name">Usage</span>
-          {data && (data.sourcesPending || data.incompleteSources > 0) && (
+          <SegmentedControl
+            className="usage-tab"
+            label="Usage view"
+            value={tab}
+            options={TABS}
+            onChange={selectTab}
+          />
+          {tab === "chat" && data && (data.sourcesPending || data.incompleteSources > 0) && (
             <span className="bp-statuses">
               {data.sourcesPending && scanChip}
               {data.incompleteSources > 0 && (
@@ -283,13 +382,15 @@ export function UsageDashboard({ onClose, onSelectWorkspace, workspaces }: Dashb
               </button>
             </form>
           )}
-          <SegmentedControl
-            className="usage-channel"
-            label="Vendor"
-            value={st.vendor}
-            options={channelOptions}
-            onChange={selectVendor}
-          />
+          {tab === "chat" && (
+            <SegmentedControl
+              className="usage-channel"
+              label="Vendor"
+              value={st.vendor}
+              options={channelOptions}
+              onChange={selectVendor}
+            />
+          )}
           <div className="usage-head-actions">
             <span className="usage-load-state" role="status" aria-live="polite" aria-atomic="true">
               {loadState}
@@ -329,12 +430,12 @@ export function UsageDashboard({ onClose, onSelectWorkspace, workspaces }: Dashb
           </div>
         </header>
         <div className="usage-scroll" aria-busy={fetching || (keys.ready !== url && !isFailed)}>
-          {!data && (
+          {!hasActiveData && (
             <div className="bp-empty">
               <p role="status">{emptyText}</p>
             </div>
           )}
-          {data && shown && (
+          {tab === "chat" && data && shown && (
             <UsageOverview
               data={data}
               since={data.since}
@@ -346,6 +447,14 @@ export function UsageDashboard({ onClose, onSelectWorkspace, workspaces }: Dashb
               setMode={setMode}
               workspaces={workspaces}
               onSessionSelect={(row) => onSelectWorkspace?.(row.workspaceId)}
+            />
+          )}
+          {tab === "memory" && memoryData && shownMemory && (
+            <UsageMemoryView
+              data={memoryData}
+              since={memoryData.since}
+              until={memoryData.until}
+              granularity={shownMemory.granularity}
             />
           )}
         </div>

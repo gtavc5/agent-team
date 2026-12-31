@@ -8,7 +8,10 @@ import { useMedia } from "../ui/useMedia";
 import { PHONE } from "../ui/viewportFacts";
 import "./UsageOverview.css";
 export const count = new Intl.NumberFormat("en");
-const compact = new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 });
+export const compact = new Intl.NumberFormat("en", {
+  notation: "compact",
+  maximumFractionDigits: 1,
+});
 const percent = new Intl.NumberFormat("en", { style: "percent", maximumFractionDigits: 2 });
 export const share = (numerator: number, denominator: number) =>
   denominator > 0 ? percent.format(numerator / denominator) : "Not available";

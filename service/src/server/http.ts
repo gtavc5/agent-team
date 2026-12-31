@@ -28,8 +28,13 @@ import {
   matchWorkspacesToPreviews,
   type WorkspaceMatchInfo,
 } from "./http/previews";
-import { parseUsageRequest, type UsageRequest } from "../usage/request";
-import { usageView } from "../usage/service";
+import {
+  parseMemoryUsageRequest,
+  parseUsageRequest,
+  type MemoryUsageRequest,
+  type UsageRequest,
+} from "../usage/request";
+import { memoryUsageView, usageView } from "../usage/service";
 import { PushStore, SubscriptionLimit } from "../push/store";
 import { InvalidSubscription } from "../push/transport";
 import type { Auth } from "./auth";
@@ -378,6 +383,22 @@ export class HttpHandler {
           return json(res, 400, { error: "Invalid usage filters" });
         }
         return void usageView(this.options.baseDir, request).then(
+          (view) => json(res, 200, view),
+          (error: unknown) =>
+            error instanceof RangeError
+              ? json(res, 400, { error: "Invalid usage query" })
+              : json(res, 503, { error: "Usage data unavailable" }),
+        );
+      }
+
+      if (req.method === "GET" && pathname === "/api/usage/memory") {
+        let request: MemoryUsageRequest;
+        try {
+          request = parseMemoryUsageRequest(url.searchParams);
+        } catch {
+          return json(res, 400, { error: "Invalid usage filters" });
+        }
+        return void memoryUsageView(this.options.baseDir, request).then(
           (view) => json(res, 200, view),
           (error: unknown) =>
             error instanceof RangeError

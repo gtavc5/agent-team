@@ -1,6 +1,99 @@
 import { setTimeout as wait } from "node:timers/promises";
 import type { MemoryTarget } from "../../../shared/memory";
+import type {
+  MemoryUsageContext,
+  MemoryUsageEvent,
+  MemoryUsageRecording,
+  MemoryUsageRole,
+  MemoryUsageSink,
+} from "../../../shared/usage";
 import { MemoryStateConflictError } from "./store";
+
+export type {
+  MemoryUsageContext,
+  MemoryUsageEvent,
+  MemoryUsageRecording,
+  MemoryUsageRole,
+  MemoryUsageSink,
+};
+
+interface ParsedTokenCounts {
+  input: number;
+  cacheRead: number;
+  cacheWrite: number;
+  output: number;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value && typeof value === "object" && !Array.isArray(value));
+}
+
+function parseNonNegInt(value: unknown): number | undefined {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) return undefined;
+  const truncated = Math.trunc(value);
+  return Number.isSafeInteger(truncated) ? truncated : undefined;
+}
+
+export function parseChatCompletionUsage(usage: unknown): ParsedTokenCounts | null {
+  if (!isRecord(usage)) return null;
+  const dsHit = parseNonNegInt(usage.prompt_cache_hit_tokens);
+  const promptTotal = parseNonNegInt(usage.prompt_tokens);
+  const output = parseNonNegInt(usage.completion_tokens);
+
+  if (dsHit !== undefined) {
+    const dsMiss = parseNonNegInt(usage.prompt_cache_miss_tokens);
+    return {
+      input: dsMiss ?? Math.max(0, (promptTotal ?? 0) - dsHit),
+      cacheRead: dsHit,
+      cacheWrite: 0,
+      output: output ?? 0,
+    };
+  }
+
+  const cached = isRecord(usage.prompt_tokens_details)
+    ? parseNonNegInt(usage.prompt_tokens_details.cached_tokens)
+    : undefined;
+  if (promptTotal === undefined && output === undefined && cached === undefined) return null;
+  const cacheRead = cached ?? 0;
+  return {
+    input: Math.max(0, (promptTotal ?? 0) - cacheRead),
+    cacheRead,
+    cacheWrite: 0,
+    output: output ?? 0,
+  };
+}
+
+export function parseEmbeddingUsage(usage: unknown): ParsedTokenCounts | null {
+  if (!isRecord(usage)) return null;
+  const input = parseNonNegInt(usage.prompt_tokens) ?? parseNonNegInt(usage.total_tokens);
+  if (input === undefined) return null;
+  return {
+    input,
+    cacheRead: 0,
+    cacheWrite: 0,
+    output: 0,
+  };
+}
+
+export function emitMemoryUsage(
+  recording: MemoryUsageRecording | undefined,
+  metrics: { baseUrl: string; model: string | null } & ParsedTokenCounts,
+): void {
+  if (!recording) return;
+  try {
+    recording.sink({
+      ...recording.context,
+      baseUrl: metrics.baseUrl,
+      model: metrics.model,
+      input: metrics.input,
+      cacheRead: metrics.cacheRead,
+      cacheWrite: metrics.cacheWrite,
+      output: metrics.output,
+    });
+  } catch {
+    // Usage accounting must never break provider calls.
+  }
+}
 
 // Pin only the non-secret destination. The caller resolves credentials at launch.
 export function memoryJobTarget(
@@ -90,7 +183,7 @@ export async function requestMemoryDraft(
   key: string | null,
   messages: { role: string; content: string }[],
   signal: AbortSignal,
-  { interactive = false } = {},
+  { interactive = false, usage }: { interactive?: boolean; usage?: MemoryUsageRecording } = {},
 ): Promise<unknown> {
   // Interactive calls may negotiate format, but never retry throttling or server failures.
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(interactive ? 15_000 : 60_000)]);
@@ -106,7 +199,20 @@ export async function requestMemoryDraft(
     // Quarantine invalid individual drafts, not provider outages: switching to
     // the next chunk would bypass Retry-After and restart the retry budget.
     if (!response.ok) throw new MemoryDraftError(`Memory provider HTTP ${response.status}`, true);
-    const result = (await response.json()) as { choices?: { message?: { content?: unknown } }[] };
+    const result = (await response.json()) as {
+      model?: unknown;
+      usage?: unknown;
+      choices?: { message?: { content?: unknown } }[];
+    };
+    // Record usage before content/JSON validation because malformed drafts are still paid API calls.
+    const counts = usage ? parseChatCompletionUsage(result?.usage) : null;
+    if (counts) {
+      emitMemoryUsage(usage, {
+        baseUrl: target.baseUrl,
+        model: target.model || (typeof result?.model === "string" ? result.model : null),
+        ...counts,
+      });
+    }
     const content = result?.choices?.[0]?.message?.content;
     if (typeof content !== "string") throw new MemoryDraftError("Invalid memory provider response");
     const text = content.trim();

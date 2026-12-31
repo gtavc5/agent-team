@@ -13,7 +13,14 @@ import {
   type EmbedWorkerRequest,
   type EmbedWorkerResponse,
 } from "./embed-worker";
-import { postMemoryBatch } from "./provider";
+import {
+  emitMemoryUsage,
+  parseEmbeddingUsage,
+  postMemoryBatch,
+  type MemoryUsageContext,
+  type MemoryUsageRecording,
+  type MemoryUsageSink,
+} from "./provider";
 import type { QueryEmbedder } from "./retrieval";
 import {
   loadStoredMemorySettings,
@@ -47,6 +54,7 @@ export interface MemoryEmbedderOptions {
   workerPath?: string;
   getStoredDimensions?: (modelId: string) => number | null;
   onStatusChange?: (status: EmbedderRuntimeStatus) => void;
+  usageSink?: MemoryUsageSink;
 }
 
 function modelSlug(modelId: string): string {
@@ -68,6 +76,7 @@ export class MemoryEmbedder implements QueryEmbedder {
   private readonly workerFile: string;
   private readonly getStoredDimensions?: MemoryEmbedderOptions["getStoredDimensions"];
   private readonly onStatusChange?: (status: EmbedderRuntimeStatus) => void;
+  private readonly usageSink?: MemoryUsageSink;
   private worker: Worker | null = null;
   private workerQueue: Promise<void> | null = null;
   private nextReqId = 1;
@@ -94,6 +103,7 @@ export class MemoryEmbedder implements QueryEmbedder {
     this.workerFile = options?.workerPath ?? path.join(__dirname, "memory-embed-worker.js");
     this.getStoredDimensions = options?.getStoredDimensions;
     this.onStatusChange = options?.onStatusChange;
+    this.usageSink = options?.usageSink;
   }
 
   localModelDir(modelId?: string): string {
@@ -431,7 +441,12 @@ export class MemoryEmbedder implements QueryEmbedder {
 
   async embedTexts(
     texts: readonly string[],
-    options?: { isQuery?: boolean; signal?: AbortSignal },
+    options?: {
+      isQuery?: boolean;
+      signal?: AbortSignal;
+      usage?: MemoryUsageRecording;
+      usageContext?: Partial<MemoryUsageContext>;
+    },
   ): Promise<EmbedBatchResult | EmbeddingFailure | null> {
     if (options?.signal?.aborted || !texts.length) return null;
     const stored = loadStoredMemorySettings(this.baseDir);
@@ -500,7 +515,14 @@ export class MemoryEmbedder implements QueryEmbedder {
     let failure = "request failed";
     let status: number | null = null;
     try {
-      const response = await postMemoryBatch(endpoint, apiKey, body, signal);
+      // Interactive recall queries fail fast instead of burning retry backoffs.
+      const response = await postMemoryBatch(
+        endpoint,
+        apiKey,
+        body,
+        signal,
+        options?.isQuery ? 0 : 2,
+      );
       if (!response.ok) {
         status = response.status;
         failure = `HTTP ${status}`;
@@ -508,8 +530,32 @@ export class MemoryEmbedder implements QueryEmbedder {
       }
       failure = "invalid embeddings response";
       const payload = (await response.json()) as {
+        model?: unknown;
+        usage?: unknown;
         data?: Array<{ index?: number; embedding?: number[] }>;
       };
+      // Record usage before vector validation because malformed embedding payloads are still paid calls.
+      const usageRecording: MemoryUsageRecording | undefined =
+        options?.usage ??
+        (this.usageSink
+          ? {
+              sink: this.usageSink,
+              context: {
+                role: options?.isQuery ? "embed_query" : "embed_index",
+                ...options?.usageContext,
+              },
+            }
+          : undefined);
+      const counts = usageRecording ? parseEmbeddingUsage(payload?.usage) : null;
+      if (counts) {
+        emitMemoryUsage(usageRecording, {
+          baseUrl: stored.openaiCompatible.baseUrl,
+          model:
+            stored.openaiCompatible.model ||
+            (typeof payload?.model === "string" ? payload.model : null),
+          ...counts,
+        });
+      }
       signal.throwIfAborted();
       const data = payload.data;
       if (!Array.isArray(data) || data.length !== texts.length) throw new Error(failure);
@@ -558,8 +604,9 @@ export class MemoryEmbedder implements QueryEmbedder {
   async embedQuery(
     text: string,
     signal?: AbortSignal,
+    usage?: MemoryUsageRecording,
   ): Promise<{ modelId: string; vector: Float32Array } | null> {
-    const res = await this.embedTexts([text], { isQuery: true, signal });
+    const res = await this.embedTexts([text], { isQuery: true, signal, usage });
     if (!res || "error" in res || !res.vectors.length) return null;
     return { modelId: res.modelId, vector: res.vectors[0] };
   }

@@ -57,6 +57,9 @@
   .usage-head {
     padding-inline: var(--space-3);
   }
+  .usage-page .bp-head .usage-tab {
+    order: 2;
+  }
   .usage-page .bp-head :is(.bp-statuses, .usage-head-actions) {
     order: 3;
   }

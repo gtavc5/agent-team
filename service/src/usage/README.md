@@ -16,6 +16,14 @@ Native Codex usage records root and `subAgentActivity` child threads directly fr
 
 `session-summary.ts` resolves `(workspaceId, agentId)` to its current native session bindings (Pi session, native Codex thread, or ACP `pi_session_id` segments) without transcript re-parsing or full WAL snapshot copies, sums `inference` observations once per `(source, session, id)` (explicit `workspace_id` first, then unique `usage_workspace`, including session-bound undated rows), reports `monitor:` calls separately, and pairs cumulative totals with live `agent.context` window occupancy.
 
+### Memory provider accounting
+
+Memory subsystem API calls (extraction, Channel B distillation, Sleep synthesis, candidate resolution, and OpenAI-compatible embeddings) are stored in the same schema v4 `observations` table with `source = 'memory'`, `unit = 'memory'`, `id = randomUUID()`, `session = '<role>:<scope>'` (`role` in `extract | channel_b | sleep | resolution | embed_index | embed_query`, `scope` = job ID, `<workspaceId>:<agentId>`, or `global`), `turn_id` set to the trace or job ID when available, and `workspace_id` attached only alongside a workspace-scoped session so `usage_workspace` never collides across workspaces. Local ONNX embeddings emit no rows. Chat `GET /api/usage/overview`, `availableChannels`, and `session-summary.ts` filter `unit = 'inference'` and remain isolated from Memory observations; older server builds also ignore `unit = 'memory'` rows cleanly.
+
+`GET /api/usage/memory` accepts the same window, granularity, and `refresh=1` parameters as `GET /api/usage/overview` on the shared usage worker queue and returns `totals`, `byRole` (`role × model × channel`), and role-stacked UTC `trend` buckets.
+
+The `channel` on Memory observations is the normalized lowercase hostname of the configured `baseUrl` (for example `api.deepseek.com` or `api.openai.com`), so existing `[[usage.pricing.schedules]]` entries price Memory calls at capture time and during `priceUnpriced` sync maintenance.
+
 ### Pricing configuration
 
 Configure `[[usage.pricing.schedules]]` and `[[usage.pricing.receipts]]` under `[usage.pricing]` in the instance's `config.toml` (see [config.example.toml](../../../config.example.toml) for the full TOML schema and examples). Use the exact channel identifier supplied by the backend; a model name alone does not establish the channel. A schedule with `model` matches the exact model family, ignoring case and one trailing effort suffix (`-minimal`, `-low`, `-medium`, `-high`, `-xhigh`, `-max`). A schedule without `model` is a channel-wide fallback. YAAT chooses the newest model schedule effective on the observation's UTC date, or the newest applicable fallback if there is no applicable model schedule.
