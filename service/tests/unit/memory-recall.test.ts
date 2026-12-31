@@ -50,7 +50,14 @@ it("projects scoped Core usage with the same framing, omissions and overflow as 
   expect(prefix).toContain("Global guidance");
   expect(prefix).toContain("Local guidance");
   expect(prefix).not.toMatch(/hidden|Other|Never|XXX/);
-  expect(trace().coreUsage).toEqual({
+  const { core: cards, coreUsage } = trace();
+  expect(
+    cards
+      .filter((card) => !coreUsage.overflowIds.includes(card.id))
+      .map((card) => card.id)
+      .sort(),
+  ).toEqual(["global", "here"]);
+  expect(coreUsage).toEqual({
     usedChars: prefix.length,
     budgetChars: 500,
     overflowIds: ["large"],

@@ -212,7 +212,11 @@ function merge(patch: MemorySettingsPatch, current?: StoredMemorySettings): Stor
         }
       : {
           ...role(
-            current?.extract.source !== "environment" ? current?.extract : undefined,
+            // A model-only edit keeps the displayed environment target and the
+            // variable name (not its value). Opting out retires that fallback.
+            current?.extract.source === "environment" && patch.extract?.mode === "offline"
+              ? undefined
+              : current?.extract,
             patch.extract,
           ),
           source: explicitExtract ? "settings" : "default",

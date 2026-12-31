@@ -332,6 +332,7 @@ export class Server {
               workspace.projectLink?.projectId,
               () =>
                 supportsRecall(workspace, agentId) && !workspace.isArchived && this.dispatchAllowed,
+              () => workspace.memoryQuery(agentId),
             )
           : undefined;
     this.projects = new ProjectManager(baseDir, projectHost);

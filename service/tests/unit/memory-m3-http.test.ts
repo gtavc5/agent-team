@@ -298,6 +298,28 @@ describe("M3 HTTP routes: Archive Restore, JSONL Export round-trip, Sleep & Chan
     expect(memory.getCardDetail(oldUnprotected.id)?.supersededBy).toBeNull();
   });
 
+  it("previews Sleep against the same effective budget as live recall", async () => {
+    const { memory, port } = await startMemoryHttpServer({
+      config: { enabled: true, budget_chars: 200 },
+    });
+    for (const id of ["rule-a", "rule-b"]) {
+      memory.createCard({
+        id,
+        track: "behavior",
+        content: "Never deploy without approval. Review logs before deployment.",
+        protected: false,
+      });
+    }
+    const preview = async () => {
+      const response = await loopbackRequest(port, "/api/memory/sleep/dry-run", { method: "POST" });
+      expect(response.status).toBe(200);
+      return JSON.parse(response.body.toString("utf8")) as SleepRunSummary;
+    };
+    expect(await preview()).toMatchObject({ clustersFound: 1, behaviorCardsArchived: 0 });
+    await memory.updateSettings({ retrieval: { budgetChars: 2400 } });
+    expect(await preview()).toMatchObject({ clustersFound: 1, behaviorCardsArchived: 2 });
+  });
+
   it("handles Channel B dry-run, run, status, and cancel over HTTP", async () => {
     const { memory, port } = await startMemoryHttpServer();
     const mdContent = [

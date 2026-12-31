@@ -24,8 +24,6 @@ export interface PanelTool {
 export type PiMemoryRequest =
   | {
       kind: "plan";
-      lastUserTurn: string;
-      recentTurns: string[];
       compacted: boolean;
       availableTokens: number;
     }

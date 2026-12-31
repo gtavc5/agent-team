@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { setImmediate, setTimeout as wait } from "node:timers/promises";
+import { setImmediate } from "node:timers/promises";
 import type {
   MemoryCard,
   MemoryJobSummary,
@@ -14,6 +14,7 @@ import type {
   SleepStage,
   SleepStatusResponse,
 } from "../../../shared/memory";
+import { memoryJobTarget, requestMemoryDraft, MemoryDraftError } from "./provider";
 import { cardIndexText, renderCardForPrompt } from "./render";
 import {
   loadMemorySettings,
@@ -146,98 +147,6 @@ export class OfflineSleepSynthesizer implements SleepSynthesizer {
       .map((s, i) => `${sections[i]}:${s.startsWith("\n") ? "" : " "}${s}`)
       .join("\n");
     return { title, content, scopeCondition };
-  }
-}
-
-// Both batch jobs must pin a non-secret target and resolve credentials before yielding.
-export function memoryJobTarget(
-  { mode, baseUrl, model }: MemoryTarget,
-  expected?: MemoryTarget,
-): MemoryTarget {
-  if (
-    expected !== undefined &&
-    (!expected ||
-      expected.mode !== mode ||
-      expected.baseUrl !== baseUrl ||
-      expected.model !== model)
-  )
-    throw new MemoryStateConflictError("Memory target changed; refresh settings and try again");
-  const url = URL.parse(baseUrl);
-  if (
-    (mode === "openai-compatible" && (!baseUrl || !model)) ||
-    (baseUrl &&
-      (!url ||
-        !["https:", "http:"].includes(url.protocol) ||
-        url.username ||
-        url.password ||
-        url.search ||
-        url.hash))
-  )
-    throw new RangeError("Invalid memory endpoint or model");
-  return { mode, baseUrl, model };
-}
-
-export class MemoryDraftError extends Error {
-  constructor(
-    message: string,
-    readonly fatal = false,
-  ) {
-    super(message);
-  }
-}
-
-// Retry only explicit throttling/server failures, never an ambiguous transport failure.
-export async function requestMemoryDraft(
-  target: MemoryTarget,
-  key: string | null,
-  messages: { role: string; content: string }[],
-  signal: AbortSignal,
-): Promise<unknown> {
-  const deadline = AbortSignal.any([signal, AbortSignal.timeout(60000)]);
-  const body = JSON.stringify({ model: target.model, messages });
-  try {
-    for (let attempt = 0; ; attempt++) {
-      const response = await fetch(`${target.baseUrl}/chat/completions`, {
-        method: "POST",
-        redirect: "error",
-        signal: deadline,
-        headers: {
-          "Content-Type": "application/json",
-          ...(key ? { Authorization: `Bearer ${key}` } : {}),
-        },
-        body,
-      });
-      if (!response.ok) {
-        await response.body?.cancel();
-        const retry = response.status === 429 || response.status >= 500;
-        const header = response.headers.get("retry-after");
-        const delay =
-          header && !Number.isFinite(Number(header))
-            ? Date.parse(header) - Date.now()
-            : Number(header) * 1000;
-        if (!retry || attempt >= 2 || delay > 10000)
-          throw new MemoryDraftError(`Memory provider HTTP ${response.status}`, !retry);
-        await wait(Math.max(250 * 2 ** attempt, delay || 0), undefined, { signal: deadline });
-        continue;
-      }
-      const result = (await response.json()) as { choices?: { message?: { content?: unknown } }[] };
-      const content = result?.choices?.[0]?.message?.content;
-      if (typeof content !== "string")
-        throw new MemoryDraftError("Invalid memory provider response");
-      const text = content.trim();
-      const fenced = /^```(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n```$/i.exec(text);
-      return JSON.parse(fenced?.[1] ?? text) as unknown;
-    }
-  } catch (error) {
-    signal.throwIfAborted();
-    if (error instanceof MemoryDraftError) throw error;
-    throw new MemoryDraftError(
-      deadline.aborted
-        ? "Memory provider timeout"
-        : error instanceof SyntaxError
-          ? "Invalid memory provider JSON"
-          : "Memory provider request failed",
-    );
   }
 }
 

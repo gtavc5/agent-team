@@ -66,16 +66,17 @@ it("recalls the authored note without learning the highlighted reply", async () 
       expect(submission.content).toContain("prefer red");
       expect(memory.store.getWatermark("extract:chat")).toBe(submission.id);
       const session = ws.agents.get("pilot-agent")!.session as FakeSession;
-      const plan = await session.panelTools!.memory!(
-        {
-          kind: "plan",
-          lastUserTurn: "blue",
-          recentTurns: [],
-          compacted: false,
-          availableTokens: 2000,
-        },
-        "pilot-agent",
-      );
+      // The Pi bridge asks for a projection, not a search for its assembled prompt.
+      const recall = () =>
+        session.panelTools!.memory!(
+          {
+            kind: "plan",
+            compacted: false,
+            availableTokens: 2000,
+          },
+          "pilot-agent",
+        );
+      const plan = await recall();
       expect(plan?.tail).toContain("I prefer blue.");
       await session.panelTools!.memory!(
         {
@@ -98,16 +99,7 @@ it("recalls the authored note without learning the highlighted reply", async () 
       await section.getByRole("button", { name: "Session Block" }).click();
       await section.getByRole("button", { name: "Blocked in session 1" }).waitFor();
       expect(memory.listCards().cards[0]).toMatchObject({ status: "active", version: 1 });
-      const nextPlan = await session.panelTools!.memory!(
-        {
-          kind: "plan",
-          lastUserTurn: "blue",
-          recentTurns: [],
-          compacted: false,
-          availableTokens: 2000,
-        },
-        "pilot-agent",
-      );
+      const nextPlan = await recall();
       expect(nextPlan?.tail).toBe("");
       await section.getByRole("button", { name: "Unblock" }).click();
       await section.getByRole("button", { name: "Edit", exact: true }).click();
@@ -127,16 +119,13 @@ it("recalls the authored note without learning the highlighted reply", async () 
       await section.getByText("Added to library").waitFor();
       const corrected = memory.listCards({ q: "concise" }).cards[0];
       expect(corrected).toMatchObject({ protected: true, alwaysOnCore: false });
-      const last = await session.panelTools!.memory!(
-        {
-          kind: "plan",
-          lastUserTurn: "concise",
-          recentTurns: [],
-          compacted: false,
-          availableTokens: 2000,
-        },
-        "pilot-agent",
-      );
+      session.isRunning = false;
+      const composer = page.locator("textarea.chat-input");
+      await composer.fill("concise reviews");
+      await composer.press("Enter");
+      await vi.waitFor(() => expect(session.sent.at(-1)).toBe("concise reviews"));
+      const last = await recall();
+      expect(last?.tail).toContain(corrected.content);
       await session.panelTools!.memory!(
         {
           kind: "metrics",
@@ -150,8 +139,9 @@ it("recalls the authored note without learning the highlighted reply", async () 
         "pilot-agent",
       );
       await section.getByText("Revoked").waitFor();
-      await section.getByText("Injected").first().click();
-      await section.getByRole("button", { name: "Mark Superseded" }).first().click();
+      const latest = section.locator(".mem-trace-turn").first();
+      await latest.getByText("Injected").first().click();
+      await latest.getByRole("button", { name: "Mark Superseded" }).click();
       await vi.waitFor(() => expect(memory.store.getCard(corrected.id)?.status).toBe("superseded"));
     },
     { timezoneId: "Asia/Shanghai" },

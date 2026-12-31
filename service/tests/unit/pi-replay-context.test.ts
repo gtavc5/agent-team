@@ -176,8 +176,8 @@ it("replans ephemeral memory after compaction and JSONL reopen without duplicati
   session = SessionManager.open(file);
   const next = await projectPiMemory(project(), model, "", (request) => {
     expect(request.compacted).toBe(true);
-    expect(request.recentTurns).toEqual([]);
-    expect(request.lastUserTurn).toBe("");
+    expect(request).not.toHaveProperty("recentTurns");
+    expect(request).not.toHaveProperty("lastUserTurn");
     return Promise.resolve({ traceId: "two", prefix: "", tail: "replacement" });
   });
   expect(JSON.stringify(next.messages)).not.toMatch(/memory prefix|memory tail/);

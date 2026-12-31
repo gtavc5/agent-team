@@ -26,7 +26,12 @@ import { MemoryExtractor } from "./extract";
 import { commitImport, dryRunImport } from "./importer";
 import { cardContentHash, cardIndexText } from "./render";
 import { searchMemories } from "./retrieval";
-import { loadMemorySettings, loadStoredMemorySettings, saveMemorySettings } from "./settings";
+import {
+  loadMemorySettings,
+  loadStoredMemorySettings,
+  resolveExtractTarget,
+  saveMemorySettings,
+} from "./settings";
 import { SessionRecall, type RecallOptions } from "./recall";
 import { SleepManager, type SleepSynthesizer } from "./sleep";
 import { MemoryStore, type ListCardsQuery } from "./store";
@@ -84,8 +89,10 @@ export class MemoryService {
     this.onEvent = options?.onEvent;
     this.store = new MemoryStore(baseDir);
     this.store.interruptRunningJobs();
-    this.extractor = new MemoryExtractor(this.store, () =>
-      this.emit({ kind: "cards_changed", reason: "extract" }),
+    this.extractor = new MemoryExtractor(
+      this.store,
+      () => this.emit({ kind: "cards_changed", reason: "extract" }),
+      () => resolveExtractTarget(baseDir),
     );
     this.capture = this.extractor.capture;
     this.embedder = new MemoryEmbedder(baseDir, {
@@ -99,6 +106,7 @@ export class MemoryService {
     this.sleep = new SleepManager(this.store, {
       baseDir,
       getActiveModelId: () => this.embedder.getActiveModelId(),
+      getRetrieval: () => this.retrieval,
       onEvent: (event) => this.emit(event),
       synthesizer: options?.sleepSynthesizer,
     });
@@ -118,20 +126,18 @@ export class MemoryService {
   }
 
   getSettings(): { settings: MemorySettings; embedder: EmbedderRuntimeStatus } {
-    return {
-      settings: loadMemorySettings(this.baseDir, this.overrides),
-      embedder: this.embedder.getStatusSync(),
-    };
+    const settings = loadMemorySettings(this.baseDir, this.overrides);
+    settings.extract.lastError = this.extractor.lastError;
+    settings.extract.lastErrorAt = this.extractor.lastErrorAt;
+    return { settings, embedder: this.embedder.getStatusSync() };
   }
 
   async getSettingsWithProbe(): Promise<{
     settings: MemorySettings;
     embedder: EmbedderRuntimeStatus;
   }> {
-    return {
-      settings: loadMemorySettings(this.baseDir, this.overrides),
-      embedder: await this.embedder.checkStatus(),
-    };
+    await this.embedder.checkStatus();
+    return this.getSettings();
   }
 
   async updateSettings(patch: MemorySettingsPatch): Promise<{
@@ -139,11 +145,10 @@ export class MemoryService {
     embedder: EmbedderRuntimeStatus;
   }> {
     const prevStored = loadStoredMemorySettings(this.baseDir);
-    const settings = saveMemorySettings(this.baseDir, patch);
+    saveMemorySettings(this.baseDir, patch);
     // Only explicit PATCH fields supersede the startup config until restart.
     for (const key of Object.keys(patch.retrieval ?? {}) as (keyof MemoryRetrievalSettings)[])
       delete this.overrides[key];
-    Object.assign(settings.retrieval, this.overrides);
     const nextStored = loadStoredMemorySettings(this.baseDir);
     const engineChanged =
       prevStored.embedderMode !== nextStored.embedderMode ||
@@ -157,8 +162,9 @@ export class MemoryService {
       await this.embedder.unload();
       await active?.promise.catch(() => undefined);
     }
-    this.sleep.refreshSchedule();
-    return { settings, embedder: this.embedder.getStatusSync() };
+    if (!isDeepStrictEqual(prevStored.sleep, nextStored.sleep)) this.sleep.refreshSchedule();
+    this.emit({ kind: "cards_changed", reason: "settings" });
+    return this.getSettings();
   }
 
   getStats(): MemoryStats {

@@ -99,7 +99,16 @@ describe("state/memory.db, retrieval, Channel A import & dual-mode Embedder", ()
     const svc = new MemoryService(testDirectory("memory-tools-"), { sessionState: () => state });
     onTestFinished(() => svc.close());
     await svc.updateSettings({ embedderMode: "fts-only" });
-    const set = { instructions: "", ...svc.recall.tools("chat", "a", "here", () => true) };
+    const set = {
+      instructions: "",
+      ...svc.recall.tools(
+        "chat",
+        "a",
+        "here",
+        () => true,
+        () => ({ id: "turn", recentTurns: ["审稿"] }),
+      ),
+    };
     const call = async (name: string, params: Record<string, unknown>) =>
       dispatchPanelTool(
         set,
@@ -178,12 +187,10 @@ describe("state/memory.db, retrieval, Channel A import & dual-mode Embedder", ()
     expect(await search(true)).not.toContain("核对原文");
     const request = {
       kind: "plan",
-      lastUserTurn: "审稿",
-      recentTurns: [],
       compacted: false,
       availableTokens: 2048,
     } as const;
-    const plan = () => set.memory!({ ...request, recentTurns: [] }, "a");
+    const plan = () => set.memory!(request, "a");
     expect((await plan())?.tail).toContain("先查引用");
     expect(JSON.stringify(await plan())).not.toMatch(/候选稿|其他项目|核对原文|hidden-receipt/);
     svc.recall.block("chat", "a", "locked", false);
@@ -256,6 +263,16 @@ describe("state/memory.db, retrieval, Channel A import & dual-mode Embedder", ()
     expect(svc.listCards().cards).toMatchObject([
       { content: "I prefer plain text.", projectScope: "p" },
     ]);
+    await svc.updateSettings({
+      shared: { baseUrl: `http://127.0.0.1:${port}/v1` },
+      extract: { connection: "shared", mode: "openai-compatible", model: "selected" },
+    });
+    svc.capture({ ...source, messageId: "4", text: "I prefer metric units." });
+    await vi.waitFor(() => expect(requests).toHaveLength(2));
+    expect(JSON.parse(requests[1])).toMatchObject({ model: "selected" });
+    await vi.waitFor(() => expect(svc.getSettings().settings.extract.lastError).toContain("503"));
+    expect(svc.getSettings().settings.extract.lastErrorAt).toBeTypeOf("number");
+    expect(svc.store.getWatermark("extract:a")).toBe("3");
   });
 
   it("creates private 0600 memory.db with minimal 6-object schema and repairs permissions", () => {
@@ -1203,6 +1220,15 @@ it("recognizes unchanged native exports without granting write authority to ID-o
   expect(svc.exportCardsJsonl({ status: "active" })).toBe(content);
 });
 
+it("keeps running indexing visible on reconnect even after newer imports fill job history", async () => {
+  const svc = new MemoryService(testDirectory("memory-job-history-"));
+  onTestFinished(() => svc.close());
+  const active = svc.store.createJob("embed_backfill", 100);
+  for (let n = 0; n < 21; n++)
+    svc.commitImport({ content: JSON.stringify([{ id: `row-${n}`, content: `Note ${n}` }]) });
+  expect(svc.listJobs().map((job) => job.id)).toContain(active.id);
+});
+
 it("marks orphaned jobs interrupted on service startup without replaying paused work", async () => {
   const dir = testDirectory("memory-restart-");
   const before = new MemoryService(dir);
@@ -1300,6 +1326,25 @@ it("keeps one private shared credential, independent role opt-ins and destinatio
   });
   saveMemorySettings(dir, { extract: { connection: "custom" } });
   expect(resolveExtractTarget(dir)).toMatchObject({ apiKey: null, baseUrl: "" });
+});
+
+it("keeps the displayed Extract destination and opt-in on a model-only edit of the environment target", () => {
+  const dir = testDirectory("memory-env-model-");
+  vi.stubEnv("YAAT_MEMORY_EXTRACT_BASE_URL", "https://extract.invalid/v1");
+  vi.stubEnv("YAAT_MEMORY_EXTRACT_MODEL", "old");
+  vi.stubEnv("YAAT_MEMORY_EXTRACT_API_KEY", "env-only");
+  onTestFinished(() => {
+    vi.unstubAllEnvs();
+  });
+  saveMemorySettings(dir, { shared: { baseUrl: "https://shared.invalid/v1" } });
+  saveMemorySettings(dir, { extract: { model: "edited" } });
+  expect(resolveExtractTarget(dir)).toEqual({
+    mode: "openai-compatible",
+    model: "edited",
+    baseUrl: "https://extract.invalid/v1",
+    apiKey: "env-only",
+  });
+  expect(fs.readFileSync(yaatLayout(dir).memorySettingsFile, "utf8")).not.toContain("env-only");
 });
 
 it("migrates legacy custom roles without sharing keys or persisting an environment Extract opt-in", () => {

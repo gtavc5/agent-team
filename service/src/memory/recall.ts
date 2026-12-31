@@ -9,7 +9,7 @@ import type {
   MemoryTraceTurn,
   SessionMemoryTrace,
 } from "../../../shared/memory";
-import type { PanelToolset, PiMemoryPlan, PiMemoryRequest } from "../session/panel-tools";
+import type { PanelToolset, PiMemoryPlan } from "../session/panel-tools";
 import { replayTextTokens } from "../session/pi-token-estimate";
 import { renderCardForPrompt } from "./render";
 import {
@@ -78,7 +78,6 @@ function memoryProjection(
 ) {
   const parts = { core: "", relevant: "" };
   const seen = new Set<string>();
-  const overflowIds: string[] = [];
   const include = (card: MemoryCard, core: boolean, reason: string) => {
     const text = renderCardForPrompt(card);
     if (hasReceipts(text)) return skipped?.(card, "Contains source metadata");
@@ -88,8 +87,8 @@ function memoryProjection(
       ? parts[part] + "\n\n" + text
       : `[${core ? "Core" : "Relevant"} memory. Current instructions take precedence.]\n${text}`;
     if (next.length > (core ? CORE_BUDGET : budgetChars)) {
-      if (core) overflowIds.push(card.id);
-      return skipped?.(card, core ? "Outside the Core budget" : "Outside the recall budget");
+      skipped?.(card, core ? "Outside the Core budget" : "Outside the recall budget");
+      return "overflow";
     }
     if (
       replayTextTokens(next) + replayTextTokens(parts[core ? "relevant" : "core"]) >
@@ -99,8 +98,9 @@ function memoryProjection(
     parts[part] = next;
     seen.add(text);
     injected?.(card, reason);
+    return "included";
   };
-  return { include, parts, overflowIds };
+  return { include, parts };
 }
 
 export class SessionRecall {
@@ -136,9 +136,16 @@ export class SessionRecall {
     const state = this.options.sessionState?.(workspaceId, agentId);
     const blocked = blockedMemoryIds(this.service.store, state?.memoryBlockedIds);
     const settings = this.service.retrieval;
-    const core = settings.layout === "off" ? [] : this.core(blocked, projectId);
-    const { include, parts, overflowIds } = memoryProjection(settings.budgetChars);
-    for (const card of core) include(card, true, "Always-on Core");
+    const core: MemoryCard[] = [];
+    const overflowIds: string[] = [];
+    const { include, parts } = memoryProjection(settings.budgetChars);
+    if (settings.layout !== "off") {
+      for (const card of this.core(blocked, projectId)) {
+        const result = include(card, true, "Always-on Core");
+        if (result === "overflow") overflowIds.push(card.id);
+        if (result) core.push(card);
+      }
+    }
     return {
       workspaceId,
       agentId,
@@ -224,9 +231,8 @@ export class SessionRecall {
         )
           history.query = { id: query?.id, projectId, vectors: new Map() };
         const plan = await this.plan(
-          memoryQuery
-            ? { ...request, recentTurns, lastUserTurn: recentTurns.at(-1) ?? "" }
-            : request,
+          request.availableTokens,
+          recentTurns,
           turn,
           history.turns[0],
           state,
@@ -330,7 +336,8 @@ export class SessionRecall {
   }
 
   private async plan(
-    request: Extract<PiMemoryRequest, { kind: "plan" }>,
+    availableTokens: number,
+    recentTurns: string[],
     turn: MemoryTraceTurn,
     previous: MemoryTraceTurn | undefined,
     state: SessionState,
@@ -352,8 +359,8 @@ export class SessionRecall {
             this.service.embedder,
             settings,
             {
-              lastUserTurn: request.lastUserTurn,
-              recentTurns: request.recentTurns,
+              lastUserTurn: recentTurns.at(-1) ?? "",
+              recentTurns,
               sessionBlockedIds: state.memoryBlockedIds,
             },
             {
@@ -372,7 +379,7 @@ export class SessionRecall {
     const blocked = blockedMemoryIds(this.service.store, state.memoryBlockedIds);
     const { parts, include } = memoryProjection(
       settings.budgetChars,
-      request.availableTokens,
+      availableTokens,
       skipped,
       (card, reason) => turn.entries.push(entry(card, "injected", reason)),
     );

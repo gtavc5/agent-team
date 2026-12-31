@@ -1,6 +1,5 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { setTimeout as wait } from "node:timers/promises";
 import { Worker } from "node:worker_threads";
 import type { EmbedderDownloadProgress, EmbedderRuntimeStatus } from "../../../shared/memory";
 import {
@@ -14,6 +13,7 @@ import {
   type EmbedWorkerRequest,
   type EmbedWorkerResponse,
 } from "./embed-worker";
+import { postMemoryBatch } from "./provider";
 import type { QueryEmbedder } from "./retrieval";
 import {
   loadStoredMemorySettings,
@@ -40,16 +40,6 @@ function modelIdentity(stored: StoredMemorySettings): string | null {
   const { baseUrl, model, dimensions } = stored.openaiCompatible;
   if (!baseUrl || !model) return null;
   return `openai:${dimensions === null ? "" : `${dimensions}:`}${baseUrl}:${model}`;
-}
-
-function retryDelay(response: Response, attempt: number): number {
-  const value = response.headers.get("retry-after")?.trim();
-  if (value) {
-    if (/^\d+(?:\.\d+)?$/.test(value)) return Number(value) * 1000;
-    const at = Date.parse(value);
-    if (Number.isFinite(at)) return Math.max(0, at - Date.now());
-  }
-  return 250 * 2 ** attempt;
 }
 
 export interface MemoryEmbedderOptions {
@@ -494,9 +484,6 @@ export class MemoryEmbedder implements QueryEmbedder {
     // OpenAI-compatible HTTP endpoint (on-demand; degrades cleanly to FTS5 if unreachable).
     const endpoint = `${stored.openaiCompatible.baseUrl}/embeddings`;
     const apiKey = resolveOpenAiApiKey(stored);
-    const headers: Record<string, string> = { "Content-Type": "application/json" };
-    if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
-
     const body: Record<string, unknown> = {
       model: stored.openaiCompatible.model,
       input: texts,
@@ -510,66 +497,47 @@ export class MemoryEmbedder implements QueryEmbedder {
     let failure = "request failed";
     let status: number | null = null;
     try {
-      const serialized = JSON.stringify(body);
-      for (let attempt = 0; ; attempt++) {
-        const response = await fetch(endpoint, {
-          method: "POST",
-          headers,
-          body: serialized,
-          signal,
-          redirect: "error",
-        });
-        if (!response.ok) {
-          status = response.status;
-          failure = `HTTP ${status}`;
-          void response.body?.cancel().catch(() => undefined);
-          if (attempt < 2 && (status === 429 || status >= 500)) {
-            const delay = retryDelay(response, attempt);
-            // Don't retry earlier than requested, or hold the whole queue indefinitely.
-            if (delay <= 10_000) {
-              await wait(delay, undefined, { signal });
-              continue;
-            }
-          }
-          throw new Error(failure);
-        }
-        status = null;
-        failure = "invalid embeddings response";
-        const payload = (await response.json()) as {
-          data?: Array<{ index?: number; embedding?: number[] }>;
-        };
-        signal.throwIfAborted();
-        const data = payload.data;
-        if (!Array.isArray(data) || data.length !== texts.length) throw new Error(failure);
-        // Unindexed compatible responses may be ordered. Mixed, missing or
-        // duplicate indices in an indexed response cannot identify a card.
-        if (data.some((item) => item.index !== undefined)) {
-          data.sort((a, b) => Number(a.index) - Number(b.index));
-          if (data.some((item, index) => item.index !== index)) throw new Error(failure);
-        }
-        const dimensions =
-          stored.openaiCompatible.dimensions ??
-          (this.loadedModelId === activeModelId ? this.loadedDimensions : null) ??
-          data[0].embedding?.length;
-        if (!dimensions) throw new Error(failure);
-        const vectors = data.map(({ embedding }) => {
-          if (
-            !Array.isArray(embedding) ||
-            embedding.length !== dimensions ||
-            !embedding.every((n) => Number.isFinite(n) && Number.isFinite(Math.fround(n)))
-          )
-            throw new Error(failure);
-          const vector = Float32Array.from(embedding);
-          if (!vector.some((n) => n !== 0)) throw new Error(failure);
-          return l2Normalize(vector);
-        });
-        if (this.getActiveModelId() !== activeModelId) return null;
-        this.loadedModelId = activeModelId;
-        this.loadedDimensions = dimensions;
-        this.lastFallbackReason = null;
-        this.emitStatus();
-        return { modelId: activeModelId, dimensions, vectors };
+      const response = await postMemoryBatch(endpoint, apiKey, body, signal);
+      if (!response.ok) {
+        status = response.status;
+        failure = `HTTP ${status}`;
+        throw new Error(failure);
       }
+      failure = "invalid embeddings response";
+      const payload = (await response.json()) as {
+        data?: Array<{ index?: number; embedding?: number[] }>;
+      };
+      signal.throwIfAborted();
+      const data = payload.data;
+      if (!Array.isArray(data) || data.length !== texts.length) throw new Error(failure);
+      // Unindexed compatible responses may be ordered. Mixed, missing or
+      // duplicate indices in an indexed response cannot identify a card.
+      if (data.some((item) => item.index !== undefined)) {
+        data.sort((a, b) => Number(a.index) - Number(b.index));
+        if (data.some((item, index) => item.index !== index)) throw new Error(failure);
+      }
+      const dimensions =
+        stored.openaiCompatible.dimensions ??
+        (this.loadedModelId === activeModelId ? this.loadedDimensions : null) ??
+        data[0].embedding?.length;
+      if (!dimensions) throw new Error(failure);
+      const vectors = data.map(({ embedding }) => {
+        if (
+          !Array.isArray(embedding) ||
+          embedding.length !== dimensions ||
+          !embedding.every((n) => Number.isFinite(n) && Number.isFinite(Math.fround(n)))
+        )
+          throw new Error(failure);
+        const vector = Float32Array.from(embedding);
+        if (!vector.some((n) => n !== 0)) throw new Error(failure);
+        return l2Normalize(vector);
+      });
+      if (this.getActiveModelId() !== activeModelId) return null;
+      this.loadedModelId = activeModelId;
+      this.loadedDimensions = dimensions;
+      this.lastFallbackReason = null;
+      this.emitStatus();
+      return { modelId: activeModelId, dimensions, vectors };
     } catch {
       if (options?.signal?.aborted) return null;
       // Provider payloads and even fetch/JSON errors can echo authorization headers.

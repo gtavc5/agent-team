@@ -6,17 +6,6 @@ type Candidate = { track: MemoryTrack; content: string };
 
 type ExtractTarget = MemoryTarget & { apiKey: string | null };
 
-function environmentTarget(): ExtractTarget {
-  const baseUrl = process.env.YAAT_MEMORY_EXTRACT_BASE_URL?.trim() ?? "";
-  const model = process.env.YAAT_MEMORY_EXTRACT_MODEL?.trim() ?? "";
-  return {
-    mode: baseUrl && model ? "openai-compatible" : "offline",
-    baseUrl,
-    model,
-    apiKey: process.env.YAAT_MEMORY_EXTRACT_API_KEY ?? null,
-  };
-}
-
 // Only undecided prose (undefined) may be sent to the classifier.
 function localDecision(text: string): Candidate | null | undefined {
   // Decline ambiguous mixed input, common transcript wrappers and apparent
@@ -104,7 +93,7 @@ export class MemoryExtractor {
   constructor(
     private readonly store: MemoryStore,
     private readonly changed: () => void,
-    private readonly target: () => ExtractTarget = environmentTarget,
+    private readonly target: () => ExtractTarget,
   ) {}
 
   // Preserve delivery order per session even when model calls take different

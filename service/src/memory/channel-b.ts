@@ -22,7 +22,7 @@ import {
   resolveChannelBDistillerApiKey,
   type StoredMemorySettings,
 } from "./settings";
-import { memoryJobTarget, requestMemoryDraft, MemoryDraftError } from "./sleep";
+import { memoryJobTarget, requestMemoryDraft, MemoryDraftError } from "./provider";
 import { MemoryStateConflictError, type MemoryStore } from "./store";
 
 const VALID_SOURCES: ReadonlySet<string> = new Set<ChannelBSourceType>([

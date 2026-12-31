@@ -1351,7 +1351,11 @@ export class MemoryStore {
 
   listJobs(limit = 20): MemoryJobSummary[] {
     const rows = this.db
-      .prepare("SELECT * FROM memory_jobs ORDER BY started_at DESC LIMIT ?")
+      // Reconnect must recover live controls even after many short imports.
+      .prepare(
+        `SELECT * FROM memory_jobs
+        ORDER BY status IN ('running','paused','pending') DESC, started_at DESC, rowid DESC LIMIT ?`,
+      )
       .all(Math.max(1, Math.min(100, limit))) as unknown as JobRow[];
     return rows.map(rowToJob);
   }

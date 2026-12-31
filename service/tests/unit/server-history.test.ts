@@ -378,8 +378,6 @@ it("keeps cancelled drafts out of extraction and the Pi memory plan", async () =
   const plan = await session.panelTools!.memory!(
     {
       kind: "plan",
-      lastUserTurn: "my preferred color",
-      recentTurns: [],
       compacted: false,
       availableTokens: 2048,
     },

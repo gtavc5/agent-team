@@ -865,16 +865,9 @@ it("isolates always-on Core rules from non-Core merges and enforces the 500-char
   };
 
   const tools = service.recall.tools("ws-1", "agent-1", undefined, () => true);
-  const beforePlan = await tools.memory!(
-    {
-      kind: "plan",
-      lastUserTurn: "Summarize the patch.",
-      recentTurns: [],
-      compacted: false,
-      availableTokens: 4000,
-    },
-    "agent-1",
-  );
+  const plan = () =>
+    tools.memory!({ kind: "plan", compacted: false, availableTokens: 4000 }, "agent-1");
+  const beforePlan = await plan();
   expect(beforePlan?.prefix).toContain(coreRule.content);
 
   service.sleep.startRun({ tracks: "behavior" }, { externalVectors: slab });
@@ -886,16 +879,7 @@ it("isolates always-on Core rules from non-Core merges and enforces the 500-char
   expect(service.store.getCard(nearDupNonCore.id)?.status).toBe("active");
   expect(service.store.getCard(nearDupNonCore.id)?.alwaysOnCore).toBe(false);
 
-  const afterPlan = await tools.memory!(
-    {
-      kind: "plan",
-      lastUserTurn: "Summarize the patch.",
-      recentTurns: [],
-      compacted: false,
-      availableTokens: 4000,
-    },
-    "agent-1",
-  );
+  const afterPlan = await plan();
   expect(afterPlan?.prefix).toContain(coreRule.content);
 
   // Two Core rules whose combined synthesis exceeds 500 chars must ALSO remain active & unmerged.
@@ -960,16 +944,9 @@ it("never lets a Core merge evict another active protected Core rule from the sh
   });
 
   const tools = service.recall.tools("ws-1", "agent-1", undefined, () => true);
-  const beforePlan = await tools.memory!(
-    {
-      kind: "plan",
-      lastUserTurn: "好的",
-      recentTurns: [],
-      compacted: false,
-      availableTokens: 10000,
-    },
-    "agent-1",
-  );
+  const plan = () =>
+    tools.memory!({ kind: "plan", compacted: false, availableTokens: 10000 }, "agent-1");
+  const beforePlan = await plan();
   expect(beforePlan?.prefix).toContain(pre02.content);
   expect(beforePlan?.prefix).toContain(c1.content);
   expect(beforePlan?.prefix).toContain(c2.content);
@@ -979,16 +956,7 @@ it("never lets a Core merge evict another active protected Core rule from the sh
   service.sleep.startRun({ tracks: "behavior" });
   await service.sleep.waitForActiveRun();
 
-  const afterPlan = await tools.memory!(
-    {
-      kind: "plan",
-      lastUserTurn: "好的",
-      recentTurns: [],
-      compacted: false,
-      availableTokens: 10000,
-    },
-    "agent-1",
-  );
+  const afterPlan = await plan();
   expect(afterPlan?.prefix).toContain(pre02.content);
   expect(afterPlan?.prefix).toContain(c1.content);
   expect(service.store.getCard(pre02.id)?.status).toBe("active");

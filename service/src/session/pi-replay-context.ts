@@ -189,8 +189,6 @@ export async function projectPiMemory(
   const availableTokens = Math.max(0, budget - estimate - 24);
   const result = await plan({
     kind: "plan",
-    lastUserTurn: "",
-    recentTurns: [],
     compacted: current.some((m) => m.role === "compactionSummary"),
     availableTokens,
   });
