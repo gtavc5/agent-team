@@ -135,3 +135,13 @@
     animation: none;
   }
 }
+.mem-tool fieldset {
+  min-inline-size: 0;
+  margin: 0;
+  font: inherit;
+}
+.mem-tool .mem-settings {
+  padding: 0;
+  border: none;
+  font-family: var(--font-ui);
+}

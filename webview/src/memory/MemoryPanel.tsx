@@ -17,6 +17,7 @@ import {
 } from "./api";
 import { CardsTab } from "./CardsTab";
 import { ImportTab } from "./ImportTab";
+import { isJobActive } from "./jobs";
 import { BrowserNote, ErrorBanner } from "./primitives";
 import { SandboxTab } from "./SandboxTab";
 import { SessionMemorySection } from "./SessionMemorySection";
@@ -52,50 +53,34 @@ const tabs = (
   ),
 }));
 
-function isTerminal(job: MemoryJobSummary): boolean {
-  return job.status === "completed" || job.status === "failed" || job.status === "cancelled";
+function embeddingJob(job: MemoryJobSummary) {
+  return job.kind === "embed_backfill" || job.kind === "embed_rebuild";
 }
 
-export function reconcileActiveJob(
-  current: MemoryJobSummary | null,
-  incoming: MemoryJobSummary | null,
-  source: "event" | "start" | "poll" = "event",
-): MemoryJobSummary | null {
-  if (!incoming) return current;
+function reconcileEmbeddingJob(current: MemoryJobSummary | null, incoming: MemoryJobSummary) {
   if (!current) return incoming;
+  if (incoming.startedAt < current.startedAt) return current;
   if (current.id === incoming.id) {
-    if (incoming.status === "running") {
-      if (isTerminal(current)) return current;
-      if (current.status === "running" && incoming.processed < current.processed) return current;
-    }
-    return incoming;
-  }
-
-  // A superseded job can finish after its replacement starts, even in the same millisecond.
-  if (current.status === "running") {
-    if (isTerminal(incoming) && incoming.startedAt <= current.startedAt) return current;
-    if (incoming.status === "running" && incoming.startedAt < current.startedAt) return current;
-  }
-  if (source === "start" && isTerminal(current) && current.startedAt > incoming.startedAt)
+    if (incoming.updatedAt < current.updatedAt || !isJobActive(current)) return current;
+    if (isJobActive(incoming) && incoming.processed < current.processed) return current;
+  } else if (
+    incoming.startedAt === current.startedAt &&
+    isJobActive(current) &&
+    !isJobActive(incoming)
+  ) {
+    // A superseded job can finish after its replacement starts, even in the same millisecond.
     return current;
+  }
   return incoming;
 }
 
-export function reconcileJobsSnapshot(
-  current: MemoryJobSummary | null,
-  jobs: readonly MemoryJobSummary[],
-): MemoryJobSummary | null {
-  let running: MemoryJobSummary | null = null;
-  for (const job of jobs) {
-    if (job.status === "running" && (!running || job.startedAt > running.startedAt)) {
-      running = job;
-    }
-  }
-  if (running) return reconcileActiveJob(current, running, "poll");
-  if (!current) return null;
-  const matched = jobs.find((job) => job.id === current.id);
-  if (matched) return reconcileActiveJob(current, matched, "poll");
-  return current.status === "running" ? null : current;
+// Mount on first use; switching tabs must not drop a preview, draft or in-flight command.
+function ToolTab({ active, children }: { active: boolean; children: React.ReactNode }) {
+  const [visited, setVisited] = useState(false);
+  useLayoutEffect(() => {
+    if (active) setVisited(true);
+  }, [active]);
+  return active || visited ? <div hidden={!active}>{children}</div> : null;
 }
 
 export function MemoryPanel({
@@ -174,11 +159,17 @@ export function MemoryPanel({
     embedderRef.current = status;
     setEmbedder(status);
   };
-  const [activeJob, setActiveJob] = useState<MemoryJobSummary | null>(null);
+  const [embedding, setEmbedding] = useState<MemoryJobSummary | null>(null);
   const [libraryError, setLibraryError] = useState<string | null>(null);
   const [libraryLoading, setLibraryLoading] = useState(true);
   const [refreshVersion, setRefreshVersion] = useState(0);
   const refreshCards = () => setRefreshVersion((version) => version + 1);
+  const embeddingEpoch = useRef(0);
+  function receiveEmbeddingJob(job: MemoryJobSummary) {
+    embeddingEpoch.current++;
+    setEmbedding((prev) => reconcileEmbeddingJob(prev, job));
+    if (!isJobActive(job)) refreshCards();
+  }
   const loading = summaryLoading || (ready && (libraryLoading || statsLoading));
 
   useLayoutEffect(() => {
@@ -218,7 +209,7 @@ export function MemoryPanel({
     setLibraryError(null);
     // A live update can overtake the opening HTTP snapshots.
     let receivedStatus = false;
-    let receivedJob = false;
+    const startingEpoch = embeddingEpoch.current;
     const loadSettings = async () => {
       const request = ++settingsRequest.current;
       try {
@@ -232,9 +223,8 @@ export function MemoryPanel({
     };
     reloadSettingsRef.current = loadSettings;
     const unsubscribe = client.subscribeMemoryEvents((event) => {
-      if (event.kind === "job_progress") {
-        receivedJob = true;
-        setActiveJob((prev) => reconcileActiveJob(prev, event.job, "event"));
+      if (event.kind === "job_progress" && embeddingJob(event.job)) {
+        receiveEmbeddingJob(event.job);
       } else if (event.kind === "embedder_status") {
         receivedStatus = true;
         wsStatusEpoch.current++;
@@ -250,13 +240,15 @@ export function MemoryPanel({
         }
       } else if (event.kind === "cards_changed") {
         refreshCards();
+        if (/settings|extract/.test(event.reason)) void loadSettings();
       }
     });
     void Promise.allSettled([
       loadSettings(),
       fetchMemoryJobs(signal).then(({ jobs }) => {
-        if (signal.aborted || receivedJob) return;
-        setActiveJob((prev) => reconcileJobsSnapshot(prev, jobs));
+        if (signal.aborted || startingEpoch !== embeddingEpoch.current) return;
+        const embeddings = jobs.filter(embeddingJob);
+        setEmbedding(embeddings.find(isJobActive) ?? embeddings[0] ?? null);
       }),
     ]).then((results) => {
       if (signal.aborted) return;
@@ -346,49 +338,54 @@ export function MemoryPanel({
                 onDataChanged={refreshCards}
               />
             )}
-            {activeTab === "import" && (
+            <ToolTab active={activeTab === "import"}>
               <ImportTab
                 settings={settings}
                 embedder={embedder}
-                activeJob={activeJob}
+                embeddingJob={embedding}
                 onCommitted={refreshCards}
+                onEmbeddingJob={receiveEmbeddingJob}
+                ready={ready}
               />
-            )}
+            </ToolTab>
             {activeTab === "settings" && !settings && libraryLoading && (
               <BrowserNote role="status">Loading memory settings…</BrowserNote>
             )}
-            {activeTab === "sandbox" && <SandboxTab />}
-            {activeTab === "settings" && snapshot && (
-              <SettingsTab
-                settings={snapshot.settings}
-                stats={stats}
-                settingsModelId={snapshot.embedder.activeModelId}
-                embedder={embedder}
-                activeJob={activeJob}
-                captureStatusEpoch={() => wsStatusEpoch.current}
-                onUpdated={(next, startedEpoch) => {
-                  const live = embedderRef.current;
-                  const overtaken =
-                    wsStatusEpoch.current > startedEpoch &&
-                    (wsStatusEpoch.current > startedEpoch + 1 ||
-                      live?.mode !== next.embedder.mode ||
-                      live?.activeModelId !== next.embedder.activeModelId);
-                  if (overtaken) {
-                    void reloadSettingsRef.current();
+            <ToolTab active={activeTab === "sandbox"}>
+              <SandboxTab settings={settings} ready={ready} />
+            </ToolTab>
+            <ToolTab active={activeTab === "settings"}>
+              {snapshot && (
+                <SettingsTab
+                  settings={snapshot.settings}
+                  stats={stats}
+                  settingsModelId={snapshot.embedder.activeModelId}
+                  embedder={embedder}
+                  embeddingJob={embedding}
+                  captureStatusEpoch={() => wsStatusEpoch.current}
+                  onUpdated={(next, startedEpoch) => {
+                    const live = embedderRef.current;
+                    const overtaken =
+                      wsStatusEpoch.current > startedEpoch &&
+                      (wsStatusEpoch.current > startedEpoch + 1 ||
+                        live?.mode !== next.embedder.mode ||
+                        live?.activeModelId !== next.embedder.activeModelId);
+                    if (overtaken) {
+                      void reloadSettingsRef.current();
+                      refreshCards();
+                      return;
+                    }
+                    settingsRequest.current++;
+                    setSnapshot(next);
+                    updateEmbedder(next.embedder);
                     refreshCards();
-                    return;
-                  }
-                  settingsRequest.current++;
-                  setSnapshot(next);
-                  updateEmbedder(next.embedder);
-                  refreshCards();
-                }}
-                onEmbedderChanged={updateEmbedder}
-                onJobStarted={(job) =>
-                  setActiveJob((prev) => reconcileActiveJob(prev, job, "start"))
-                }
-              />
-            )}
+                  }}
+                  onEmbedderChanged={updateEmbedder}
+                  ready={ready && !libraryLoading}
+                  onEmbeddingJob={receiveEmbeddingJob}
+                />
+              )}
+            </ToolTab>
           </section>
         </>
       )}

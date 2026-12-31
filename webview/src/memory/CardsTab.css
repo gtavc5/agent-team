@@ -1,11 +1,11 @@
 .mem-tab-cards .mem-cards-toolbar {
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
   align-items: stretch;
   & .mem-search-box {
     display: flex;
     align-items: center;
     gap: var(--space-1);
-    flex: 1;
+    flex: 1 1 9rem;
     border-radius: var(--radius);
     &:focus-within {
       outline: 2px solid var(--accent);

@@ -147,15 +147,15 @@ export function triggerUnloadEmbedder(): Promise<EmbedderRuntimeStatus> {
 }
 
 export function triggerRebuildEmbeddings(
-  mode: "rebuild" | "backfill" = "rebuild",
-  target?: { expectedMode?: EmbedderMode; expectedModelId?: string | null },
+  mode: "rebuild" | "backfill",
+  target: { expectedMode: EmbedderMode; expectedModelId: string | null },
 ): Promise<{ job: MemoryJobSummary }> {
   return apiJson("/api/memory/embedder/rebuild", {
     method: "POST",
     body: JSON.stringify({
       mode,
-      ...(target?.expectedMode !== undefined ? { expectedMode: target.expectedMode } : {}),
-      ...(target?.expectedModelId !== undefined ? { expectedModelId: target.expectedModelId } : {}),
+      expectedMode: target.expectedMode,
+      expectedModelId: target.expectedModelId,
     }),
   });
 }
@@ -188,16 +188,16 @@ export function setSessionBlock(
   });
 }
 
-function memoryPost<T>(path: string, body?: unknown): Promise<T> {
-  return apiJson(`/api/memory/${path}`, { method: "POST", body: JSON.stringify(body) });
+function memoryPost<T>(path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
+  return apiJson(`/api/memory/${path}`, { method: "POST", body: JSON.stringify(body), signal });
 }
 export function fetchSleepStatus(signal?: AbortSignal) {
   return apiJson<SleepStatusResponse>("/api/memory/sleep/status", { signal });
 }
-export function dryRunSleep(req: SleepRunRequest = {}) {
-  return memoryPost<SleepRunSummary>("sleep/dry-run", req);
+export function dryRunSleep(req: SleepRunRequest, signal: AbortSignal) {
+  return memoryPost<SleepRunSummary>("sleep/dry-run", req, signal);
 }
-export function startSleepRun(req: SleepRunRequest = {}) {
+export function startSleepRun(req: SleepRunRequest) {
   return memoryPost<{ job: MemoryJobSummary }>("sleep/run", req);
 }
 export function undoSleepRun(jobId: string) {
@@ -217,8 +217,8 @@ export function undoSleepConflictResolution(proposalId: string) {
 export function fetchChannelBStatus(signal?: AbortSignal) {
   return apiJson<ChannelBStatusResponse>("/api/memory/channel-b/status", { signal });
 }
-export function dryRunChannelB(req: ChannelBScanRequest) {
-  return memoryPost<ChannelBDryRunResponse>("channel-b/dry-run", req);
+export function dryRunChannelB(req: ChannelBScanRequest, signal: AbortSignal) {
+  return memoryPost<ChannelBDryRunResponse>("channel-b/dry-run", req, signal);
 }
 export function startChannelBRun(req: ChannelBScanRequest) {
   return memoryPost<{ job: MemoryJobSummary }>("channel-b/run", req);

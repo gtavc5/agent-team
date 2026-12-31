@@ -226,6 +226,23 @@ it("previews and applies the original archive's inferred project restrictions se
       await card.getByRole("button", { name: "Protect card" }).click();
       await card.getByRole("button", { name: "Protect card", pressed: true }).waitFor();
       expect(memory.store.getCard("scope")).toMatchObject({ alwaysOnCore: true, protected: true });
+      const library = page.getByRole("region", { name: "Global Memory Library" });
+      await card.getByRole("button", { name: "Edit card" }).click();
+      await library.getByRole("textbox", { name: /Project ID/ }).fill("repo");
+      await library.getByRole("button", { name: "Save", exact: true }).click();
+      await card.locator(".mem-card-row").getByText("Project: repo").waitFor();
+      expect(memory.store.getCard("scope")?.projectScope).toBe("repo");
+      await library.getByRole("button", { name: "Sandbox" }).click();
+      await library.getByRole("button", { name: "Local preview" }).click();
+      await library.getByText("Zero writes").waitFor();
+      await library.getByRole("button", { name: "Settings" }).click();
+      const shared = library.getByRole("group", { name: "Shared connection", exact: true });
+      await shared.getByLabel("Endpoint Base URL").fill("http://127.0.0.1/v1");
+      await library.getByRole("button", { name: "Sandbox" }).click();
+      await library.getByText("Zero writes").waitFor();
+      await library.getByRole("button", { name: "Settings" }).click();
+      expect(await shared.getByLabel("Endpoint Base URL").inputValue()).toBe("http://127.0.0.1/v1");
+      expect(memory.store.getCard("scope")?.status).toBe("active");
     },
   );
 });

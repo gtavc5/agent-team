@@ -1,3 +1,4 @@
+import type { MemoryCard } from "../../../shared/memory";
 import { useState, type ReactNode } from "react";
 import { Icon, type IconName } from "../ui/Icon";
 
@@ -28,6 +29,23 @@ export function humanCategoryLabel(category: string): string {
   return (
     categoryLabels[category] ??
     category.replace(/[_-]+/g, " ").replace(/\b\w/g, (c) => c.toUpperCase())
+  );
+}
+
+export function ProjectScope({ card }: { card: MemoryCard }) {
+  return (
+    <span className="mem-pill">
+      {card.projectScope ? `Project: ${card.projectScope}` : "Global"}
+    </span>
+  );
+}
+
+export function cardDate(card: MemoryCard) {
+  return (
+    card.asOfRange ||
+    card.asOf ||
+    card.sourceSentAt ||
+    new Date(card.createdAt).toLocaleDateString()
   );
 }
 

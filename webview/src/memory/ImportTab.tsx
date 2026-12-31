@@ -11,7 +11,8 @@ import type {
 } from "../../../shared/memory";
 import { Icon } from "../ui/Icon";
 import "./LibraryTools.css";
-import { cancelMemoryJob, commitMemoryImport, dryRunMemoryImport } from "./api";
+import { EmbeddingProgress, isJobActive } from "./jobs";
+import { commitMemoryImport, dryRunMemoryImport } from "./api";
 import {
   Disclosure,
   ErrorBanner,
@@ -32,11 +33,20 @@ const actionLabels = {
 export interface ImportTabProps {
   settings: MemorySettings | null;
   embedder: EmbedderRuntimeStatus | null;
-  activeJob: MemoryJobSummary | null;
+  embeddingJob: MemoryJobSummary | null;
   onCommitted: () => void;
+  onEmbeddingJob: (job: MemoryJobSummary) => void;
+  ready: boolean;
 }
 
-export function ImportTab({ settings, embedder, activeJob, onCommitted }: ImportTabProps) {
+export function ImportTab({
+  settings,
+  embedder,
+  embeddingJob,
+  onCommitted,
+  onEmbeddingJob,
+  ready,
+}: ImportTabProps) {
   const fileRef = useRef<HTMLInputElement>(null);
   const [dragging, setDragging] = useState(false);
   const [content, setContent] = useState("");
@@ -75,7 +85,7 @@ export function ImportTab({ settings, embedder, activeJob, onCommitted }: Import
   };
 
   const handleFilePick = async (file: File | undefined) => {
-    if (!file) return;
+    if (!file || busy === "commit") return;
     invalidatePreview();
     const seq = previewSeqRef.current;
     setContent("");
@@ -129,14 +139,9 @@ export function ImportTab({ settings, embedder, activeJob, onCommitted }: Import
   };
 
   const report = committed ?? preview;
-  const backfillActive =
-    activeJob &&
-    (activeJob.kind === "embed_backfill" || activeJob.kind === "embed_rebuild") &&
-    activeJob.status === "running";
-
   return (
     <div className="mem-tab-stack mem-tool">
-      <section className="mem-surface">
+      <fieldset className="mem-surface" disabled={busy === "commit"}>
         <input
           ref={fileRef}
           type="file"
@@ -314,30 +319,16 @@ export function ImportTab({ settings, embedder, activeJob, onCommitted }: Import
             </PanelButton>
           )}
         </div>
-      </section>
+      </fieldset>
 
       {error && <ErrorBanner message={error} />}
 
-      {backfillActive && activeJob && (
-        <div className="mem-job-banner" role="status">
-          <div className="mem-job-head">
-            <span>
-              Indexing embeddings ({activeJob.processed.toLocaleString()} /{" "}
-              {activeJob.total.toLocaleString()})
-            </span>
-            <PanelButton icon="close" onClick={() => void cancelMemoryJob(activeJob.id)}>
-              Cancel
-            </PanelButton>
-          </div>
-          <div className="mem-progress-track">
-            <span
-              className="mem-progress-fill"
-              style={{
-                width: `${activeJob.total > 0 ? Math.round((activeJob.processed / activeJob.total) * 100) : 0}%`,
-              }}
-            />
-          </div>
-        </div>
+      {embeddingJob && isJobActive(embeddingJob) && (
+        <EmbeddingProgress
+          key={embeddingJob.id}
+          job={embeddingJob}
+          onEmbeddingJob={onEmbeddingJob}
+        />
       )}
 
       {report && (
@@ -424,7 +415,7 @@ export function ImportTab({ settings, embedder, activeJob, onCommitted }: Import
           )}
         </section>
       )}
-      <ChannelBSection onCompleted={onCommitted} />
+      <ChannelBSection onCompleted={onCommitted} ready={ready} settings={settings?.channelB} />
     </div>
   );
 }

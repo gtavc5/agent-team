@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import type { MemoryCard } from "../../../shared/memory";
 import { Icon } from "../ui/Icon";
 import { fetchMemoryCards, restoreMemoryCard, exportMemoryJsonl } from "./api";
-import { cardHeadline, ErrorBanner, PanelButton } from "./primitives";
+import { cardHeadline, cardDate, ProjectScope, ErrorBanner, PanelButton } from "./primitives";
 import "./ArchiveDrawer.css";
 
 function ExportButton({ status, label }: { status: "all" | "active"; label: string }) {
@@ -55,7 +55,7 @@ export function ArchiveActions({ open, onToggle }: { open: boolean; onToggle: ()
         <Icon name="archive" />
         <span>Archive</span>
       </button>
-      <ExportButton status="active" label="Export" />
+      <ExportButton status="active" label="Export active" />
     </span>
   );
 }
@@ -63,9 +63,11 @@ const filters = { all: "All inactive", archived: "Archived", superseded: "Supers
 type Filter = keyof typeof filters;
 function InactiveList({
   status,
+  refreshVersion,
   onRestored,
 }: {
   status: Exclude<Filter, "all">;
+  refreshVersion: number;
   onRestored: () => void;
 }) {
   const [rows, setRows] = useState<MemoryCard[]>([]);
@@ -77,12 +79,11 @@ function InactiveList({
   useEffect(() => {
     const controller = new AbortController();
     setError("");
-    setTotal(undefined);
     fetchMemoryCards({ status, limit, offset }, controller.signal)
       .then((result) => {
         if (controller.signal.aborted) return;
         if (offset && offset >= result.total) {
-          setOffset(0);
+          setOffset(Math.max(0, Math.ceil(result.total / limit) - 1) * limit);
           return;
         }
         setRows(result.cards);
@@ -92,7 +93,7 @@ function InactiveList({
         if (!controller.signal.aborted) setError(String(e));
       });
     return () => controller.abort();
-  }, [status, offset]);
+  }, [status, offset, refreshVersion]);
   async function restore(id: string) {
     setBusy(true);
     setError("");
@@ -128,7 +129,8 @@ function InactiveList({
                     ? "Archived"
                     : `Superseded by ${card.supersededBy ?? "unknown"}`}
                 </span>
-                <span className="mem-muted">{new Date(card.updatedAt).toLocaleDateString()}</span>
+                <ProjectScope card={card} />
+                <span className="mem-muted">{cardDate(card)}</span>
               </div>
             </article>
           ))}
@@ -163,6 +165,9 @@ export function ArchiveDrawer({
   const [filter, setFilter] = useState<Filter>("all");
   return (
     <section className="mem-surface mem-archive-root" aria-label="Inactive cards">
+      <p className="mem-footnote">
+        Restore keeps any replacement active. Undo a whole run in Sleep.
+      </p>
       <div className="mem-filter-strip">
         {(Object.keys(filters) as Filter[]).map((value) => (
           <button
@@ -181,7 +186,8 @@ export function ArchiveDrawer({
           (filter === "all" || filter === status) && (
             <InactiveList
               status={status}
-              key={`${status}:${refreshVersion}`}
+              key={status}
+              refreshVersion={refreshVersion}
               onRestored={onRestored}
             />
           ),

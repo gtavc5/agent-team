@@ -8,12 +8,20 @@ import type {
   MemoryTrack,
 } from "../../../shared/memory";
 import { Icon } from "../ui/Icon";
-import { createMemoryCard, fetchMemoryCardDetail, fetchMemoryCards, patchMemoryCard } from "./api";
+import {
+  createMemoryCard,
+  fetchMemoryCardDetail,
+  fetchMemoryCards,
+  patchMemoryCard,
+  restoreMemoryCard,
+} from "./api";
 import {
   BrowserNote,
   ErrorBanner,
   PanelButton,
   cardHeadline,
+  cardDate,
+  ProjectScope,
   humanCategoryLabel,
   memoryCategories,
 } from "./primitives";
@@ -24,6 +32,15 @@ type FilterPreset = "all" | "behavior" | "fact" | "core" | "protected" | "archiv
 export interface CardsTabProps {
   refreshVersion: number | null;
   onDataChanged: () => void;
+}
+
+function ProjectField({ value, onChange }: { value: string; onChange: (value: string) => void }) {
+  return (
+    <label className="mem-field">
+      <span className="mem-field-label">Project ID (blank for global)</span>
+      <input className="mem-input" value={value} onChange={(e) => onChange(e.target.value)} />
+    </label>
+  );
 }
 
 export function CardsTab({ refreshVersion, onDataChanged }: CardsTabProps) {
@@ -79,6 +96,7 @@ export function CardsTab({ refreshVersion, onDataChanged }: CardsTabProps) {
   const [draftCategory, setDraftCategory] = useState("preference_taste");
   const [draftContent, setDraftContent] = useState("");
   const [draftScope, setDraftScope] = useState("");
+  const [draftProject, setDraftProject] = useState("");
   const [draftCore, setDraftCore] = useState(false);
   const [draftProtected, setDraftProtected] = useState(true);
 
@@ -89,6 +107,8 @@ export function CardsTab({ refreshVersion, onDataChanged }: CardsTabProps) {
     if (draftTrack !== detail.track) changes.track = draftTrack;
     if (draftCategory.trim() !== detail.category) changes.category = draftCategory.trim();
     if (draftContent.trim() !== detail.content) changes.content = draftContent.trim();
+    if ((draftProject.trim() || null) !== detail.projectScope)
+      changes.projectScope = draftProject.trim() || null;
     if (draftScope.trim() !== detail.scopeCondition) changes.scopeCondition = draftScope.trim();
   }
   const hasSubstantiveChanges = Object.keys(changes).length > 0;
@@ -102,6 +122,7 @@ export function CardsTab({ refreshVersion, onDataChanged }: CardsTabProps) {
   const [newTitle, setNewTitle] = useState("");
   const [newContent, setNewContent] = useState("");
   const [newScope, setNewScope] = useState("");
+  const [newProject, setNewProject] = useState("");
   const [newCore, setNewCore] = useState(false);
 
   const pageSize = 40;
@@ -166,6 +187,7 @@ export function CardsTab({ refreshVersion, onDataChanged }: CardsTabProps) {
     setDraftCategory(card.category);
     setDraftContent(card.content);
     setDraftScope(card.scopeCondition);
+    setDraftProject(card.projectScope ?? "");
     setDraftCore(card.alwaysOnCore);
     setDraftProtected(card.protected);
     setProtectedTouched(false);
@@ -234,7 +256,7 @@ export function CardsTab({ refreshVersion, onDataChanged }: CardsTabProps) {
     void loadDetail(id, true);
   }, [refreshVersion]);
 
-  async function patchCard(targetId: string, patch: MemoryCardPatch) {
+  async function patchCard(targetId: string, patch: MemoryCardPatch | "restore") {
     if (selectedIdRef.current === targetId) {
       invalidateDetailRequest();
       setStaleNotice(null);
@@ -243,7 +265,8 @@ export function CardsTab({ refreshVersion, onDataChanged }: CardsTabProps) {
     setActionError(null);
     setSaving(true);
     try {
-      await patchMemoryCard(targetId, patch);
+      if (patch === "restore") await restoreMemoryCard(targetId);
+      else await patchMemoryCard(targetId, patch);
       if (selectedIdRef.current === targetId) await selectCard(targetId);
       onDataChanged();
     } catch (err) {
@@ -276,10 +299,15 @@ export function CardsTab({ refreshVersion, onDataChanged }: CardsTabProps) {
   };
 
   const handleToggleArchive = (card: MemoryCard) =>
-    patchCard(card.id, {
-      status: card.status === "archived" ? "active" : "archived",
-      expectedVersion: card.version,
-    });
+    patchCard(
+      card.id,
+      card.status !== "active"
+        ? "restore"
+        : {
+            status: "archived",
+            expectedVersion: card.version,
+          },
+    );
 
   const handleCreate = async () => {
     if (!newContent.trim()) return;
@@ -292,6 +320,7 @@ export function CardsTab({ refreshVersion, onDataChanged }: CardsTabProps) {
         title: newTitle.trim(),
         content: newContent.trim(),
         scopeCondition: newScope.trim(),
+        projectScope: newProject.trim() || null,
         alwaysOnCore: newCore,
         protected: true,
       });
@@ -299,6 +328,7 @@ export function CardsTab({ refreshVersion, onDataChanged }: CardsTabProps) {
       setNewTitle("");
       setNewContent("");
       setNewScope("");
+      setNewProject("");
       setNewCore(false);
       if (seq === detailRequestSeqRef.current) await selectCard(created.id);
       onDataChanged();
@@ -331,6 +361,7 @@ export function CardsTab({ refreshVersion, onDataChanged }: CardsTabProps) {
             <Icon name="outline" />
             {humanCategoryLabel(card.category)}
           </span>
+          <ProjectScope card={card} />
           {card.alwaysOnCore && (
             <span className="mem-pill">
               <Icon name="pin" />
@@ -379,15 +410,20 @@ export function CardsTab({ refreshVersion, onDataChanged }: CardsTabProps) {
             </>
           )}
           <PanelButton
-            icon={card.status === "archived" ? "undo" : "archive"}
+            icon={card.status !== "active" ? "undo" : "archive"}
             onClick={() => void handleToggleArchive(card)}
             disabled={saving}
           >
-            {card.status === "archived" ? "Restore" : "Archive"}
+            {card.status !== "active" ? "Restore" : "Archive"}
           </PanelButton>
         </div>
       </div>
 
+      {card.supersededBy && (
+        <p className="mem-footnote">
+          Restore keeps the replacement active. Use Undo in Sleep to reverse a whole run.
+        </p>
+      )}
       {detailNotice && (
         <ErrorBanner
           message={detailNotice}
@@ -458,6 +494,7 @@ export function CardsTab({ refreshVersion, onDataChanged }: CardsTabProps) {
               placeholder="When should this apply or be skipped?"
             />
           </label>
+          <ProjectField value={draftProject} onChange={setDraftProject} />
           <div className="mem-check-group">
             <label className="mem-check">
               <input
@@ -492,8 +529,10 @@ export function CardsTab({ refreshVersion, onDataChanged }: CardsTabProps) {
           )}
           <div className="mem-detail-facts tnum">
             <span>Version {card.version}</span>
-            {card.asOfRange && <span>Observed {card.asOfRange}</span>}
-            {!card.asOfRange && card.asOf && <span>As of {card.asOf}</span>}
+            <span>
+              {card.asOfRange || card.asOf || card.sourceSentAt ? "Observed" : "Created"}{" "}
+              {cardDate(card)}
+            </span>
             <span>{card.hasActiveEmbedding ? "Vector indexed" : "Text indexed"}</span>
           </div>
 
@@ -657,6 +696,8 @@ export function CardsTab({ refreshVersion, onDataChanged }: CardsTabProps) {
               placeholder="When does this apply?"
             />
           </label>
+          <ProjectField value={newProject} onChange={setNewProject} />
+          {editError && <ErrorBanner message={editError} />}
           <div className="mem-create-footer">
             <label className="mem-check">
               <input
@@ -713,8 +754,8 @@ export function CardsTab({ refreshVersion, onDataChanged }: CardsTabProps) {
             cards.map((card) => {
               const isSelected = selectedId === card.id;
               const headline = cardHeadline(card);
-              const archiveLabel = card.status === "archived" ? "Restore" : "Archive";
-              const date = card.asOfRange || card.asOf;
+              const archiveLabel = card.status !== "active" ? "Restore" : "Archive";
+              const date = card.asOfRange || card.asOf || card.sourceSentAt;
               return (
                 <div
                   key={card.id}
@@ -737,6 +778,7 @@ export function CardsTab({ refreshVersion, onDataChanged }: CardsTabProps) {
                     {card.title.trim() && <span className="mem-card-title">{headline}</span>}
                     <span className="mem-card-snippet">{card.content}</span>
                     <span className="mem-card-row-meta">
+                      <ProjectScope card={card} />
                       {card.alwaysOnCore && (
                         <span className="mem-meta-tag">
                           <Icon name="pin" />
@@ -763,7 +805,7 @@ export function CardsTab({ refreshVersion, onDataChanged }: CardsTabProps) {
                       )}
                       <span className="mem-card-date tnum" title={date ? "Observed" : "Created"}>
                         <Icon name="clock" />
-                        {date || new Date(card.createdAt).toLocaleDateString()}
+                        {cardDate(card)}
                       </span>
                     </span>
                   </button>
@@ -825,7 +867,7 @@ export function CardsTab({ refreshVersion, onDataChanged }: CardsTabProps) {
                         disabled={saving || editing || creating}
                         onClick={() => void handleToggleArchive(card)}
                       >
-                        <Icon name={card.status === "archived" ? "undo" : "archive"} />
+                        <Icon name={card.status !== "active" ? "undo" : "archive"} />
                       </button>
                     </div>
                   )}

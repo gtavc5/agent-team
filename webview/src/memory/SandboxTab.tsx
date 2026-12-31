@@ -1,18 +1,29 @@
 import { SleepSection } from "./SleepSection";
 import { useState } from "react";
-import type { RetrievalMode, RetrievalSandboxResponse } from "../../../shared/memory";
+import type {
+  MemorySettings,
+  RetrievalMode,
+  RetrievalSandboxResponse,
+} from "../../../shared/memory";
 import { Icon } from "../ui/Icon";
 import "./LibraryTools.css";
 import { runSandboxSearch } from "./api";
 import {
   BrowserNote,
+  ProjectScope,
   Disclosure,
   ErrorBanner,
   SectionHeader,
   humanCategoryLabel,
 } from "./primitives";
 
-export function SandboxTab() {
+export function SandboxTab({
+  settings,
+  ready,
+}: {
+  settings: MemorySettings | null;
+  ready: boolean;
+}) {
   const [lastTurn, setLastTurn] = useState("");
   const [recentText, setRecentText] = useState("");
   const [mode, setMode] = useState<RetrievalMode>("auto");
@@ -70,6 +81,12 @@ export function SandboxTab() {
             {running ? "Searching…" : "Run"}
           </button>
         </div>
+        <p className="mem-footnote">
+          Searches all projects without session blocks.
+          {settings?.embedderMode === "openai-compatible" &&
+            mode !== "fts" &&
+            ` Sends query text to ${settings.openaiCompatible.baseUrl} (${settings.openaiCompatible.model}).`}
+        </p>
         <Disclosure icon="sliders" label="Conversation and mode">
           <label className="mem-field">
             <span className="mem-field-label">
@@ -142,6 +159,7 @@ export function SandboxTab() {
                     <div className="mem-hit-head">
                       <span className="mem-hit-rank tnum">#{idx + 1}</span>
                       {hit.card.title && <span className="mem-card-title">{hit.card.title}</span>}
+                      <ProjectScope card={hit.card} />
                       <span className="mem-pill">{humanCategoryLabel(hit.card.category)}</span>
                       <span className="mem-hit-score tnum">{hit.finalScore.toFixed(3)}</span>
                     </div>
@@ -196,7 +214,7 @@ export function SandboxTab() {
           )}
         </section>
       )}
-      <SleepSection />
+      <SleepSection ready={ready} settings={settings?.sleep} />
     </div>
   );
 }

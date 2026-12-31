@@ -37,7 +37,14 @@ function routes(handlers: Record<string, (body: unknown) => unknown>) {
 function click(name: string) {
   fireEvent.click(screen.getByRole("button", { name }));
 }
-const endpoint = { mode: "offline", model: "", baseUrl: "", hasApiKey: false, apiKeyEnv: "" };
+const target = { mode: "offline", model: "", baseUrl: "" };
+const endpoint = {
+  ...target,
+  connection: "shared",
+  hasStoredApiKey: false,
+  hasApiKey: false,
+  apiKeyEnv: "",
+};
 const job: MemoryJobSummary = {
   id: "job/1",
   kind: "sleep",
@@ -53,6 +60,8 @@ const job: MemoryJobSummary = {
 };
 const summary = {
   jobId: "old",
+  clustersFound: 1,
+  behaviorCardsArchived: 2,
   startedAt: 1,
   status: "completed",
   canUndo: true,
@@ -102,19 +111,26 @@ const sleep = {
 it("previews Sleep changes without writes, runs and follows live stages", async () => {
   const requests = routes({
     "GET sleep/status": () => sleep,
-    "POST sleep/dry-run": () => summary,
+    "POST sleep/dry-run": () => ({ ...summary, dryRun: true, planId: "local-plan", target }),
     "POST sleep/run": () => ({ job }),
   });
   render(<SleepSection />);
   await screen.findByText("Scheduled");
   expect(screen.getByRole<HTMLInputElement>("switch").checked).toBe(true);
   expect(screen.getByDisplayValue("24h")).toBeTruthy();
-  click("Dry-run");
+  click("Local preview");
   await screen.findByText("Zero writes");
-  for (const label of ["Old host", "New host", "Review policy", "Review before merge"])
+  click("Compare sources and changes");
+  for (const label of ["Old host", "New host"]) expect(screen.getByText(label)).toBeTruthy();
+  click("Next");
+  for (const label of ["Review policy", "Review before merge"])
     expect(screen.getByText(label)).toBeTruthy();
   expect(requests).not.toHaveBeenCalledWith("POST sleep/run", expect.anything());
-  click("Run now");
+  click("Apply reviewed plan");
+  expect(requests).toHaveBeenCalledWith("POST sleep/run", {
+    planId: "local-plan",
+    expectedTarget: target,
+  });
   await screen.findByText("Scanning");
   act(() =>
     notify({
@@ -206,7 +222,7 @@ it("selects all adapters, scans read-only, then pauses, resumes and cancels dist
     "POST jobs/job%2F1/cancel": () => ({ job: { ...running, status: "cancelled", finishedAt: 2 } }),
   });
   render(<ChannelBSection />);
-  await screen.findByText("Distiller endpoint");
+  await screen.findByText(/Saved distiller: Offline/);
   for (const name of ["YAAT", "Pi JSONL", "Codex", "Claude Code", "Alma", "Markdown"]) {
     click(name);
     expect(screen.getByRole("button", { name }).getAttribute("aria-pressed")).toBe("true");
@@ -223,6 +239,7 @@ it("selects all adapters, scans read-only, then pauses, resumes and cancels dist
   expect(requests).toHaveBeenCalledWith("POST channel-b/run", {
     sourceType: "markdown",
     sourcePath: "/logs",
+    expectedTarget: target,
   });
   expect(screen.getByText("Duplicates: 3")).toBeTruthy();
   click("Pause");
@@ -300,43 +317,153 @@ it("opens inactive cards from Cards, restores an archive and downloads both expo
       expect.stringMatching(/^yaat-memories-\d{4}-\d\d-\d\d\.jsonl$/),
     ),
   );
-  click("Export");
+  click("Export active");
   await waitFor(() => expect(objectUrl).toHaveBeenCalledTimes(2));
   expect(requests).toHaveBeenCalledWith("GET export?format=jsonl&status=active", undefined);
 });
 
-it("saves a synthesizer independently of the schedule and clears the draft key", async () => {
-  const requests = routes({
-    "GET sleep/status": () => sleep,
-    "PATCH settings": () => ({ settings: { sleep: sleep.settings } }),
-  });
-  render(<SleepSection />);
-  await screen.findByText("Scheduled");
-  click("Advanced");
-  fireEvent.change(screen.getByLabelText("Synthesizer"), {
-    target: { value: "openai-compatible" },
-  });
-  const key = screen.getByLabelText<HTMLInputElement>("API key");
-  fireEvent.change(key, { target: { value: "draft" } });
-  fireEvent.change(screen.getByLabelText("Base URL"), {
-    target: { value: "https://local.example/v1" },
-  });
-  expect(key.value).toBe("");
-  fireEvent.change(screen.getByLabelText("Model"), { target: { value: "demo" } });
-  fireEvent.change(key, { target: { value: "new-key" } });
-  click("Save settings");
-  await screen.findByText("Settings saved");
-  expect(requests).toHaveBeenCalledWith("PATCH settings", {
-    sleep: {
-      behaviorCosineThreshold: 0.78,
-      maxClusterSize: 20,
-      synthesizer: {
-        mode: "openai-compatible",
-        model: "demo",
-        baseUrl: "https://local.example/v1",
-        apiKey: "new-key",
+const remoteTarget = {
+  mode: "openai-compatible",
+  model: "chat",
+  baseUrl: "https://provider.example/v1",
+};
+const remoteEndpoint = { ...endpoint, ...remoteTarget };
+
+it("keeps local comparison free, requests a review-only job, and applies the returned plan without regenerating", async () => {
+  const candidate = {
+    avgCosine: 0.9,
+    sources: [
+      {
+        id: "a",
+        title: "Review first",
+        content: "All source lines\nremain visible",
+        version: 2,
+        scopeCondition: "On main",
       },
+      { id: "b", title: "Before merge", content: "Review before merge", version: 3 },
+    ],
+  };
+  const local = {
+    ...summary,
+    canUndo: false,
+    dryRun: true,
+    target: remoteTarget,
+    candidates: [candidate],
+    behaviorMerges: [],
+    factDiffs: [],
+  };
+  const draft = {
+    ...local,
+    jobId: job.id,
+    behaviorMerges: summary.behaviorMerges,
+    planId: "verified",
+  };
+  let reviewed = false;
+  const requests = routes({
+    "GET sleep/status": () => ({
+      ...sleep,
+      settings: { ...sleep.settings, synthesizer: remoteEndpoint },
+      history: reviewed ? [draft] : [],
+    }),
+    "POST sleep/dry-run": () => local,
+    "POST sleep/run": () => {
+      reviewed = true;
+      return { job: { ...job, status: "completed", finishedAt: 3 } };
     },
   });
-  expect(screen.queryByDisplayValue("new-key")).toBeNull();
+  render(<SleepSection />);
+  await screen.findByText(/Saved synthesizer: chat/);
+  click("Local preview");
+  await screen.findByText("Zero writes");
+  expect(requests).toHaveBeenLastCalledWith("POST sleep/dry-run", { expectedTarget: remoteTarget });
+  click("Compare sources and changes");
+  expect(screen.getByText("All source lines remain visible")).toBeTruthy();
+  expect(screen.getByText("On main")).toBeTruthy();
+  expect(screen.queryByText("Apply reviewed plan")).toBeNull();
+  click("Generate paid draft");
+  expect(screen.getByRole("dialog").textContent).toContain(remoteTarget.baseUrl);
+  click("Cancel");
+  expect(requests).not.toHaveBeenCalledWith("POST sleep/run", expect.anything());
+  click("Generate paid draft");
+  click("Generate draft");
+  await screen.findByText("Review draft · not applied");
+  expect(requests).toHaveBeenCalledWith("POST sleep/run", {
+    reviewOnly: true,
+    expectedTarget: remoteTarget,
+  });
+  click("Compare sources and changes");
+  expect(screen.getByText("Review policy")).toBeTruthy();
+  expect(screen.getByText("On main")).toBeTruthy();
+  click("Apply reviewed plan");
+  expect(requests).toHaveBeenLastCalledWith("POST sleep/run", {
+    planId: "verified",
+    expectedTarget: remoteTarget,
+  });
+});
+
+it("requires a fresh scan and confirms a bounded transfer separately from the offline estimate", async () => {
+  const scan = {
+    filesScanned: 1,
+    sessionsFound: 2,
+    filteredNoiseCount: 0,
+    filteredReasons: {},
+    duplicateChunks: 1,
+    eligibleChunks: 4,
+    newChunks: 3,
+    estimatedCards: 1,
+    warnings: [],
+    sample: [],
+  };
+  const requests = routes({
+    "GET channel-b/status": () => ({ ...channelStatus, settings: { distiller: remoteEndpoint } }),
+    "POST channel-b/dry-run": () => scan,
+    "POST channel-b/run": () => ({
+      job: {
+        ...job,
+        kind: "channel_b",
+        status: "failed",
+        total: 3,
+        processed: 2,
+        failed: 1,
+        detail: { target: remoteTarget, cardsCreated: 1, warnings: ["Skipped damaged source"] },
+        error: "Provider unavailable",
+      },
+    }),
+  });
+  render(<ChannelBSection />);
+  await screen.findByText(/Saved distiller: chat/);
+  const path = screen.getByLabelText("Transcript folder or file path");
+  fireEvent.change(path, { target: { value: "/logs" } });
+  const distill = screen.getByRole<HTMLButtonElement>("button", { name: "Distill" });
+  expect(distill.disabled).toBe(true);
+  click("Scan (Dry-run)");
+  await screen.findByText("Scan summary");
+  expect(distill.disabled).toBe(false);
+  fireEvent.change(screen.getByLabelText(/Chunk limit/), { target: { value: "5" } });
+  expect(distill.disabled).toBe(true);
+  click("Scan (Dry-run)");
+  await screen.findByText("Scan summary");
+  expect(requests).toHaveBeenLastCalledWith("POST channel-b/dry-run", {
+    sourceType: "yaat",
+    sourcePath: "/logs",
+    limit: 5,
+    expectedTarget: remoteTarget,
+  });
+  click("Distill");
+  const dialog = screen.getByRole("dialog");
+  expect(dialog.textContent).toContain("up to 3 chunks");
+  expect(dialog.textContent).toContain(remoteTarget.baseUrl);
+  expect(dialog.textContent).toContain("partial results");
+  expect(requests).not.toHaveBeenCalledWith("POST channel-b/run", expect.anything());
+  click("Send and distill");
+  await screen.findByText("Provider unavailable");
+  expect(screen.getByText(/Cards created: 1/)).toBeTruthy();
+  expect(screen.getByText("Skipped damaged source")).toBeTruthy();
+  expect(distill.disabled).toBe(true);
+  expect(requests).toHaveBeenLastCalledWith("POST channel-b/run", {
+    sourceType: "yaat",
+    sourcePath: "/logs",
+    limit: 3,
+    expectedTarget: remoteTarget,
+  });
 });

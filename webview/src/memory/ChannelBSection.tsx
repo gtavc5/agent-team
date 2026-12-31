@@ -1,6 +1,8 @@
 import { useRef, useState } from "react";
 import type {
   ChannelBDryRunResponse,
+  MemoryChannelBSettings,
+  MemoryTarget,
   ChannelBSourceType,
   ChannelBScanRequest,
 } from "../../../shared/memory";
@@ -12,10 +14,10 @@ import {
   pauseChannelBJob,
   resumeChannelBJob,
   startChannelBRun,
-  updateMemorySettings,
 } from "./api";
 import { ErrorBanner, Metric, PanelButton, humanCategoryLabel } from "./primitives";
-import { EndpointForm, JobProgress, MemoryFold, useMemoryJob } from "./SleepSection";
+import { ConfirmDialog } from "../workspace/ConfirmDialog";
+import { JobProgress, savedTarget, targetLabel, sameTarget, useMemoryJob } from "./jobs";
 import "./ChannelBSection.css";
 
 const sources: Record<ChannelBSourceType, string> = {
@@ -35,8 +37,9 @@ function ScanSummary({ scan }: { scan: ChannelBDryRunResponse }) {
         <Metric label="Sessions found" value={scan.sessionsFound} />
         <Metric label="Noise filtered" value={scan.filteredNoiseCount} />
         <Metric label="Duplicate chunks" value={scan.duplicateChunks} />
+        <Metric label="Eligible chunks" value={scan.eligibleChunks} />
         <Metric label="New chunks" value={scan.newChunks} />
-        <Metric label="Estimated cards" value={scan.estimatedCards} />
+        <Metric label="Offline card estimate" value={scan.estimatedCards} />
       </div>
       <div className="mem-detail-badges">
         {Object.entries(scan.filteredReasons).map(([reason, count]) => (
@@ -65,33 +68,70 @@ function ScanSummary({ scan }: { scan: ChannelBDryRunResponse }) {
     </article>
   );
 }
-export function ChannelBSection({ onCompleted }: { onCompleted?: () => void }) {
-  const { active, status, busy, command, error, perform, refresh } = useMemoryJob(
-    "channel_b",
-    fetchChannelBStatus,
-    onCompleted,
-  );
+export function ChannelBSection({
+  onCompleted,
+  ready = true,
+  settings,
+}: {
+  onCompleted?: () => void;
+  ready?: boolean;
+  settings?: MemoryChannelBSettings;
+}) {
+  const { active, status, busy, command, error, previewLocally, cancelPreview, job, refresh } =
+    useMemoryJob("channel_b", fetchChannelBStatus, ready, settings, onCompleted);
   const [sourceType, setSource] = useState<ChannelBSourceType>("yaat");
   const [path, setPath] = useState("");
   const [upload, setUpload] = useState<File>();
   const input = useRef<HTMLInputElement>(null);
-  const [scan, setScan] = useState<ChannelBDryRunResponse>();
-  const [saved, setSaved] = useState(0);
-  const disabled = busy || !!active;
-  const invalid = disabled || !(upload || path.trim());
-  async function request(): Promise<ChannelBScanRequest> {
-    return upload
-      ? { sourceType, fileName: upload.name, content: await upload.text() }
-      : { sourceType, sourcePath: path.trim() };
+  const [preview, setScan] = useState<{ result: ChannelBDryRunResponse; target: MemoryTarget }>();
+  const [cap, setCap] = useState("");
+  const [confirm, setConfirm] = useState<{
+    target: MemoryTarget;
+    count: number;
+    resumeId?: string;
+  }>();
+  const target = status && savedTarget(status.settings.distiller);
+  const remote = target?.mode === "openai-compatible";
+  const scan = target && preview && sameTarget(preview.target, target) ? preview.result : undefined;
+  const disabled = busy || !!active || !ready;
+  const limit = cap ? Number(cap) : undefined;
+  const invalid =
+    disabled ||
+    !target ||
+    !(upload || path.trim()) ||
+    (limit !== undefined && (!Number.isInteger(limit) || limit < 1));
+  async function request(
+    expectedTarget: MemoryTarget,
+    count = limit,
+  ): Promise<ChannelBScanRequest> {
+    const source = upload
+      ? { fileName: upload.name, content: await upload.text() }
+      : { sourcePath: path.trim() };
+    return { ...source, sourceType, expectedTarget, limit: count };
   }
   const paused = active?.status === "paused";
+  const jobTarget = job?.detail.target as MemoryTarget | undefined;
+  const warnings = job?.detail.warnings;
+  function distill(expectedTarget: MemoryTarget, count?: number) {
+    setScan(undefined);
+    command(async () => startChannelBRun(await request(expectedTarget, count)));
+  }
   return (
     <section className="mem-surface mem-chb-root" aria-label="Transcript Distillation (Channel B)">
       <div className="mem-detail-actions">
         <Icon name="branch" />
         <span className="mem-sec-title">Transcript Distillation (Channel B)</span>
-        <span className="mem-pill">Read-only</span>
+        <span className="mem-pill">Read-only source</span>
       </div>
+      <p className="mem-footnote">
+        Scan is local. Distill writes to your library as it goes. Stopping keeps completed chunks.
+        For a YAAT database, use its server path, not a text upload.
+      </p>
+      {target && (
+        <p className="mem-footnote">
+          Saved distiller: {targetLabel(target)}. Change it in Settings.
+        </p>
+      )}
       <div className="mem-filter-strip">
         {(Object.keys(sources) as ChannelBSourceType[]).map((type) => (
           <button
@@ -151,78 +191,151 @@ export function ChannelBSection({ onCompleted }: { onCompleted?: () => void }) {
           Clear
         </PanelButton>
       </div>
-      {error && (
-        <ErrorBanner
-          message={error}
-          actionLabel={!status ? "Retry" : undefined}
-          onAction={refresh}
+      <label className="mem-field">
+        Chunk limit (optional)
+        <input
+          className="mem-input"
+          disabled={disabled}
+          type="number"
+          min={1}
+          placeholder="All new chunks"
+          value={cap}
+          onChange={(e) => {
+            setCap(e.target.value);
+            setScan(undefined);
+          }}
         />
-      )}
+      </label>
+      {error && <ErrorBanner message={error} actionLabel="Refresh" onAction={refresh} />}
       {active ? (
         <JobProgress job={active}>
+          {jobTarget && <span>{targetLabel(jobTarget)}</span>}
           <div className="mem-detail-badges">
             <span>Duplicates: {Number(active.detail.duplicateChunks ?? 0)}</span>
             <span>Noise filtered: {Number(active.detail.filteredNoiseCount ?? 0)}</span>
+            <span>Cards created: {Number(active.detail.cardsCreated ?? 0)}</span>
           </div>
           <div className="mem-detail-actions">
             <PanelButton
-              disabled={busy}
-              onClick={() =>
-                command(() => (paused ? resumeChannelBJob(active.id) : pauseChannelBJob(active.id)))
+              disabled={
+                busy || (paused && (!target || (!!jobTarget && !sameTarget(jobTarget, target))))
               }
+              onClick={() => {
+                if (!paused) command(() => pauseChannelBJob(active.id));
+                else if (remote && target)
+                  setConfirm({
+                    target,
+                    count: active.total - active.processed,
+                    resumeId: active.id,
+                  });
+                else command(() => resumeChannelBJob(active.id));
+              }}
+              icon={paused ? "play" : "pause"}
             >
-              <Icon name={paused ? "play" : "pause"} />
-              <span>{paused ? "Resume" : "Pause"}</span>
+              {paused ? "Resume" : "Pause"}
             </PanelButton>
-            <PanelButton disabled={busy} onClick={() => command(() => cancelMemoryJob(active.id))}>
-              <Icon name="stop" />
-              <span>Cancel</span>
+            <PanelButton
+              disabled={busy}
+              icon="stop"
+              onClick={() => command(() => cancelMemoryJob(active.id))}
+            >
+              Cancel
             </PanelButton>
           </div>
+          {paused && target && jobTarget && !sameTarget(jobTarget, target) && (
+            <p className="mem-warnings">
+              Restore the original distiller in Settings before resuming.
+            </p>
+          )}
         </JobProgress>
       ) : (
         <div className="mem-detail-actions">
+          {cancelPreview ? (
+            <PanelButton icon="stop" onClick={cancelPreview}>
+              Cancel scan
+            </PanelButton>
+          ) : (
+            <PanelButton
+              disabled={invalid}
+              icon="eye"
+              onClick={() => {
+                if (!target) return;
+                setScan(undefined);
+                previewLocally(
+                  async (signal) => dryRunChannelB(await request(target), signal),
+                  (result) => setScan({ target, result }),
+                );
+              }}
+            >
+              Scan (Dry-run)
+            </PanelButton>
+          )}
           <PanelButton
-            disabled={invalid}
-            onClick={() => void perform(async () => setScan(await dryRunChannelB(await request())))}
-          >
-            <Icon name="eye" />
-            <span>Scan (Dry-run)</span>
-          </PanelButton>
-          <PanelButton
-            disabled={invalid}
+            disabled={invalid || (remote && !scan?.newChunks)}
+            icon="sparkles"
             onClick={() => {
-              setScan(undefined);
-              command(async () => startChannelBRun(await request()));
+              if (!target) return;
+              if (remote && scan?.newChunks)
+                setConfirm({ target, count: Math.min(limit ?? scan.newChunks, scan.newChunks) });
+              else if (!remote) distill(target);
             }}
           >
-            <Icon name="sparkles" />
-            <span>Distill</span>
+            Distill
           </PanelButton>
         </div>
       )}
-      {scan && <ScanSummary scan={scan} />}
-      {status && (
-        <MemoryFold label="Distiller endpoint">
-          <EndpointForm
-            key={`${saved}:${JSON.stringify(status.settings.distiller)}`}
-            endpoint={status.settings.distiller}
-            busy={disabled}
-            onSave={(distiller) =>
-              void perform(async () => {
-                await updateMemorySettings({ channelB: { distiller } });
-                setSaved((n) => n + 1);
-                refresh();
-              })
-            }
-          />
-          {saved > 0 && (
-            <span className="mem-muted" role="status">
-              Settings saved
-            </span>
-          )}
-        </MemoryFold>
+      {remote && !active && (
+        <p className="mem-footnote">
+          Scan first. Each new chunk can incur a paid request, even when no card is created.
+        </p>
       )}
+      {confirm && (
+        <ConfirmDialog
+          title="Send transcript chunks?"
+          danger
+          disabledReason={
+            !ready ||
+            !target ||
+            !sameTarget(confirm.target, target) ||
+            (confirm.resumeId ? active?.id !== confirm.resumeId || !paused : disabled || !scan)
+              ? "Status changed. Cancel and check the saved distiller again."
+              : undefined
+          }
+          body={`${confirm.resumeId && !confirm.count ? "Resume within the original chunk limit" : `Send up to ${confirm.count} chunks`} to ${targetLabel(confirm.target)}. One initial request per chunk, plus possible retries. Provider charges may apply. Cards are saved incrementally; cancellation or failure keeps partial results.`}
+          confirmLabel={confirm.resumeId ? "Resume distillation" : "Send and distill"}
+          onClose={() => setConfirm(undefined)}
+          onConfirm={() => {
+            const id = confirm.resumeId;
+            if (id) command(() => resumeChannelBJob(id));
+            else distill(confirm.target, confirm.count);
+          }}
+        />
+      )}
+      {job && !active && (
+        <article className="mem-job-banner" role="status">
+          <strong>
+            {humanCategoryLabel(job.status)} · {job.processed} / {job.total} processed ·{" "}
+            {job.failed} failed
+          </strong>
+          {jobTarget && <span>{targetLabel(jobTarget)}</span>}
+          <span>
+            Cards created: {Number(job.detail.cardsCreated ?? 0)} · Duplicates:{" "}
+            {Number(job.detail.duplicateChunks ?? 0)} · Noise filtered:{" "}
+            {Number(job.detail.filteredNoiseCount ?? 0)}
+          </span>
+          {job.error && <ErrorBanner message={job.error} />}
+          {Array.isArray(warnings) &&
+            warnings.map(
+              (w) =>
+                typeof w === "string" && (
+                  <p key={w} className="mem-warnings">
+                    {w}
+                  </p>
+                ),
+            )}
+        </article>
+      )}
+      {scan && <ScanSummary scan={scan} />}
     </section>
   );
 }

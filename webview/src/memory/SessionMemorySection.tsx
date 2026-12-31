@@ -9,7 +9,7 @@ import {
   setSessionBlock,
 } from "./api";
 import { Icon } from "../ui/Icon";
-import { Disclosure, cardHeadline, ErrorBanner, PanelButton } from "./primitives";
+import { Disclosure, ProjectScope, cardHeadline, ErrorBanner, PanelButton } from "./primitives";
 import "./SessionMemorySection.css";
 
 interface SessionMemorySectionProps {
@@ -84,7 +84,7 @@ function CardActions({
         {editing ? (
           <>
             <label>
-              Library card v{editing.version}
+              Library card v{editing.version} <ProjectScope card={editing} />
               <textarea
                 className="mem-textarea"
                 aria-label="Edit library memory"
@@ -126,6 +126,7 @@ function CardActions({
           </>
         ) : (
           <>
+            {"projectScope" in entry && <ProjectScope card={entry} />}
             <p>{entry.content}</p>
             <div className="mem-detail-actions">
               <PanelButton
@@ -337,6 +338,8 @@ export function SessionMemorySection({
     );
   }
 
+  const overflow = new Set(trace?.coreUsage.overflowIds);
+  const activeCore = trace?.core.filter((card) => !overflow.has(card.id)) ?? [];
   return (
     <section className="mem-section mem-session-trace" aria-label="Session memory">
       <div className="mem-sec-head">
@@ -366,20 +369,38 @@ export function SessionMemorySection({
               {trace.unsupported ? (
                 <p className="mem-muted">Recall is unavailable for this agent.</p>
               ) : (
-                <Disclosure
-                  icon="pin"
-                  label={
-                    <>
-                      Active Core <span className="mem-pill tnum">{trace.core.length}</span>
-                    </>
-                  }
-                >
-                  {trace.core.length ? (
-                    trace.core.map(renderEntry)
-                  ) : (
-                    <p className="mem-muted">Pin a card to include it in every turn.</p>
+                <>
+                  <Disclosure
+                    icon="pin"
+                    label={
+                      <>
+                        Active Core <span className="mem-pill tnum">{activeCore.length}</span>
+                        <span className="mem-muted tnum">
+                          {trace.coreUsage.usedChars} / {trace.coreUsage.budgetChars} chars
+                        </span>
+                      </>
+                    }
+                  >
+                    <p className="mem-muted">
+                      This session, including framing, before turn limits.
+                    </p>
+                    {activeCore.length ? (
+                      activeCore.map(renderEntry)
+                    ) : (
+                      <p className="mem-muted">Pin a card for recall within the Core budget.</p>
+                    )}
+                  </Disclosure>
+                  {overflow.size > 0 && (
+                    <p className="mem-warnings" role="alert">
+                      Outside the Core budget:{" "}
+                      {trace.coreUsage.overflowIds
+                        .slice(0, 3)
+                        .map((id) => trace.core.find((card) => card.id === id)?.title || id)
+                        .join(", ")}
+                      {overflow.size > 3 && ` and ${overflow.size - 3} more`}
+                    </p>
                   )}
-                </Disclosure>
+                </>
               )}
               {trace.blockedIds.length > 0 && (
                 <Disclosure
