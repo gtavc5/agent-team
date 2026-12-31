@@ -127,6 +127,8 @@ export interface MemoryCardPatch {
   protected?: boolean;
   asOf?: string | null;
   asOfRange?: string | null;
+  /** null makes the card global. */
+  projectScope?: string | null;
   /** Optional optimistic concurrency check; rejects with HTTP 409 if the stored version differs. */
   expectedVersion?: number;
 }
@@ -143,6 +145,8 @@ export interface MemoryStats {
   distinctLineageSources: number;
   activeModelId: string | null;
   embeddedForActiveModel: number;
+  /** Active cards with no current vector for the selected model. */
+  pendingEmbeddings: number;
   staleEmbeddingsOtherModels: number;
 }
 
@@ -292,12 +296,46 @@ export interface MemoryRetrievalSettings {
   factRecencyHalfLifeDays: number;
 }
 
-export interface MemorySleepSynthesizerSettings {
+export interface MemoryConnectionSettings {
+  baseUrl: string;
+  apiKeyEnv: string;
+  hasApiKey: boolean;
+  hasStoredApiKey: boolean;
+}
+
+export interface MemoryConnectionPatch {
+  baseUrl?: string;
+  apiKeyEnv?: string;
+  /** Omit to keep, send an empty string to clear. Never returned. */
+  apiKey?: string;
+}
+
+/** Public role fields describe the effective endpoint, not a second copy of shared credentials. */
+export interface MemoryModelSettings extends MemoryConnectionSettings {
+  connection: "shared" | "custom";
+  model: string;
+}
+
+export interface MemoryTarget {
   mode: "offline" | "openai-compatible";
   baseUrl: string;
   model: string;
-  hasApiKey: boolean;
-  apiKeyEnv: string;
+}
+
+export interface MemoryRoleSettings extends MemoryModelSettings {
+  mode: MemoryTarget["mode"];
+}
+
+export interface MemoryRolePatch extends MemoryConnectionPatch {
+  connection?: MemoryModelSettings["connection"];
+  model?: string;
+  mode?: MemoryTarget["mode"];
+}
+
+export interface MemoryExtractSettings extends MemoryRoleSettings {
+  source: "settings" | "environment";
+  lastError: string | null;
+  lastErrorAt: number | null;
 }
 
 export interface MemorySleepSettings {
@@ -305,19 +343,11 @@ export interface MemorySleepSettings {
   cadenceHours: number;
   behaviorCosineThreshold: number;
   maxClusterSize: number;
-  synthesizer: MemorySleepSynthesizerSettings;
-}
-
-export interface MemoryChannelBDistillerSettings {
-  mode: "offline" | "openai-compatible";
-  baseUrl: string;
-  model: string;
-  hasApiKey: boolean;
-  apiKeyEnv: string;
+  synthesizer: MemoryRoleSettings;
 }
 
 export interface MemoryChannelBSettings {
-  distiller: MemoryChannelBDistillerSettings;
+  distiller: MemoryRoleSettings;
 }
 
 export interface MemorySettings {
@@ -327,54 +357,29 @@ export interface MemorySettings {
     hfBaseUrl: string;
     idleUnloadMs: number;
   };
-  openaiCompatible: {
-    baseUrl: string;
-    model: string;
-    hasApiKey: boolean;
-    apiKeyEnv: string;
-    dimensions: number | null;
-  };
+  shared: MemoryConnectionSettings;
+  openaiCompatible: MemoryModelSettings & { dimensions: number | null };
   retrieval: MemoryRetrievalSettings;
-  sleep?: MemorySleepSettings;
-  channelB?: MemoryChannelBSettings;
+  sleep: MemorySleepSettings;
+  channelB: MemoryChannelBSettings;
+  extract: MemoryExtractSettings;
 }
 
 export interface MemorySettingsPatch {
   embedderMode?: EmbedderMode;
   localOnnx?: Partial<MemorySettings["localOnnx"]>;
-  openaiCompatible?: {
-    baseUrl?: string;
-    model?: string;
-    /** Plaintext key sent on save (stored 0600, never echoed back). Empty string clears. */
-    apiKey?: string;
-    apiKeyEnv?: string;
-    dimensions?: number | null;
-  };
+  shared?: MemoryConnectionPatch;
+  openaiCompatible?: Omit<MemoryRolePatch, "mode"> & { dimensions?: number | null };
+  extract?: MemoryRolePatch;
   retrieval?: Partial<MemoryRetrievalSettings>;
   sleep?: {
     enabled?: boolean;
     cadenceHours?: number;
     behaviorCosineThreshold?: number;
     maxClusterSize?: number;
-    synthesizer?: {
-      mode?: "offline" | "openai-compatible";
-      baseUrl?: string;
-      model?: string;
-      /** Plaintext key sent on save (stored 0600, never echoed back). Empty string clears. */
-      apiKey?: string;
-      apiKeyEnv?: string;
-    };
+    synthesizer?: MemoryRolePatch;
   };
-  channelB?: {
-    distiller?: {
-      mode?: "offline" | "openai-compatible";
-      baseUrl?: string;
-      model?: string;
-      /** Plaintext key sent on save (stored 0600, never echoed back). Empty string clears. */
-      apiKey?: string;
-      apiKeyEnv?: string;
-    };
-  };
+  channelB?: { distiller?: MemoryRolePatch };
 }
 
 export interface EmbedderDownloadProgress {
@@ -399,7 +404,7 @@ export interface EmbedderRuntimeStatus {
 
 export type MemoryJobKind = "import" | "embed_backfill" | "embed_rebuild" | "sleep" | "channel_b";
 export type MemoryJobStatus =
-  "pending" | "running" | "paused" | "completed" | "cancelled" | "failed";
+  "pending" | "running" | "paused" | "completed" | "cancelled" | "failed" | "interrupted";
 
 export interface MemoryJobSummary {
   id: string;
@@ -447,6 +452,12 @@ export interface SessionMemoryTrace {
   agentId: string;
   unsupported?: boolean;
   core: MemoryCard[];
+  /** Session/project-specific projection including framing, before per-request token limits. */
+  coreUsage: {
+    usedChars: number;
+    budgetChars: number;
+    overflowIds: string[];
+  };
   blockedIds: string[];
   blockedTitles: Record<string, string>;
   /** Newest first. */
@@ -462,12 +473,17 @@ export type SleepStage =
   | "behavior_clustering"
   | "synthesizing"
   | "committing"
+  | "interrupted"
   | "completed"
   | "cancelled"
   | "failed";
 
 export interface SleepRunRequest {
-  dryRun?: boolean;
+  /** Run synthesis as a tracked job without applying its changes. */
+  reviewOnly?: boolean;
+  /** Apply this server-held plan without recomputing or calling a provider. */
+  planId?: string;
+  expectedTarget?: MemoryTarget;
   tracks?: SleepTrackScope;
   cosineThreshold?: number;
   maxClusterSize?: number;
@@ -484,6 +500,21 @@ export interface SleepFactDiff {
   winnerAsOf: string | null;
   reason: string;
   similarity: number;
+}
+
+export interface SleepCandidate {
+  sources: Pick<
+    MemoryCard,
+    | "id"
+    | "version"
+    | "title"
+    | "content"
+    | "scopeCondition"
+    | "projectScope"
+    | "protected"
+    | "alwaysOnCore"
+  >[];
+  avgCosine: number;
 }
 
 export interface SleepBehaviorMerge {
@@ -547,6 +578,11 @@ export interface SleepRunSummary {
   scannedFacts: number;
   scannedBehaviors: number;
   clustersFound: number;
+  /** Returned with previews, not broadcast in progress events. */
+  candidates?: SleepCandidate[];
+  /** Present only while the exact reviewed draft can be applied. */
+  planId?: string;
+  target?: MemoryTarget;
   factsSuperseded: number;
   behaviorCardsCreated: number;
   behaviorCardsArchived: number;
@@ -581,6 +617,8 @@ export interface ChannelBScanRequest {
   fileName?: string;
   /** Optional cap on chunks processed in this run. */
   limit?: number;
+  /** The destination shown when confirming a run. */
+  expectedTarget?: MemoryTarget;
   /** Optional override for distiller mode. */
   distillerMode?: "offline" | "openai-compatible";
 }
@@ -605,7 +643,9 @@ export interface ChannelBDryRunResponse {
   filteredReasons: Record<string, number>;
   eligibleChunks: number;
   duplicateChunks: number;
+  /** Eligible, nonduplicate chunks within the limit; one initial online call each. */
   newChunks: number;
+  /** Offline classifier estimate only. */
   estimatedCards: number;
   checkpointCursor: string | null;
   sample: ChannelBPreviewItem[];
