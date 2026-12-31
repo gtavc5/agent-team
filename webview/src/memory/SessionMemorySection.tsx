@@ -81,8 +81,8 @@ function CardActions({
             {cardHeadline(entry)}
             <span className="mem-muted tnum">v{entry.version}</span>
             {"protected" in entry && entry.protected && (
-              <span title="Protected">
-                <Icon name="shield" />
+              <span role="img" aria-label="Protected" title="Protected">
+                <Icon name="lock" />
               </span>
             )}
           </span>
@@ -153,7 +153,7 @@ function CardActions({
                 Edit
               </PanelButton>
               <PanelButton
-                icon="shield"
+                icon="lock"
                 disabled={busy || ("protected" in entry && entry.protected)}
                 title="Protect this version from automatic changes"
                 onClick={() =>

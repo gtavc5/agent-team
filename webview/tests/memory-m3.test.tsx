@@ -29,7 +29,11 @@ function routes(handlers: Record<string, (body: unknown) => unknown>) {
     );
     if (result === undefined) throw new Error(`Unexpected ${key}`);
     return Promise.resolve(
-      typeof result === "string" ? new Response(result) : Response.json(result),
+      result instanceof Response
+        ? result
+        : typeof result === "string"
+          ? new Response(result)
+          : Response.json(result),
     );
   });
   return requests;
@@ -194,7 +198,7 @@ it("expands historical fact diffs and undoes a run", async () => {
   expect(screen.getByText("Active winner")).toBeTruthy();
   click("Undo");
   await screen.findByText("Undone");
-  expect(screen.queryByText("Undo")).toBeNull();
+  expect(screen.queryByRole("button", { name: "Undo" })).toBeNull();
 });
 const channelStatus = { settings: { distiller: endpoint }, activeJob: null, recentJobs: [] };
 it("selects all adapters, scans read-only, then pauses, resumes and cancels distillation", async () => {
@@ -322,6 +326,58 @@ it("opens inactive cards from Cards, restores an archive and downloads both expo
   expect(requests).toHaveBeenCalledWith("GET export?format=jsonl&status=active", undefined);
 });
 
+it("cancels, reports a failed delete, and permanently removes a superseded card from the Archive drawer", async () => {
+  const card = {
+    id: "old/note",
+    title: "Old note",
+    content: "Earlier rule",
+    status: "superseded",
+    version: 3,
+  };
+  let fail = true;
+  let removed = false;
+  const requests = routes({
+    "GET cards?status=active&limit=40&offset=0": () => ({ cards: [], total: 0 }),
+    "GET cards?status=archived&limit=20&offset=0": () => ({ cards: [], total: 0 }),
+    "GET cards?status=superseded&limit=20&offset=0": () => ({ cards: [card], total: 1 }),
+    "GET cards/old%2Fnote": () => card,
+    "DELETE cards/old%2Fnote?hard=1": () => {
+      if (fail) return new Response(JSON.stringify({ error: "Library busy" }), { status: 503 });
+      removed = true;
+      return { ok: true };
+    },
+  });
+  render(<CardsTab refreshVersion={0} onDataChanged={() => {}} />);
+  click("Archive");
+  const drawer = screen.getByRole("region", { name: "Inactive cards" });
+  const row = within((await within(drawer).findByText("Old note")).closest("article")!);
+  const trigger = row.getByRole("button", { name: "Delete permanently" });
+  fireEvent.click(trigger);
+  let dialog = within(screen.getByRole("dialog"));
+  expect(dialog.getByText(/Old note.*not its source messages or other cards/)).toBeTruthy();
+  fireEvent.keyDown(dialog.getByRole("button", { name: "Cancel" }), { key: "Escape" });
+  expect(document.activeElement).toBe(trigger);
+  expect(requests).not.toHaveBeenCalledWith("DELETE cards/old%2Fnote?hard=1", undefined);
+
+  fireEvent.click(trigger);
+  dialog = within(screen.getByRole("dialog"));
+  fireEvent.click(dialog.getByRole("button", { name: "Delete permanently" }));
+  expect((await row.findByRole("alert")).textContent).toContain("Library busy");
+  expect(removed).toBe(false);
+  expect(document.activeElement).toBe(trigger);
+
+  fail = false;
+  fireEvent.click(trigger);
+  dialog = within(screen.getByRole("dialog"));
+  fireEvent.click(dialog.getByRole("button", { name: "Delete permanently" }));
+  await within(drawer).findByText("No superseded cards.");
+  expect(removed).toBe(true);
+  expect(within(drawer).queryByText("Old note")).toBeNull();
+  expect(document.activeElement).toBe(
+    screen.getByRole("button", { name: "Archive", expanded: true }),
+  );
+});
+
 const remoteTarget = {
   mode: "openai-compatible",
   model: "chat",
@@ -362,6 +418,47 @@ it("shows where to compare a protected proposal from its source cluster", async 
   click("Compare sources and changes");
   expect(screen.getByText("First rule")).toBeTruthy();
   expect(screen.getByText("Review before merging")).toBeTruthy();
+});
+
+it("names the protected duplicate to archive and the surviving original before acceptance", async () => {
+  const duplicate = {
+    ...proposal,
+    kind: "behavior_redundancy",
+    protectedCardId: "locked",
+    proposedCardId: "original",
+  };
+  routes({ "GET sleep/status": () => ({ ...sleep, pendingConflicts: [duplicate] }) });
+  render(<SleepSection />);
+  await screen.findByText("Protected-card conflicts");
+  expect(screen.getByText(/Archive duplicate · locked/)).toBeTruthy();
+  expect(screen.getByText("Keep · original")).toBeTruthy();
+});
+
+it("shows which original survives and why another cluster stayed unchanged", async () => {
+  const run = {
+    ...summary,
+    factDiffs: [],
+    behaviorMerges: [],
+    conflictProposals: [],
+    behaviorRedundancies: [
+      {
+        archivedId: "b",
+        survivingId: "a",
+        archivedTitle: "Review first",
+        survivingTitle: "Check sources",
+      },
+    ],
+    behaviorDiagnostics: [{ sourceCardIds: ["c", "d"], reason: "invalid_draft" }],
+  };
+  routes({ "GET sleep/status": () => ({ ...sleep, history: [run] }) });
+  render(<SleepSection />);
+  await screen.findByText("Scheduled");
+  click("Fact diffs and behavior merges");
+  expect(
+    screen.getByText(/Archive duplicate: Review first .*Keep Check sources \(a\)\./),
+  ).toBeTruthy();
+  click("Next");
+  expect(screen.getByText(/Unchanged: invalid draft · c, d/)).toBeTruthy();
 });
 
 it("keeps local comparison free, requests a review-only job, and applies the returned plan without regenerating", async () => {

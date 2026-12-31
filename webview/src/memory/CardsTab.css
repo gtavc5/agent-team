@@ -129,11 +129,11 @@
   border-top: 1px solid var(--glass-divider);
   padding: var(--space-3);
 }
-.mem-detail-pane {
-  transition: opacity var(--motion-popup) var(--ease-out);
-  @starting-style {
-    opacity: 0;
-  }
+.mem-card-track .mem-caret {
+  transition: transform var(--motion-fast) var(--ease-out);
+}
+.mem-card-row[aria-expanded="true"] .mem-caret {
+  transform: rotate(90deg);
 }
 .mem-lineage-list {
   list-style: none;

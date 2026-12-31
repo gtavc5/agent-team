@@ -1,11 +1,21 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState, type RefObject } from "react";
 import type { MemoryCard } from "../../../shared/memory";
 import { Icon } from "../ui/Icon";
+import { exitPanel } from "../ui/useExitMotion";
 import { fetchMemoryCards, restoreMemoryCard, exportMemoryJsonl } from "./api";
-import { cardHeadline, cardDate, ProjectScope, ErrorBanner, PanelButton } from "./primitives";
+import {
+  cardHeadline,
+  cardDate,
+  ProjectScope,
+  ErrorBanner,
+  PanelButton,
+  PanelIconButton,
+  BrowserNote,
+} from "./primitives";
 import "./ArchiveDrawer.css";
 
-function ExportButton({ status, label }: { status: "all" | "active"; label: string }) {
+function ExportButton({ status, compact }: { status: "all" | "active"; compact?: boolean }) {
+  const label = `Export ${status}${compact ? "" : " JSONL"}`;
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
   async function download() {
@@ -31,10 +41,24 @@ function ExportButton({ status, label }: { status: "all" | "active"; label: stri
   }
   return (
     <>
-      <PanelButton disabled={busy} onClick={() => void download()}>
-        <Icon name="download" />
-        <span>{label}</span>
-      </PanelButton>
+      {compact ? (
+        <PanelIconButton
+          icon="download"
+          label={label}
+          disabled={busy}
+          onClick={() => void download()}
+        />
+      ) : (
+        <PanelButton
+          icon="download"
+          aria-label={label}
+          title={label}
+          disabled={busy}
+          onClick={() => void download()}
+        >
+          {status === "active" ? "Export active" : "Export all"}
+        </PanelButton>
+      )}
       {message && (
         <span role="status" className="mem-muted">
           {message}
@@ -43,40 +67,62 @@ function ExportButton({ status, label }: { status: "all" | "active"; label: stri
     </>
   );
 }
-export function ArchiveActions({ open, onToggle }: { open: boolean; onToggle: () => void }) {
+export function ArchiveActions({
+  toggleRef,
+  open,
+  onToggle,
+}: {
+  toggleRef: RefObject<HTMLButtonElement | null>;
+  open: boolean;
+  onToggle: () => void;
+}) {
   return (
     <span className="mem-archive-actions">
       <button
         type="button"
-        className="panel-btn mem-archive-toggle"
+        ref={toggleRef}
+        className="panel-btn icon-btn mem-archive-toggle"
+        aria-label="Archive"
+        title="Inactive cards"
         aria-expanded={open}
         onClick={onToggle}
       >
         <Icon name="archive" />
-        <span>Archive</span>
+        <Icon name="chevron" className="mem-caret" />
       </button>
-      <ExportButton status="active" label="Export active" />
+      <ExportButton status="active" compact />
     </span>
   );
 }
 const filters = { all: "All inactive", archived: "Archived", superseded: "Superseded" };
 type Filter = keyof typeof filters;
+type InactiveActions = {
+  refreshVersion: number | null;
+  onRestored: () => void;
+  mutationPending: boolean;
+  onRequestDelete: (card: MemoryCard, opener: HTMLButtonElement, removeRow: () => void) => void;
+  deleteError?: { id: string; message: string };
+};
+
 function InactiveList({
   status,
   refreshVersion,
   onRestored,
-}: {
-  status: Exclude<Filter, "all">;
-  refreshVersion: number;
-  onRestored: () => void;
-}) {
-  const [rows, setRows] = useState<MemoryCard[]>([]);
-  const [total, setTotal] = useState<number>();
+  mutationPending,
+  onRequestDelete,
+  deleteError,
+}: InactiveActions & { status: Exclude<Filter, "all"> }) {
+  const [page, setPage] = useState<{ cards: MemoryCard[]; total: number }>();
+  const rows = page?.cards ?? [];
+  const total = page?.total;
+  const heading = useRef<HTMLHeadingElement>(null);
+  const [retry, setRetry] = useState(0);
   const [offset, setOffset] = useState(0);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const limit = 20;
   useEffect(() => {
+    if (refreshVersion === null) return;
     const controller = new AbortController();
     setError("");
     fetchMemoryCards({ status, limit, offset }, controller.signal)
@@ -86,30 +132,57 @@ function InactiveList({
           setOffset(Math.max(0, Math.ceil(result.total / limit) - 1) * limit);
           return;
         }
-        setRows(result.cards);
-        setTotal(result.total);
+        setPage(result);
       })
       .catch((e) => {
         if (!controller.signal.aborted) setError(String(e));
       });
     return () => controller.abort();
-  }, [status, offset, refreshVersion]);
-  async function restore(id: string) {
+  }, [status, offset, refreshVersion, retry]);
+  function removeRow(id: string) {
+    setPage((current) =>
+      current?.cards.some((card) => card.id === id)
+        ? { cards: current.cards.filter((card) => card.id !== id), total: current.total - 1 }
+        : current,
+    );
+  }
+  async function restore(id: string, opener: HTMLButtonElement) {
     setBusy(true);
     setError("");
     try {
       await restoreMemoryCard(id);
-      setRows((prev) => prev.filter((card) => card.id !== id));
+      if (
+        opener.isConnected &&
+        (document.activeElement === opener || document.activeElement === document.body)
+      ) {
+        heading.current?.focus();
+      }
+      removeRow(id);
       onRestored();
     } catch (e) {
-      setError(String(e));
+      setError(`Could not restore card: ${e instanceof Error ? e.message : String(e)}`);
     } finally {
       setBusy(false);
     }
   }
+  const actionsDisabled = busy || mutationPending || refreshVersion === null;
   return (
-    <div className="mem-detail-block">
-      {error && <ErrorBanner message={error} />}
+    <div className="mem-detail-block mem-inactive-list">
+      <h4 ref={heading} tabIndex={-1}>
+        {filters[status]}
+      </h4>
+      {error && (
+        <ErrorBanner
+          message={error}
+          actionLabel="Reload list"
+          onAction={() => setRetry((count) => count + 1)}
+        />
+      )}
+      {total === undefined && !error && (
+        <BrowserNote role="status">
+          {refreshVersion === null ? "Memory is disconnected." : "Loading inactive cards…"}
+        </BrowserNote>
+      )}
       {total !== undefined && (
         <>
           {rows.length === 0 && <span className="mem-muted">No {status} cards.</span>}
@@ -117,14 +190,32 @@ function InactiveList({
             <article className="mem-sample-row" key={card.id}>
               <div className="mem-job-head">
                 <strong>{cardHeadline(card)}</strong>
-                <PanelButton disabled={busy} onClick={() => void restore(card.id)}>
-                  <Icon name="undo" />
-                  <span>Restore</span>
-                </PanelButton>
+                <div className="mem-detail-actions">
+                  <PanelIconButton
+                    icon="undo"
+                    label="Restore"
+                    description={cardHeadline(card)}
+                    title={`Restore ${cardHeadline(card)}`}
+                    ariaDisabled={actionsDisabled}
+                    onClick={(event) => void restore(card.id, event.currentTarget)}
+                  />
+                  <PanelIconButton
+                    icon="trash"
+                    label="Delete permanently"
+                    description={cardHeadline(card)}
+                    title={`Delete ${cardHeadline(card)} permanently`}
+                    danger
+                    ariaDisabled={actionsDisabled}
+                    onClick={(event) =>
+                      onRequestDelete(card, event.currentTarget, () => removeRow(card.id))
+                    }
+                  />
+                </div>
               </div>
               <p className="mem-card-snippet">{card.content}</p>
               <div className="mem-detail-badges">
                 <span className="mem-pill">
+                  <Icon name={card.status === "archived" ? "archive" : "branch"} />
                   {card.status === "archived"
                     ? "Archived"
                     : `Superseded by ${card.supersededBy ?? "unknown"}`}
@@ -132,22 +223,26 @@ function InactiveList({
                 <ProjectScope card={card} />
                 <span className="mem-muted">{cardDate(card).text}</span>
               </div>
+              {deleteError?.id === card.id && <ErrorBanner message={deleteError.message} />}
             </article>
           ))}
           {total > limit && (
             <div className="mem-pager">
-              <PanelButton disabled={!offset || busy} onClick={() => setOffset(offset - limit)}>
-                Previous
-              </PanelButton>
+              <PanelIconButton
+                icon="chevronLeft"
+                label="Previous"
+                disabled={!offset || actionsDisabled}
+                onClick={() => setOffset(offset - limit)}
+              />
               <span>
                 {offset + 1}–{offset + rows.length} of {total}
               </span>
-              <PanelButton
-                disabled={offset + limit >= total || busy}
+              <PanelIconButton
+                icon="chevron"
+                label="Next"
+                disabled={offset + limit >= total || actionsDisabled}
                 onClick={() => setOffset(offset + limit)}
-              >
-                Next
-              </PanelButton>
+              />
             </div>
           )}
         </>
@@ -155,18 +250,16 @@ function InactiveList({
     </div>
   );
 }
-export function ArchiveDrawer({
-  onRestored,
-  refreshVersion,
-}: {
-  onRestored: () => void;
-  refreshVersion: number;
-}) {
+export function ArchiveDrawer(actions: InactiveActions) {
   const [filter, setFilter] = useState<Filter>("all");
   return (
-    <section className="mem-surface mem-archive-root" aria-label="Inactive cards">
+    <section
+      ref={exitPanel}
+      className="mem-surface mem-archive-root mem-reveal"
+      aria-label="Inactive cards"
+    >
       <p className="mem-footnote">
-        Restore keeps any replacement active. Undo a whole run in Sleep.
+        Restore protects the card and keeps any replacement active. Undo a whole run in Sleep.
       </p>
       <div className="mem-filter-strip">
         {(Object.keys(filters) as Filter[]).map((value) => (
@@ -184,17 +277,12 @@ export function ArchiveDrawer({
       {(["archived", "superseded"] as const).map(
         (status) =>
           (filter === "all" || filter === status) && (
-            <InactiveList
-              status={status}
-              key={status}
-              refreshVersion={refreshVersion}
-              onRestored={onRestored}
-            />
+            <InactiveList status={status} key={status} {...actions} />
           ),
       )}
       <div className="mem-detail-actions">
-        <ExportButton status="active" label="Export active JSONL" />
-        <ExportButton status="all" label="Export all JSONL" />
+        <ExportButton status="active" />
+        <ExportButton status="all" />
       </div>
     </section>
   );

@@ -80,7 +80,11 @@ function ToolTab({ active, children }: { active: boolean; children: React.ReactN
   useLayoutEffect(() => {
     if (active) setVisited(true);
   }, [active]);
-  return active || visited ? <div hidden={!active}>{children}</div> : null;
+  return active || visited ? (
+    <div className="mem-reveal" hidden={!active}>
+      {children}
+    </div>
+  ) : null;
 }
 
 export function MemoryPanel({

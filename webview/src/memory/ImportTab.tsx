@@ -17,18 +17,18 @@ import {
   Disclosure,
   ErrorBanner,
   Metric,
-  PanelButton,
+  PanelIconButton,
   SectionHeader,
   humanCategoryLabel,
   memoryCategories,
 } from "./primitives";
 
-const actionLabels = {
-  create: "New",
-  update: "Update",
-  protected_skip: "Protected skip",
-  unchanged: "Unchanged",
-};
+const importActions = {
+  create: { label: "New", icon: "plus" },
+  update: { label: "Update", icon: "pen" },
+  protected_skip: { label: "Protected skip", icon: "lock" },
+  unchanged: { label: "Unchanged", icon: "check" },
+} as const;
 
 export interface ImportTabProps {
   settings: MemorySettings | null;
@@ -156,6 +156,7 @@ export function ImportTab({
           type="button"
           className="mem-drop"
           aria-label="Choose file…"
+          title="Choose an import file"
           data-dragging={dragging}
           onDragOver={(e) => {
             e.preventDefault();
@@ -182,6 +183,7 @@ export function ImportTab({
               <span>Paste or options</span>
               {preview?.projectGuessCount ? (
                 <span className="mem-pill">
+                  <Icon name={preview.reconcile ? "check" : "alert"} />
                   {preview.reconcile ? "Repair enabled" : "Review project guesses"}
                 </span>
               ) : null}
@@ -307,16 +309,16 @@ export function ImportTab({
             </button>
           )}
           {(fileName || content) && (
-            <PanelButton
+            <PanelIconButton
               icon="close"
+              label="Clear"
+              title="Clear import source and preview"
               onClick={() => {
                 setContent("");
                 setFileName(null);
                 invalidatePreview();
               }}
-            >
-              Clear
-            </PanelButton>
+            />
           )}
         </div>
       </fieldset>
@@ -391,7 +393,10 @@ export function ImportTab({
                   <div key={item.importRecordKey} className="mem-sample-row">
                     <div className="mem-card-row-top">
                       <span className="mem-card-title">{item.title}</span>
-                      <span className="mem-pill">{actionLabels[item.action]}</span>
+                      <span className="mem-pill">
+                        <Icon name={importActions[item.action].icon} />
+                        {importActions[item.action].label}
+                      </span>
                       <span className="mem-pill">{humanCategoryLabel(item.category)}</span>
                     </div>
                     <p className="mem-card-snippet">{item.contentPreview}</p>

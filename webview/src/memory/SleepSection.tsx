@@ -25,7 +25,13 @@ import {
   undoSleepRun,
   updateMemorySettings,
 } from "./api";
-import { ErrorBanner, PanelButton, Metric, humanCategoryLabel } from "./primitives";
+import {
+  ErrorBanner,
+  PanelButton,
+  PanelIconButton,
+  Metric,
+  humanCategoryLabel,
+} from "./primitives";
 import "./SleepSection.css";
 
 function Version({ label, title, content }: { label: string; title: string; content: string }) {
@@ -68,15 +74,27 @@ function Diffs({ run }: { run: SleepRunSummary }) {
   // In previews, protected Behavior changes belong beside the entire source
   // cluster. History without candidate snapshots still lists them separately.
   const proposals = (run.conflictProposals ?? []).filter(
-    (p) => !candidates.length || p.kind !== "behavior_merge",
+    (p) => !candidates.length || p.kind === "fact_supersede",
   );
-  const groups = candidates.length || run.behaviorMerges.length;
+  const redundant = run.behaviorRedundancies ?? [];
+  const diagnostics = run.behaviorDiagnostics ?? [];
+  const groups =
+    candidates.length || run.behaviorMerges.length + redundant.length + diagnostics.length;
   const total = run.factDiffs.length + groups + proposals.length;
   const current = Math.min(page, total - 1);
   const diff = run.factDiffs[current];
   const index = current - run.factDiffs.length;
   const candidate = candidates[index];
   const proposal = proposals[index - groups];
+  const extra = index - run.behaviorMerges.length;
+  const duplicates = redundant.filter((item, i) =>
+    candidate ? candidate.sources.some((c) => c.id === item.archivedId) : i === extra,
+  );
+  const skipped = diagnostics.filter((item, i) =>
+    candidate
+      ? candidate.sources.some((c) => item.sourceCardIds.includes(c.id))
+      : i === extra - redundant.length,
+  );
   const protectedChanges = candidate
     ? (run.conflictProposals ?? []).filter((p) =>
         candidate.sources.some((source) => p.relatedCardIds.includes(source.id)),
@@ -91,15 +109,21 @@ function Diffs({ run }: { run: SleepRunSummary }) {
   return (
     <article className="mem-hit-card">
       <div className="mem-pager">
-        <PanelButton disabled={!current} onClick={() => setPage(current - 1)}>
-          Previous
-        </PanelButton>
+        <PanelIconButton
+          icon="chevronLeft"
+          label="Previous"
+          disabled={!current}
+          onClick={() => setPage(current - 1)}
+        />
         <span className="tnum">
           {current + 1} of {total}
         </span>
-        <PanelButton disabled={current + 1 >= total} onClick={() => setPage(current + 1)}>
-          Next
-        </PanelButton>
+        <PanelIconButton
+          icon="chevron"
+          label="Next"
+          disabled={current + 1 >= total}
+          onClick={() => setPage(current + 1)}
+        />
       </div>
       {diff ? (
         <>
@@ -145,19 +169,41 @@ function Diffs({ run }: { run: SleepRunSummary }) {
                 {merge.scopeCondition && <p>{merge.scopeCondition}</p>}
               </div>
             ))}
+            {duplicates.map((item) => (
+              <p key={item.archivedId}>
+                Archive duplicate: {item.archivedTitle} ({item.archivedId}). Keep{" "}
+                {item.survivingTitle} ({item.survivingId}).
+              </p>
+            ))}
+            {skipped.map((item) => (
+              <p key={item.sourceCardIds.join(":")} className="mem-muted">
+                Unchanged:{" "}
+                {item.reason === "invalid_draft"
+                  ? "invalid draft"
+                  : item.reason === "recall_budget"
+                    ? "exceeds recall budget"
+                    : "no clear improvement"}{" "}
+                · {item.sourceCardIds.join(", ")}
+              </p>
+            ))}
             {protectedChanges.map((change) => (
               <div key={change.id}>
                 <Version
-                  label="Protected · Requires review"
+                  label={
+                    change.kind === "behavior_redundancy"
+                      ? `Protected · Archive duplicate ${change.protectedCardId}, keep ${change.proposedCardId}`
+                      : "Protected · Requires review"
+                  }
                   title={change.proposedTitle}
                   content={change.proposedContent}
                 />
                 {change.proposedScopeCondition && <p>{change.proposedScopeCondition}</p>}
               </div>
             ))}
-            {!merges.length && !protectedChanges.length && (
-              <p className="mem-muted">No automatic merge proposed.</p>
-            )}
+            {!merges.length &&
+              !duplicates.length &&
+              !skipped.length &&
+              !protectedChanges.length && <p className="mem-muted">No automatic merge proposed.</p>}
           </div>
         </div>
       )}
@@ -165,6 +211,7 @@ function Diffs({ run }: { run: SleepRunSummary }) {
   );
 }
 function Conflict({ proposal }: { proposal: SleepConflictProposal }) {
+  const duplicate = proposal.kind === "behavior_redundancy";
   const protectedCards =
     proposal.protectedCards && proposal.protectedCards.length > 0
       ? proposal.protectedCards
@@ -184,9 +231,11 @@ function Conflict({ proposal }: { proposal: SleepConflictProposal }) {
             <Version
               key={card.id}
               label={
-                protectedCards.length > 1
-                  ? `Current (Protected ${idx + 1}/${protectedCards.length})`
-                  : "Current (Protected)"
+                duplicate
+                  ? `Protected · Archive duplicate · ${card.id}`
+                  : protectedCards.length > 1
+                    ? `Current (Protected ${idx + 1}/${protectedCards.length})`
+                    : "Current (Protected)"
               }
               title={card.title}
               content={card.content}
@@ -194,7 +243,7 @@ function Conflict({ proposal }: { proposal: SleepConflictProposal }) {
           ))}
         </div>
         <Version
-          label="Proposed"
+          label={duplicate ? `Keep · ${proposal.proposedCardId}` : "Proposed"}
           title={proposal.proposedTitle}
           content={proposal.proposedContent}
         />
@@ -280,6 +329,7 @@ export function SleepSection({
           <Icon name="moon" />
           <span className="mem-sec-title">Sleep Consolidation</span>
           <span className="mem-pill">
+            <Icon name={active ? "play" : settings.enabled ? "clock" : "moon"} />
             {active ? "Running" : settings.enabled ? "Scheduled" : "Idle"}
           </span>
         </div>
@@ -468,7 +518,10 @@ export function SleepSection({
         <article className="mem-job-banner">
           <div className="mem-job-head">
             <strong>Local preview</strong>
-            <span className="mem-pill">Zero writes</span>
+            <span className="mem-pill">
+              <Icon name="eye" />
+              Zero writes
+            </span>
           </div>
           <span className="mem-muted">
             Scanned {currentPreview.scannedFacts} Facts and {currentPreview.scannedBehaviors}{" "}
@@ -520,13 +573,13 @@ export function SleepSection({
               <div className="mem-job-head">
                 {humanCategoryLabel(p.status)}
                 {p.canUndoResolution && (
-                  <PanelButton
+                  <PanelIconButton
+                    icon="undo"
+                    label="Undo"
+                    title="Undo conflict resolution"
                     disabled={busy}
                     onClick={() => change(() => undoSleepConflictResolution(p.id))}
-                  >
-                    <Icon name="undo" />
-                    <span>Undo</span>
-                  </PanelButton>
+                  />
                 )}
               </div>
             </article>
@@ -545,13 +598,13 @@ export function SleepSection({
                 <strong>{run.undoneAt != null ? "Undone" : humanCategoryLabel(run.status)}</strong>
                 <span className="mem-muted">{new Date(run.startedAt).toLocaleString()}</span>
                 {run.canUndo && (
-                  <PanelButton
+                  <PanelIconButton
+                    icon="undo"
+                    label="Undo"
+                    title="Undo this Sleep run"
                     disabled={busy}
                     onClick={() => change(() => undoSleepRun(run.jobId))}
-                  >
-                    <Icon name="undo" />
-                    <span>Undo</span>
-                  </PanelButton>
+                  />
                 )}
               </div>
               {run.dryRun && <strong>Review draft · not applied</strong>}
@@ -561,6 +614,8 @@ export function SleepSection({
               {run.error && <ErrorBanner message={run.error} />}
               {(run.factDiffs.length > 0 ||
                 run.behaviorMerges.length > 0 ||
+                !!run.behaviorRedundancies?.length ||
+                !!run.behaviorDiagnostics?.length ||
                 !!run.candidates?.length ||
                 !!run.conflictProposals?.length) && (
                 <MemoryFold

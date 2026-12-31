@@ -28,3 +28,18 @@
     color: var(--accent-text);
   }
 }
+
+.mem-root .mem-archive-actions .panel-btn.mem-archive-toggle {
+  padding-inline: var(--space-1);
+  & .mem-caret {
+    width: 10px;
+    transition: transform var(--motion-fast) var(--ease-out);
+  }
+  &[aria-expanded="true"] .mem-caret {
+    transform: rotate(90deg);
+  }
+}
+.mem-inactive-list > h4 {
+  color: var(--text-secondary);
+  font-size: var(--fs-meta);
+}

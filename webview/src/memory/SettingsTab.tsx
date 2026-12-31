@@ -244,6 +244,7 @@ export function SettingsTab({
                 type="button"
                 aria-pressed={mode === value}
                 aria-label={title}
+                title={description}
                 disabled={busy !== null}
                 onClick={() => {
                   setMode(value === settings.embedderMode ? undefined : value);
@@ -284,6 +285,15 @@ export function SettingsTab({
               </Disclosure>
               <div className="mem-embedder-status-row">
                 <span className="mem-pill">
+                  <Icon
+                    name={
+                      embedder?.modelLoaded
+                        ? "bolt"
+                        : embedder?.modelDownloaded
+                          ? "check"
+                          : "download"
+                    }
+                  />
                   {embedder?.modelLoaded
                     ? "Loaded in worker"
                     : embedder?.modelDownloaded
@@ -389,7 +399,7 @@ export function SettingsTab({
           <ModelFields
             name="Extract"
             role={extract}
-            description="Automatically sends eligible delivered user messages to classify new memories, even when recall is off."
+            description="Sends recent delivered user messages, proposed saves and related cards to extract and compare memories. Calls can incur charges even when recall is off."
           />
           {settings.extract.source === "environment" && (
             <p className="mem-footnote">
@@ -409,7 +419,7 @@ export function SettingsTab({
           <ModelFields
             name="Channel B"
             role={channel}
-            description="Sends transcript chunks when you confirm distillation in Import."
+            description="Sends transcript excerpts and related cards when you confirm distillation in Import."
           />
         </section>
         {error && <ErrorBanner message={error} />}
@@ -454,6 +464,7 @@ export function SettingsTab({
                 </span>
                 {(stats?.staleEmbeddingsOtherModels ?? 0) > 0 && (
                   <span className="mem-pill mem-pill-warn">
+                    <Icon name="alert" />
                     {stats!.staleEmbeddingsOtherModels.toLocaleString()} from another model
                   </span>
                 )}

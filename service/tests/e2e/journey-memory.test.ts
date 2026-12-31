@@ -252,6 +252,39 @@ it("previews and applies the original archive's inferred project restrictions se
       await memory.updateSettings({ embedderMode: "fts-only" });
       await library.getByText("Zero writes").waitFor({ state: "detached" });
       expect(memory.store.getCard("scope")?.status).toBe("active");
+      await library.getByRole("button", { name: "Cards", exact: true }).click();
+      await card.getByRole("button", { name: /Use short summaries/ }).click();
+      const detailDelete = library.getByRole("button", { name: "Delete permanently" });
+      await detailDelete.click();
+      const dialog = page.getByRole("dialog", { name: "Delete memory card permanently?" });
+      expect(
+        await dialog
+          .getByRole("button", { name: "Cancel" })
+          .evaluate((el) => el === document.activeElement),
+      ).toBe(true);
+      await page.keyboard.press("Escape");
+      await dialog.waitFor({ state: "hidden" });
+      expect(await detailDelete.evaluate((el) => el === document.activeElement)).toBe(true);
+      expect(memory.store.getCard("scope")?.status).toBe("active");
+
+      await card.getByRole("button", { name: "Archive", exact: true }).click();
+      await vi.waitFor(() => expect(memory.store.getCard("scope")?.status).toBe("archived"));
+      const drawerToggle = library.getByRole("button", {
+        name: "Archive",
+        expanded: false,
+        exact: true,
+      });
+      await drawerToggle.click();
+      const drawer = library.getByRole("region", { name: "Inactive cards" });
+      await drawer.getByRole("button", { name: "Delete permanently" }).click();
+      await dialog.getByRole("button", { name: "Delete permanently" }).click();
+      await drawer.getByText("No archived cards.").waitFor();
+      expect(memory.store.getCard("scope")).toBeNull();
+      expect(
+        await library
+          .getByRole("button", { name: "Archive", expanded: true, exact: true })
+          .evaluate((el) => el === document.activeElement),
+      ).toBe(true);
     },
   );
 });

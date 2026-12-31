@@ -503,20 +503,25 @@
 }
 .mem-fold-body {
   display: grid;
-  grid-template-rows: 1fr;
   transition:
-    grid-template-rows var(--motion-panel) var(--ease-out),
-    opacity var(--motion-panel) var(--ease-out);
+    opacity var(--motion-panel) var(--ease-out),
+    translate var(--motion-panel) var(--ease-out),
+    display var(--motion-panel) allow-discrete;
   & > div {
     min-height: 0;
     overflow: clip;
     overflow-clip-margin: 2px;
   }
   &[inert] {
-    grid-template-rows: 0fr;
+    display: none;
     opacity: 0;
+    translate: 0 -3px;
     transition-duration: var(--motion-exit);
     transition-timing-function: var(--ease-exit);
+  }
+  @starting-style {
+    opacity: 0;
+    translate: 0 -3px;
   }
 }
 .mem-model-label {
@@ -534,4 +539,48 @@
     font-size: var(--fs-tag);
     padding-inline: 1px;
   }
+}
+
+.mem-reveal {
+  transition:
+    opacity var(--motion-panel) var(--ease-out),
+    translate var(--motion-panel) var(--ease-out);
+  @starting-style {
+    opacity: 0;
+    translate: 0 3px;
+  }
+}
+.mem-root .panel-btn.icon-btn {
+  min-width: var(--hit-control);
+  min-height: var(--hit-control);
+  padding: 0;
+  &[aria-disabled="true"] {
+    scale: 1;
+    opacity: 0.55;
+    cursor: default;
+  }
+}
+.mem-root :is(.panel-btn, .mem-chip, .mem-fold, .mem-engines button) {
+  transition:
+    background-color var(--motion-fast) var(--ease-out),
+    border-color var(--motion-fast) var(--ease-out),
+    color var(--motion-fast) var(--ease-out),
+    scale var(--motion-fast) var(--ease-out);
+  &:active:not(:disabled, [aria-disabled="true"]) {
+    scale: var(--press-scale);
+  }
+}
+.mem-status-glyph {
+  display: inline-flex;
+  align-items: center;
+}
+.mem-prompt-result {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: var(--space-1);
+  align-items: start;
+}
+.mem-pill > .icon {
+  width: 1em;
+  height: 1em;
 }

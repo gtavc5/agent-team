@@ -15,7 +15,13 @@ import {
   resumeChannelBJob,
   startChannelBRun,
 } from "./api";
-import { ErrorBanner, Metric, PanelButton, humanCategoryLabel } from "./primitives";
+import {
+  ErrorBanner,
+  Metric,
+  PanelButton,
+  PanelIconButton,
+  humanCategoryLabel,
+} from "./primitives";
 import { ConfirmDialog } from "../workspace/ConfirmDialog";
 import { JobProgress, savedTarget, targetLabel, sameTarget, useMemoryJob } from "./jobs";
 import "./ChannelBSection.css";
@@ -59,7 +65,10 @@ function ScanSummary({ scan }: { scan: ChannelBDryRunResponse }) {
           key={`${item.sessionId}:${item.sourceRef}:${item.contentHash}`}
         >
           <div className="mem-detail-badges">
-            <span className="mem-pill">{item.duplicate ? "Duplicate" : "New"}</span>
+            <span className="mem-pill">
+              <Icon name={item.duplicate ? "copy" : "plus"} />
+              {item.duplicate ? "Duplicate" : "New"}
+            </span>
             <span className="mem-muted">{item.sourceRef}</span>
           </div>
           <p className="mem-card-snippet">{item.previewText}</p>
@@ -121,7 +130,10 @@ export function ChannelBSection({
       <div className="mem-detail-actions">
         <Icon name="branch" />
         <span className="mem-sec-title">Transcript Distillation (Channel B)</span>
-        <span className="mem-pill">Read-only source</span>
+        <span className="mem-pill">
+          <Icon name="lock" />
+          Read-only source
+        </span>
       </div>
       <p className="mem-footnote">
         Scan is local. Distill writes to your library as it goes. Stopping keeps completed chunks.
@@ -180,16 +192,16 @@ export function ChannelBSection({
           <Icon name="folder" />
           <span>Choose file…</span>
         </PanelButton>
-        <PanelButton
+        <PanelIconButton
+          icon="close"
+          label="Clear source"
           disabled={disabled || (!upload && !path)}
           onClick={() => {
             setUpload(undefined);
             setPath("");
             setScan(undefined);
           }}
-        >
-          Clear
-        </PanelButton>
+        />
       </div>
       <label className="mem-field">
         Chunk limit (optional)
@@ -217,6 +229,7 @@ export function ChannelBSection({
           </div>
           <div className="mem-detail-actions">
             <PanelButton
+              icon={paused ? "play" : "pause"}
               disabled={
                 busy || (paused && (!target || (!!jobTarget && !sameTarget(jobTarget, target))))
               }
@@ -230,7 +243,6 @@ export function ChannelBSection({
                   });
                 else command(() => resumeChannelBJob(active.id));
               }}
-              icon={paused ? "play" : "pause"}
             >
               {paused ? "Resume" : "Pause"}
             </PanelButton>
@@ -301,7 +313,7 @@ export function ChannelBSection({
               ? "Status changed. Cancel and check the saved distiller again."
               : undefined
           }
-          body={`${confirm.resumeId && !confirm.count ? "Resume within the original chunk limit" : `Send up to ${confirm.count} chunks`} to ${targetLabel(confirm.target)}. One initial request per chunk, plus possible retries. Provider charges may apply. Cards are saved incrementally; cancellation or failure keeps partial results.`}
+          body={`${confirm.resumeId && !confirm.count ? "Resume within the original chunk limit" : `Send up to ${confirm.count} chunks`} to ${targetLabel(confirm.target)}. Each chunk includes recent context. Comparing related cards and retrying can add paid requests. Cards are saved incrementally; cancellation or failure keeps partial results.`}
           confirmLabel={confirm.resumeId ? "Resume distillation" : "Send and distill"}
           onClose={() => setConfirm(undefined)}
           onConfirm={() => {

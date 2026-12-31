@@ -11,6 +11,7 @@ import { runSandboxSearch } from "./api";
 import {
   BrowserNote,
   ProjectScope,
+  PromptPreview,
   Disclosure,
   ErrorBanner,
   SectionHeader,
@@ -74,7 +75,7 @@ export function SandboxTab({
           <button
             type="button"
             className="btn-primary mem-btn-sm"
-            disabled={running || !lastTurn.trim()}
+            disabled={!ready || running || !lastTurn.trim()}
             onClick={() => void execute()}
           >
             <Icon name="search" />
@@ -123,6 +124,7 @@ export function SandboxTab({
           <SectionHeader icon="search" title="Results" />
           <div className="mem-sandbox-meta tnum">
             <span className="mem-pill">
+              <Icon name={result.meta.effectiveMode === "fts" ? "outline" : "search"} />
               {result.meta.effectiveMode === "hybrid"
                 ? "Hybrid"
                 : result.meta.effectiveMode === "vector"
@@ -206,7 +208,7 @@ export function SandboxTab({
                       <Icon name="chevron" />
                       <span>Prompt preview</span>
                     </button>
-                    {showPrompt && <pre className="mem-prompt-preview">{hit.renderedText}</pre>}
+                    {showPrompt && <PromptPreview text={hit.renderedText} />}
                   </article>
                 );
               })}

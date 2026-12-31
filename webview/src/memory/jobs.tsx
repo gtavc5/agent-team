@@ -221,7 +221,7 @@ export function MemoryFold({ label, children }: { label: string; children: React
         <Icon name="chevron" />
         <span>{label}</span>
       </button>
-      {open && children}
+      {open && <div className="mem-reveal">{children}</div>}
     </>
   );
 }
@@ -234,7 +234,8 @@ export function JobProgress({ job, children }: { job: MemoryJobSummary; children
   return (
     <div className="mem-job-banner">
       <div className="mem-job-head">
-        <strong>
+        <strong className="mem-model-label" role="status">
+          <Icon name={job.status === "paused" ? "pause" : "clock"} />
           {stage}
           {job.detail.stage === "synthesizing" && " clusters"}
         </strong>

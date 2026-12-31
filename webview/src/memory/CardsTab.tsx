@@ -8,8 +8,10 @@ import type {
   MemoryTrack,
 } from "../../../shared/memory";
 import { Icon } from "../ui/Icon";
+import { ConfirmDialog } from "../workspace/ConfirmDialog";
 import {
   createMemoryCard,
+  deleteMemoryCard,
   fetchMemoryCardDetail,
   fetchMemoryCards,
   patchMemoryCard,
@@ -19,9 +21,12 @@ import {
   BrowserNote,
   ErrorBanner,
   PanelButton,
+  PanelIconButton,
   cardHeadline,
   cardDate,
   ProjectScope,
+  PromptPreview,
+  StatusGlyph,
   humanCategoryLabel,
   memoryCategories,
 } from "./primitives";
@@ -33,6 +38,13 @@ export interface CardsTabProps {
   refreshVersion: number | null;
   onDataChanged: () => void;
 }
+
+type DeleteTarget = Pick<MemoryCard, "id" | "version" | "status"> & {
+  headline: string;
+  opener: HTMLButtonElement;
+  refreshVersion: number;
+  removeInactiveRow?: () => void;
+};
 
 function ProjectField({ value, onChange }: { value: string; onChange: (value: string) => void }) {
   return (
@@ -47,10 +59,29 @@ export function CardsTab({ refreshVersion, onDataChanged }: CardsTabProps) {
   const [archiveOpen, setArchiveOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<FilterPreset>("all");
-  const [cards, setCards] = useState<MemoryCard[]>([]);
-  const [total, setTotal] = useState(0);
+  const [{ cards, total }, setList] = useState<{ cards: MemoryCard[]; total: number }>({
+    cards: [],
+    total: 0,
+  });
   const [offset, setOffset] = useState(0);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(refreshVersion !== null);
+  const searchInput = useRef<HTMLInputElement>(null);
+  const archiveToggle = useRef<HTMLButtonElement>(null);
+  const [deleteTarget, setDeleteTarget] = useState<DeleteTarget | null>(null);
+  const deleteInFlight = useRef(false);
+  const deleteCheck = useRef<AbortController | null>(null);
+  const canDelete = refreshVersion !== null;
+  useLayoutEffect(() => {
+    if (!canDelete) setDeleteTarget(null);
+    return () => deleteCheck.current?.abort();
+  }, [canDelete]);
+  const [deleting, setDeleting] = useState(false);
+  const [deleteFeedback, setDeleteFeedback] = useState<string>();
+  const [deleteError, setDeleteError] = useState<{
+    id: string;
+    message: string;
+    inactiveRow: boolean;
+  }>();
   const [error, setError] = useState<string | null>(null);
 
   const [actionError, setActionError] = useState<{ id: string; message: string } | null>(null);
@@ -153,21 +184,23 @@ export function CardsTab({ refreshVersion, onDataChanged }: CardsTabProps) {
           setOffset(Math.max(0, Math.ceil(res.total / pageSize) - 1) * pageSize);
           return;
         }
-        setCards(res.cards);
-        setTotal(res.total);
+        setList(res);
       } catch (err) {
-        if ((err as Error).name !== "AbortError") {
+        if (!signal?.aborted && (err as Error).name !== "AbortError") {
           setError(err instanceof Error ? err.message : "Could not load memories.");
         }
       } finally {
-        setLoading(false);
+        if (!signal?.aborted) setLoading(false);
       }
     },
     [query, filter, offset],
   );
 
   useEffect(() => {
-    if (refreshVersion === null) return;
+    if (refreshVersion === null) {
+      setLoading(false);
+      return;
+    }
     const controller = new AbortController();
     const timer = setTimeout(
       () => {
@@ -212,6 +245,7 @@ export function CardsTab({ refreshVersion, onDataChanged }: CardsTabProps) {
     setStaleNotice(null);
     setEditError(null);
     setProtectedTouched(false);
+    setDeleteError((failure) => (failure?.inactiveRow ? failure : undefined));
     setShowPromptPreview(false);
     if (!id) return;
     setCreating(false);
@@ -257,6 +291,7 @@ export function CardsTab({ refreshVersion, onDataChanged }: CardsTabProps) {
   }, [refreshVersion]);
 
   async function patchCard(targetId: string, patch: MemoryCardPatch | "restore") {
+    if (deleteInFlight.current) return;
     if (selectedIdRef.current === targetId) {
       invalidateDetailRequest();
       setStaleNotice(null);
@@ -275,6 +310,84 @@ export function CardsTab({ refreshVersion, onDataChanged }: CardsTabProps) {
       else setActionError({ id: targetId, message });
     } finally {
       setSaving(false);
+    }
+  }
+
+  function requestDelete(
+    card: MemoryCard,
+    opener: HTMLButtonElement,
+    removeInactiveRow?: () => void,
+  ) {
+    if (refreshVersion === null || savingRef.current || deleteInFlight.current) return;
+    opener.focus();
+    setDeleteFeedback(undefined);
+    setDeleteError(undefined);
+    setDeleteTarget({
+      id: card.id,
+      version: card.version,
+      status: card.status,
+      headline: cardHeadline(card),
+      opener,
+      refreshVersion,
+      removeInactiveRow,
+    });
+  }
+
+  const deleteBlocked = !deleteTarget
+    ? undefined
+    : refreshVersion === null
+      ? "Memory is disconnected. Reopen this confirmation after reconnecting."
+      : deleteTarget.refreshVersion !== refreshVersion || !deleteTarget.opener.isConnected
+        ? "The library changed. Close this confirmation and review the card again."
+        : undefined;
+
+  async function confirmDelete(target: DeleteTarget) {
+    if (deleteBlocked || deleteInFlight.current || savingRef.current) return;
+    deleteInFlight.current = true;
+    const controller = new AbortController();
+    deleteCheck.current = controller;
+    setDeleting(true);
+    setDeleteFeedback(`Deleting “${target.headline}”…`);
+    try {
+      // DELETE has no version precondition. Re-read the exact card before sending it.
+      const latest = await fetchMemoryCardDetail(target.id, controller.signal);
+      if (controller.signal.aborted) throw new Error("Memory disconnected before deletion.");
+      if (latest.version !== target.version || latest.status !== target.status) {
+        onDataChanged();
+        throw new Error("The card changed. Review the latest version before deleting it.");
+      }
+      deleteCheck.current = null;
+      await deleteMemoryCard(target.id, true);
+      const focused = document.activeElement;
+      if (focused === target.opener || focused === document.body) {
+        (target.removeInactiveRow ? archiveToggle : searchInput).current?.focus();
+      }
+      if (selectedIdRef.current === target.id) void selectCard(null);
+      setList((list) => {
+        const remaining = list.cards.filter(({ id }) => id !== target.id);
+        return remaining.length === list.cards.length
+          ? list
+          : { cards: remaining, total: list.total - 1 };
+      });
+      target.removeInactiveRow?.();
+      setDeleteFeedback(`Deleted “${target.headline}” permanently.`);
+      onDataChanged();
+    } catch (error) {
+      const reason = controller.signal.aborted
+        ? "Memory disconnected before deletion."
+        : error instanceof Error
+          ? error.message
+          : String(error);
+      setDeleteFeedback(undefined);
+      setDeleteError({
+        id: target.id,
+        message: `Could not delete “${target.headline}”: ${reason}`,
+        inactiveRow: Boolean(target.removeInactiveRow),
+      });
+    } finally {
+      deleteCheck.current = null;
+      deleteInFlight.current = false;
+      setDeleting(false);
     }
   }
 
@@ -350,7 +463,7 @@ export function CardsTab({ refreshVersion, onDataChanged }: CardsTabProps) {
 
   const detailNotice = editError ?? staleNotice;
   const renderDetailPane = (card: MemoryCardDetail, date = cardDate(card)) => (
-    <div className="mem-detail-pane">
+    <div className="mem-detail-pane mem-reveal" key={card.id}>
       <div className="mem-detail-head">
         <div className="mem-detail-badges">
           <span className="mem-pill">
@@ -364,14 +477,12 @@ export function CardsTab({ refreshVersion, onDataChanged }: CardsTabProps) {
           <ProjectScope card={card} />
           {card.alwaysOnCore && (
             <span className="mem-pill">
-              <Icon name="pin" />
-              Core
+              <StatusGlyph icon="pin" label="Core" />
             </span>
           )}
           {card.protected && (
             <span className="mem-pill">
-              <Icon name="shield" />
-              Protected
+              <StatusGlyph icon="lock" label="Protected" />
             </span>
           )}
           {card.status !== "active" && (
@@ -383,16 +494,15 @@ export function CardsTab({ refreshVersion, onDataChanged }: CardsTabProps) {
         </div>
         <div className="mem-detail-actions">
           {!editing ? (
-            <PanelButton
+            <PanelIconButton
               icon="pen"
-              disabled={saving}
+              label="Edit"
+              disabled={saving || deleting}
               onClick={() => {
                 resetDraftFromCard(card);
                 setEditing(true);
               }}
-            >
-              Edit
-            </PanelButton>
+            />
           ) : (
             <>
               <PanelButton icon="close" onClick={() => exitEdit(card)} disabled={saving}>
@@ -409,20 +519,31 @@ export function CardsTab({ refreshVersion, onDataChanged }: CardsTabProps) {
               </button>
             </>
           )}
-          <PanelButton
+          <PanelIconButton
             icon={card.status !== "active" ? "undo" : "archive"}
+            label={card.status !== "active" ? "Restore" : "Archive"}
             onClick={() => void handleToggleArchive(card)}
-            disabled={saving}
-          >
-            {card.status !== "active" ? "Restore" : "Archive"}
-          </PanelButton>
+            disabled={saving || deleting}
+          />
+          {!editing && (
+            <PanelIconButton
+              icon="trash"
+              label="Delete permanently"
+              danger
+              ariaDisabled={saving || deleting || refreshVersion === null}
+              onClick={(event) => requestDelete(card, event.currentTarget)}
+            />
+          )}
         </div>
       </div>
 
       {card.supersededBy && (
         <p className="mem-footnote">
-          Restore keeps the replacement active. Use Undo in Sleep to reverse a whole run.
+          Restore protects this card and keeps the replacement active. Undo a whole run in Sleep.
         </p>
+      )}
+      {deleteError?.id === card.id && !deleteError.inactiveRow && (
+        <ErrorBanner message={deleteError.message} />
       )}
       {detailNotice && (
         <ErrorBanner
@@ -545,7 +666,7 @@ export function CardsTab({ refreshVersion, onDataChanged }: CardsTabProps) {
               <Icon name="chevron" />
               <span>Model prompt preview ({card.promptPreview.length} chars)</span>
             </button>
-            {showPromptPreview && <pre className="mem-prompt-preview">{card.promptPreview}</pre>}
+            {showPromptPreview && <PromptPreview text={card.promptPreview} />}
           </div>
 
           <div className="mem-detail-block">
@@ -599,12 +720,13 @@ export function CardsTab({ refreshVersion, onDataChanged }: CardsTabProps) {
     );
 
   return (
-    <div className="mem-tab-cards">
+    <div className="mem-tab-cards mem-reveal">
       <div className="mem-cards-toolbar">
         <div className="mem-search-box">
           <Icon name="search" className="mem-search-icon" />
           <input
             type="search"
+            ref={searchInput}
             className="mem-search-input"
             aria-label="Search memories"
             placeholder="Search…"
@@ -635,6 +757,8 @@ export function CardsTab({ refreshVersion, onDataChanged }: CardsTabProps) {
           type="button"
           className="panel-btn mem-new-btn"
           aria-label="New card"
+          title="New card"
+          disabled={deleting}
           aria-pressed={creating}
           onClick={() => {
             setCreating((v) => !v);
@@ -644,10 +768,32 @@ export function CardsTab({ refreshVersion, onDataChanged }: CardsTabProps) {
           <Icon name="plus" />
           <span>New</span>
         </button>
-        <ArchiveActions open={archiveOpen} onToggle={() => setArchiveOpen(!archiveOpen)} />
+        <ArchiveActions
+          toggleRef={archiveToggle}
+          open={archiveOpen}
+          onToggle={() => setArchiveOpen(!archiveOpen)}
+        />
       </div>
+      {deleteTarget && (
+        <ConfirmDialog
+          title="Delete memory card permanently?"
+          body={`“${deleteTarget.headline}” will be removed from the Global Memory Library for all sessions. This deletes the card, not its source messages or other cards, and cannot be undone.`}
+          confirmLabel="Delete permanently"
+          danger
+          disabledReason={deleteBlocked}
+          onConfirm={() => void confirmDelete(deleteTarget)}
+          onClose={() => setDeleteTarget(null)}
+        />
+      )}
+      {deleteFeedback && <BrowserNote role="status">{deleteFeedback}</BrowserNote>}
       {archiveOpen && (
-        <ArchiveDrawer onRestored={onDataChanged} refreshVersion={refreshVersion ?? 0} />
+        <ArchiveDrawer
+          onRestored={onDataChanged}
+          refreshVersion={refreshVersion}
+          mutationPending={saving || deleting}
+          onRequestDelete={requestDelete}
+          deleteError={deleteError?.inactiveRow ? deleteError : undefined}
+        />
       )}
 
       {creating && (
@@ -734,9 +880,7 @@ export function CardsTab({ refreshVersion, onDataChanged }: CardsTabProps) {
             <div className="mem-card-inline-detail mem-card-detached-detail mem-surface">
               <div className="mem-detail-head">
                 <span className="mem-muted">Viewing linked card</span>
-                <PanelButton icon="close" onClick={() => void selectCard(null)}>
-                  Close
-                </PanelButton>
+                <PanelIconButton icon="close" label="Close" onClick={() => void selectCard(null)} />
               </div>
               {selectedDetail}
             </div>
@@ -772,7 +916,7 @@ export function CardsTab({ refreshVersion, onDataChanged }: CardsTabProps) {
                     <span className="mem-card-track">
                       <Icon name={card.track === "fact" ? "diamond" : "sliders"} />
                       {card.track === "fact" ? "Fact" : "Behavior"}
-                      {isSelected && <Icon name="chevronUp" />}
+                      <Icon name="chevron" className="mem-caret" />
                     </span>
                     {card.title.trim() && <span className="mem-card-title">{headline}</span>}
                     <span className="mem-card-snippet">{card.content}</span>
@@ -780,14 +924,12 @@ export function CardsTab({ refreshVersion, onDataChanged }: CardsTabProps) {
                       <ProjectScope card={card} />
                       {card.alwaysOnCore && (
                         <span className="mem-meta-tag">
-                          <Icon name="pin" />
-                          Core
+                          <StatusGlyph icon="pin" label="Core" />
                         </span>
                       )}
                       {card.protected && (
                         <span className="mem-meta-tag">
-                          <Icon name="shield" />
-                          Protected
+                          <StatusGlyph icon="lock" label="Protected" />
                         </span>
                       )}
                       {card.status === "archived" && (
@@ -816,7 +958,7 @@ export function CardsTab({ refreshVersion, onDataChanged }: CardsTabProps) {
                         aria-label="Edit card"
                         aria-description={headline}
                         title={`Edit ${headline}`}
-                        disabled={saving || editing || creating}
+                        disabled={saving || deleting || editing || creating}
                         onClick={() => void selectCard(card.id, true)}
                       >
                         <Icon name="pen" />
@@ -830,7 +972,7 @@ export function CardsTab({ refreshVersion, onDataChanged }: CardsTabProps) {
                         title={
                           card.alwaysOnCore ? "Remove from Always-on Core" : "Pin to Always-on Core"
                         }
-                        disabled={saving || editing || creating}
+                        disabled={saving || deleting || editing || creating}
                         onClick={() =>
                           void patchCard(card.id, {
                             alwaysOnCore: !card.alwaysOnCore,
@@ -847,7 +989,7 @@ export function CardsTab({ refreshVersion, onDataChanged }: CardsTabProps) {
                         aria-description={headline}
                         aria-pressed={card.protected}
                         title={card.protected ? "Unprotect card" : "Protect card"}
-                        disabled={saving || editing || creating}
+                        disabled={saving || deleting || editing || creating}
                         onClick={() =>
                           void patchCard(card.id, {
                             protected: !card.protected,
@@ -855,7 +997,7 @@ export function CardsTab({ refreshVersion, onDataChanged }: CardsTabProps) {
                           })
                         }
                       >
-                        <Icon name="shield" />
+                        <Icon name="lock" />
                       </button>
                       <button
                         type="button"
@@ -863,7 +1005,7 @@ export function CardsTab({ refreshVersion, onDataChanged }: CardsTabProps) {
                         aria-label={`${archiveLabel} card`}
                         aria-description={headline}
                         title={`${archiveLabel} ${headline}`}
-                        disabled={saving || editing || creating}
+                        disabled={saving || deleting || editing || creating}
                         onClick={() => void handleToggleArchive(card)}
                       >
                         <Icon name={card.status !== "active" ? "undo" : "archive"} />
@@ -889,23 +1031,21 @@ export function CardsTab({ refreshVersion, onDataChanged }: CardsTabProps) {
 
           {total > pageSize && (
             <div className="mem-pager">
-              <PanelButton
+              <PanelIconButton
                 icon="chevronLeft"
-                disabled={offset === 0 || loading}
+                label="Previous"
+                disabled={offset === 0 || loading || deleting}
                 onClick={() => setOffset((o) => Math.max(0, o - pageSize))}
-              >
-                Previous
-              </PanelButton>
+              />
               <span className="mem-muted tnum">
                 {offset + 1}–{Math.min(total, offset + cards.length)} of {total.toLocaleString()}
               </span>
-              <PanelButton
+              <PanelIconButton
                 icon="chevron"
-                disabled={offset + pageSize >= total || loading}
+                label="Next"
+                disabled={offset + pageSize >= total || loading || deleting}
                 onClick={() => setOffset((o) => o + pageSize)}
-              >
-                Next
-              </PanelButton>
+              />
             </div>
           )}
         </div>
@@ -913,9 +1053,7 @@ export function CardsTab({ refreshVersion, onDataChanged }: CardsTabProps) {
         {selectedId && (
           <div className="mem-cards-inspector mem-surface">
             {!selectedInVisibleList && (
-              <PanelButton icon="close" onClick={() => void selectCard(null)}>
-                Close
-              </PanelButton>
+              <PanelIconButton icon="close" label="Close" onClick={() => void selectCard(null)} />
             )}
             {selectedDetail}
           </div>

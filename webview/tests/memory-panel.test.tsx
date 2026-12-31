@@ -459,8 +459,8 @@ it("saves edited content with independent core and protection flags and reloads 
     "/api/memory/cards/rule-1",
     expect.objectContaining({ content, alwaysOnCore: true, protected: false }),
   );
-  expect(detail.getByText("Core")).toBeTruthy();
-  expect(detail.queryByText("Protected")).toBeNull();
+  expect(detail.getByRole("img", { name: "Core" })).toBeTruthy();
+  expect(detail.queryByRole("img", { name: "Protected" })).toBeNull();
 });
 
 const preview: ImportDryRunResponse = {
@@ -922,11 +922,11 @@ it("refreshes idle detail and the expanded preview before a Core-only save", asy
   correct();
   await pane.findByText(rule.content);
   expect(pane.getByText(`[behavior] ${rule.content}`)).toBeTruthy();
-  expect(pane.getByText("Protected")).toBeTruthy();
-  fireEvent.click(pane.getByText("Edit"));
+  expect(pane.getByRole("img", { name: "Protected" })).toBeTruthy();
+  fireEvent.click(pane.getByRole("button", { name: "Edit" }));
   fireEvent.click(pane.getByLabelText(/^Always-on Core/));
   fireEvent.click(pane.getByText("Save"));
-  await pane.findByText("Core");
+  await pane.findByRole("img", { name: "Core" });
   expect(writes.mock.calls).toEqual([
     ["PATCH", "/api/memory/cards/rule-1", { alwaysOnCore: true, expectedVersion: 2 }],
   ]);
@@ -936,31 +936,92 @@ it("preserves a draft through an external correction and a 409 until Reload late
   const { pane, correct, writes, routes } = await openBeforeCorrection();
   routes["PATCH cards/rule-1"] = () =>
     Response.json({ error: "Card version conflict" }, { status: 409 });
-  fireEvent.click(pane.getByText("Edit"));
+  fireEvent.click(pane.getByRole("button", { name: "Edit" }));
   const draft = "  My draft  ";
   fireEvent.change(pane.getByLabelText("Memory content"), { target: { value: draft } });
   correct();
   await pane.findByText(/This card was updated elsewhere/);
-  expect(pane.getByText("Reload latest")).toBeTruthy();
+  expect(pane.getByRole("button", { name: "Reload latest" })).toBeTruthy();
   expect(pane.getByLabelText<HTMLTextAreaElement>("Memory content").value).toBe(draft);
   fireEvent.click(pane.getByText("Save"));
   await pane.findByText("Card version conflict");
   expect(writes.mock.lastCall?.[2]).toEqual({ content: draft.trim(), expectedVersion: 1 });
   expect(pane.getByLabelText<HTMLTextAreaElement>("Memory content").value).toBe(draft);
-  fireEvent.click(pane.getByText("Reload latest"));
+  fireEvent.click(pane.getByRole("button", { name: "Reload latest" }));
   await pane.findByText(rule.content);
-  expect(pane.queryByText("Reload latest")).toBeNull();
+  expect(pane.queryByRole("button", { name: "Reload latest" })).toBeNull();
   expect(pane.queryByLabelText("Memory content")).toBeNull();
 });
 
 it("skips unchanged edits and versions archive requests", async () => {
   const { pane, writes } = await openBeforeCorrection();
-  fireEvent.click(pane.getByText("Edit"));
+  fireEvent.click(pane.getByRole("button", { name: "Edit" }));
   fireEvent.click(pane.getByText("Save"));
   expect(writes).not.toHaveBeenCalled();
-  fireEvent.click(pane.getByText("Archive"));
-  await pane.findByText("Restore");
+  fireEvent.click(pane.getByRole("button", { name: "Archive" }));
+  await pane.findByRole("button", { name: "Restore" });
   expect(writes.mock.lastCall?.[2]).toEqual({ status: "archived", expectedVersion: 1 });
+});
+
+it("confirms permanent deletion in card detail, handles rejection, and clears only the deleted selection", async () => {
+  const { cards, routes, writes } = mountPanel();
+  const remove = vi.fn((query: URLSearchParams) => query.get("hard"));
+  const card = await screen.findByRole("button", { name: /Review style/ });
+  fireEvent.click(card);
+  const pane = inlineDetail();
+  const opener = await pane.findByRole("button", { name: "Delete permanently" });
+  const confirm = () => {
+    fireEvent.click(opener);
+    return within(screen.getByRole("dialog", { name: "Delete memory card permanently?" }));
+  };
+  let dialog = confirm();
+  expect(dialog.getByText(/Review style.*all sessions.*cannot be undone/)).toBeTruthy();
+  expect(document.activeElement).toBe(dialog.getByRole("button", { name: "Cancel" }));
+  fireEvent.click(dialog.getByRole("button", { name: "Cancel" }));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(document.activeElement).toBe(opener);
+  expect(writes).not.toHaveBeenCalled();
+
+  routes["DELETE cards/rule-1"] = (query) => {
+    remove(query);
+    return Response.json({ error: "Storage unavailable" }, { status: 503 });
+  };
+  dialog = confirm();
+  fireEvent.click(dialog.getByRole("button", { name: "Delete permanently" }));
+  expect((await pane.findByRole("alert")).textContent).toContain("Storage unavailable");
+  expect(document.activeElement).toBe(opener);
+  expect(card.getAttribute("aria-expanded")).toBe("true");
+
+  routes["DELETE cards/rule-1"] = (query) => {
+    remove(query);
+    cards.shift();
+    return { ok: true };
+  };
+  dialog = confirm();
+  const action = dialog.getByRole("button", { name: "Delete permanently" });
+  fireEvent.click(action);
+  fireEvent.click(action);
+  await screen.findByText("Deleted “Review style” permanently.");
+  expect(remove.mock.calls.map(([query]) => query.get("hard"))).toEqual(["1", "1"]);
+  expect(screen.queryByRole("button", { name: /Review style/ })).toBeNull();
+  expect(screen.getByRole("button", { name: /Host OS/ }).getAttribute("aria-expanded")).toBe(
+    "false",
+  );
+  expect(document.activeElement).toBe(screen.getByRole("searchbox", { name: "Search memories" }));
+});
+
+it("does not send a permanent delete when card detail changed without a live update", async () => {
+  const { cards, writes } = mountPanel();
+  fireEvent.click(await screen.findByRole("button", { name: /Review style/ }));
+  const pane = inlineDetail();
+  fireEvent.click(await pane.findByRole("button", { name: "Delete permanently" }));
+  Object.assign(cards[0], { version: rule.version + 1, content: "Revised rule." });
+  fireEvent.click(
+    within(screen.getByRole("dialog")).getByRole("button", { name: "Delete permanently" }),
+  );
+  await pane.findByText(/The card changed/);
+  expect(writes).not.toHaveBeenCalled();
+  await pane.findByText("Revised rule.");
 });
 
 it("returns to the previous page when quick archive empties the last page", async () => {
@@ -1003,7 +1064,7 @@ it.each([false, true])("edits an unprotected card with explicit opt-out: %s", as
   const { writes } = mountPanel();
   fireEvent.click(await screen.findByRole("button", { name: /Host OS/ }));
   const pane = inlineDetail();
-  fireEvent.click(await pane.findByText("Edit"));
+  fireEvent.click(await pane.findByRole("button", { name: "Edit" }));
   const box = pane.getByLabelText<HTMLInputElement>(/^Protected/);
   expect(box.checked).toBe(false);
   fireEvent.change(pane.getByLabelText("Memory content"), { target: { value: "Linux host" } });
@@ -1022,11 +1083,11 @@ it("discards content and checkbox drafts on Cancel", async () => {
   mountPanel();
   fireEvent.click(await screen.findByRole("button", { name: /Host OS/ }));
   const pane = inlineDetail();
-  fireEvent.click(await pane.findByText("Edit"));
+  fireEvent.click(await pane.findByRole("button", { name: "Edit" }));
   fireEvent.change(pane.getByLabelText("Memory content"), { target: { value: "discard me" } });
   fireEvent.click(pane.getByLabelText(/^Protected/));
   fireEvent.click(pane.getByText("Cancel"));
-  fireEvent.click(pane.getByText("Edit"));
+  fireEvent.click(pane.getByRole("button", { name: "Edit" }));
   expect(pane.getByDisplayValue(fact.content)).toBeTruthy();
   expect(pane.getByLabelText<HTMLInputElement>(/^Protected/).checked).toBe(false);
   expect(pane.getByRole("option", { name: "Environment & Infra", selected: true })).toBeTruthy();
@@ -1048,7 +1109,7 @@ it.each([false, true])("ignores a late first card GET (after save: %s)", async (
       await pending.promise;
     });
   if (!afterSave) await release();
-  fireEvent.click(pane.getByText("Edit"));
+  fireEvent.click(pane.getByRole("button", { name: "Edit" }));
   fireEvent.change(pane.getByLabelText("Memory content"), { target: { value: "New host" } });
   fireEvent.click(pane.getByText("Save"));
   expect(writes.mock.lastCall?.[1]).toBe("/api/memory/cards/fact-2");
@@ -1067,7 +1128,7 @@ it("keeps a filtered-out lineage peer readable and dismissible inline", async ()
   const detached = await screen.findByText("Viewing linked card");
   const pane = within(detached.closest<HTMLElement>(".mem-cards-list .mem-card-detached-detail")!);
   expect(await pane.findByText(fact.content)).toBeTruthy();
-  fireEvent.click(pane.getByText("Close"));
+  fireEvent.click(pane.getByRole("button", { name: "Close" }));
   expect(document.querySelector(".mem-card-detached-detail")).toBeNull();
 });
 
@@ -1554,7 +1615,7 @@ it("keeps archive pagination on restore and uses the restore route from Cards to
   const row = within((await screen.findByText("Note 20")).closest("article")!);
   expect(row.getByText("Project: demo")).toBeTruthy();
   expect(row.getByText("2019-02-03")).toBeTruthy();
-  fireEvent.click(row.getByText("Restore"));
+  fireEvent.click(row.getByRole("button", { name: "Restore" }));
   await screen.findByText("21–22 of 22");
   expect(screen.queryByText("Note 0")).toBeNull();
   click("Archive");
