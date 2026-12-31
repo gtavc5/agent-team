@@ -22,6 +22,7 @@ import {
   type PendingTurnFailure,
   type AgentEntry,
   type TurnInput,
+  type UserSubmission,
   type ManualInputAdmission,
   type WorkspaceInfo,
   type WorkspaceRateLimit,
@@ -232,6 +233,9 @@ export class Workspace {
 
   private cb?: WorkspaceCallbacks;
   private readonly dispatcher: WorkspaceDispatcher;
+  // Original prose is not recoverable from the assembled Pi messages. Keep only
+  // this live agent's last three delivered submissions, never transcript copies.
+  private readonly memorySubmissions = new WeakMap<AgentEntry, UserSubmission[]>();
   private hostRegistry: HostRegistry;
   private disposed = false;
   // Messages changed since the history was last saved; new and dropped
@@ -292,7 +296,20 @@ export class Workspace {
         recordAdmission: (msg) =>
           this.recordAdmission(msg.clientRequestId, msg.clientRequestConversational),
       },
-      cb,
+      cb?.onUserSubmission
+        ? {
+            ...cb,
+            onUserSubmission: (source) => {
+              const recipient = this.findMessage(source.messageId)?.to;
+              const entry = recipient && this.agents.get(recipient);
+              if (entry && entry.session.getState().config.backend === "pi") {
+                const turns = this.memorySubmissions.get(entry) ?? [];
+                this.memorySubmissions.set(entry, [...turns.slice(-2), source]);
+              }
+              cb.onUserSubmission?.(source);
+            },
+          }
+        : cb,
     );
   }
 
@@ -562,6 +579,28 @@ export class Workspace {
     return this.agents.get(agentId)?.turns.input;
   }
 
+  memoryQuery(agentId: string): { id: string; recentTurns: string[] } | undefined {
+    const entry = this.agents.get(agentId);
+    const id = entry?.turns.input?.id;
+    if (!entry || !id) return;
+    const turns = (this.memorySubmissions.get(entry) ?? []).filter(
+      (source) => source.projectId === this.projectLink?.projectId,
+    );
+    const recentTurns = turns.map((source) => source.text);
+    // Pi's context hook may race its durable receipt. Only its current claimed
+    // opening may supply a pending submission, never a queued draft.
+    const input = this.dispatcher.opening(entry)?.input;
+    if (
+      input?.id === id &&
+      input.status === "dispatching" &&
+      input.pendingSubmission &&
+      input.pendingSubmission.projectId === this.projectLink?.projectId
+    )
+      recentTurns.push(input.pendingSubmission.text);
+    else if (turns.at(-1)?.messageId !== id) return;
+    return { id, recentTurns: recentTurns.slice(-3) };
+  }
+
   takeChanged(): Set<string> {
     const changed = this.changed;
     this.changed = new Set();
@@ -777,7 +816,10 @@ export class Workspace {
     this.messagesLoaded = false;
     this.admittedRequestIds.clear();
     this.dispatcher.clearRuntimeState();
-    for (const entry of this.agents.values()) entry.live.currentMsg = null;
+    for (const entry of this.agents.values()) {
+      entry.live.currentMsg = null;
+      this.memorySubmissions.delete(entry);
+    }
   }
 
   setMessages(messages: Message[]): void {
@@ -2366,6 +2408,7 @@ export class Workspace {
       sessionFile,
       backend === "pi" ? { sessionId, dataDir: this.storage?.dataDir } : undefined,
     );
+    this.memorySubmissions.delete(entry);
     if (!destination) entry.clearCount++;
     if (backend === "codex" ? !sessionId : !materialized && acpSessionIds.length === 0) return;
     const retired: RetiredAgentSession = {

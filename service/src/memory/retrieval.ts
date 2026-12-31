@@ -16,7 +16,6 @@ export interface QueryEmbedder {
     text: string,
     signal?: AbortSignal,
   ): Promise<{ modelId: string; vector: Float32Array } | null>;
-  getFallbackReason(): string | null;
   getActiveModelId(): string | null;
 }
 
@@ -242,27 +241,30 @@ function countOccurrences(haystackLower: string, needleLower: string): number {
   return count;
 }
 
-function parseLatestIsoDayMs(asOfRange: string | null, asOf: string | null): number | null {
-  const text = `${asOfRange ?? ""} ${asOf ?? ""}`;
-  const matches = [...text.matchAll(/\b(20\d{2}-\d{2}-\d{2})\b/g)];
-  if (!matches.length) return null;
-  let best = -Infinity;
-  for (const m of matches) {
-    const ms = Date.parse(`${m[1]}T00:00:00Z`);
-    if (Number.isFinite(ms) && ms > best) best = ms;
+function observationTime(card: MemoryCard): number {
+  const parse = (text: string) =>
+    /^\d{10,13}$/.test(text) ? Number(text) * (text.length === 10 ? 1000 : 1) : Date.parse(text);
+  for (const raw of [card.asOfRange, card.asOf, card.sourceSentAt]) {
+    if (!raw?.trim()) continue;
+    const dates = raw
+      .trim()
+      .split(/\s*(?:~|\.\.|\bto\b)\s*/i)
+      .map(parse);
+    if (dates.length === 1 && Number.isFinite(dates[0])) return dates[0];
+    if (dates.length === 2 && dates[0] <= dates[1]) return dates[1];
   }
-  return Number.isFinite(best) ? best : null;
+  return card.createdAt;
 }
 
 function computeFactRecencyBoost(
-  card: Pick<MemoryCard, "track" | "asOf" | "asOfRange" | "updatedAt">,
+  card: MemoryCard,
   maxBoost: number,
   halfLifeDays: number,
   nowMs: number,
 ): number {
   // Fact track only: enduring Behavior/Craft rules never decay by recency.
   if (card.track !== "fact" || maxBoost <= 0) return 0;
-  const refMs = parseLatestIsoDayMs(card.asOfRange, card.asOf) ?? card.updatedAt;
+  const refMs = observationTime(card);
   const ageDays = Math.max(0, (nowMs - refMs) / (24 * 60 * 60 * 1000));
   return maxBoost * 2 ** (-ageDays / halfLifeDays);
 }
@@ -275,11 +277,44 @@ interface ViewCandidate {
   matchedTerms: string[];
 }
 
+type VectorResult = Float32Array | "timeout" | "unavailable";
+// Only the two automatic query views, scoped by SessionRecall to one owner input.
+export type QueryVectorMemo = Map<
+  RetrievalViewName,
+  {
+    modelId: string;
+    dimensions: number;
+    text: string;
+    result: Promise<VectorResult>;
+  }
+>;
+
+async function lookupVector(
+  embedder: QueryEmbedder,
+  text: string,
+  modelId: string,
+  dimensions: number,
+  signal?: AbortSignal,
+): Promise<VectorResult> {
+  if (signal?.aborted) return "timeout";
+  try {
+    // Native inference must drain on its worker queue even after the live deadline.
+    const expired = signal && once(signal, "abort").then(() => null);
+    const query = embedder.embedQuery(text, signal);
+    const value = await (expired ? Promise.race([query, expired]) : query);
+    if (value?.modelId === modelId && value.vector.length === dimensions) return value.vector;
+  } catch {
+    // Do not expose provider responses or request details in diagnostics.
+  }
+  return signal?.aborted ? "timeout" : "unavailable";
+}
+
 // FTS5 supplies long-term matches. Rank all terms (including two-character
 // literals outside the trigram index) with the same BM25 saturation and IDF.
 // Lengths are in characters because ICU words and SQLite trigrams disagree.
 interface SearchScope {
   vectorDeadline?: AbortSignal;
+  vectorMemo?: QueryVectorMemo;
   onVectorFallback?: (reason: "timeout" | "unavailable") => void;
   projectId?: string | null;
   archived?: boolean;
@@ -399,6 +434,24 @@ function jaccardSets(a: Set<string>, b: Set<string>): number {
   return inter / (a.size + b.size - inter);
 }
 
+// Sleep records ancestor card IDs as derived_from edges. External receipts
+// shared by unrelated cards are not a reason to suppress those cards.
+export function blockedMemoryIds(store: MemoryStore, ids?: string[]): Set<string> {
+  if (!ids?.length) return new Set();
+  const rows = store.db
+    .prepare(
+      `WITH RECURSIVE blocked(id) AS (
+      SELECT value FROM json_each(?)
+      UNION
+      SELECT l.memory_id FROM blocked b JOIN memory_lineage l ON l.source_id = b.id
+        JOIN memories m ON m.id = l.memory_id
+        WHERE m.origin = 'synthesized' AND l.relation = 'derived_from'
+    ) SELECT id FROM blocked`,
+    )
+    .all(JSON.stringify(ids));
+  return new Set(rows.map((row) => String(row.id)));
+}
+
 export async function searchMemories(
   store: MemoryStore,
   embedder: QueryEmbedder | null,
@@ -418,7 +471,6 @@ export async function searchMemories(
   const budgetChars = Math.min(32_000, Math.floor(request.budgetChars ?? settings.budgetChars));
   const trackFilter = request.trackFilter ?? "all";
   const includeCore = request.includeCore ?? false;
-  const blocked = new Set(request.sessionBlockedIds ?? []);
   const vectorWeight = request.vectorWeight ?? settings.vectorWeight;
   const ftsWeight = request.ftsWeight ?? settings.ftsWeight;
   const mmrLambda = request.mmrLambda ?? settings.mmrLambda;
@@ -445,7 +497,7 @@ export async function searchMemories(
   const totalActiveCandidates = Number(totalActiveRow?.cnt ?? 0);
 
   const activeModelId = embedder?.getActiveModelId() ?? null;
-  let fallbackReason: string | null = embedder?.getFallbackReason() ?? null;
+  let fallbackReason: string | null = null;
 
   if (
     !views.length ||
@@ -479,33 +531,32 @@ export async function searchMemories(
     slab = store.getVectorSlab(activeModelId);
     if (!slab) {
       fallbackReason =
-        fallbackReason ??
         "No active embeddings indexed for the current model yet; using offline text search.";
+      scope.onVectorFallback?.("unavailable");
     } else {
-      const signal = scope.vectorDeadline;
-      // Native inference already running must drain on the worker queue.
-      // Stop waiting for it here, even if it rejects after the deadline.
-      const expired = signal && once(signal, "abort").then(() => null);
-      for (const view of views) {
-        if (signal?.aborted) break;
-        try {
-          const query = embedder.embedQuery(view.text, signal);
-          const res = await (expired ? Promise.race([query, expired]) : query);
-          if (res && res.modelId === slab.modelId && res.vector.length === slab.dimensions) {
-            viewVectors.set(view.name, res.vector);
-          } else if (!fallbackReason) {
-            fallbackReason =
-              embedder.getFallbackReason() ?? "Embedder unavailable; using text search.";
-          }
-        } catch (err) {
-          fallbackReason = `Embedder fallback: ${err instanceof Error ? err.message : String(err)}`;
-        }
+      const { modelId, dimensions } = slab;
+      const results = await Promise.all(
+        views.map(({ name, text }) => {
+          const cached = scope.vectorMemo?.get(name);
+          if (
+            cached?.modelId === modelId &&
+            cached.dimensions === dimensions &&
+            cached.text === text
+          )
+            return cached.result;
+          const result = lookupVector(embedder, text, modelId, dimensions, scope.vectorDeadline);
+          scope.vectorMemo?.set(name, { modelId, dimensions, text, result });
+          return result;
+        }),
+      );
+      results.forEach((result, index) => {
+        if (typeof result !== "string") viewVectors.set(views[index].name, result);
+      });
+      if (viewVectors.size < views.length) {
+        const timeout = results.includes("timeout");
+        fallbackReason = timeout ? "Vector lookup timed out." : "Vector lookup unavailable.";
+        scope.onVectorFallback?.(timeout ? "timeout" : "unavailable");
       }
-      if (signal?.aborted) {
-        viewVectors.clear();
-        fallbackReason = "Vector lookup timed out; using text search.";
-      }
-      if (!viewVectors.size) scope.onVectorFallback?.(signal?.aborted ? "timeout" : "unavailable");
     }
   }
 
@@ -516,6 +567,7 @@ export async function searchMemories(
       : "hybrid"
     : "fts";
 
+  const blocked = blockedMemoryIds(store, request.sessionBlockedIds);
   // Preload eligible card IDs when vector search is active so track/core/blocked filters apply cleanly.
   let eligibleIds: Set<string> | null = null;
   if (usedVector) {
@@ -532,9 +584,6 @@ export async function searchMemories(
       ) as Array<{ id: string }>;
     eligibleIds = new Set(rows.map((r) => String(r.id)).filter((id) => !blocked.has(id)));
   }
-
-  const minScore =
-    request.minScore ?? (usedVector ? settings.minScoreHybrid : settings.minScoreFts);
 
   // Score each view independently.
   const perViewRanked = new Map<RetrievalViewName, ViewCandidate[]>();
@@ -556,6 +605,8 @@ export async function searchMemories(
           );
 
     const queryVec = viewVectors.get(view.name) ?? null;
+    const minScore =
+      request.minScore ?? (queryVec ? settings.minScoreHybrid : settings.minScoreFts);
     const candidates: ViewCandidate[] = [];
 
     if (usedVector && slab && queryVec && eligibleIds) {

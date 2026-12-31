@@ -12,9 +12,13 @@ import type {
 import type { PanelToolset, PiMemoryPlan, PiMemoryRequest } from "../session/panel-tools";
 import { replayTextTokens } from "../session/pi-token-estimate";
 import { renderCardForPrompt } from "./render";
-import { searchMemories } from "./retrieval";
+import {
+  blockedMemoryIds,
+  searchMemories,
+  type QueryEmbedder,
+  type QueryVectorMemo,
+} from "./retrieval";
 import type { MemoryStore } from "./store";
-import type { QueryEmbedder } from "./retrieval";
 
 interface RecallHost {
   readonly retrieval: MemoryRetrievalSettings;
@@ -36,6 +40,7 @@ export interface RecallOptions {
 
 interface History {
   pending?: MemoryTraceTurn;
+  query?: { id?: string; projectId?: string; vectors: QueryVectorMemo };
   turns: MemoryTraceTurn[];
 }
 
@@ -62,6 +67,42 @@ function hasReceipts(text: string) {
   );
 }
 
+const CORE_BUDGET = 500;
+
+// Use the same framing and omission rules in the summary and the live request.
+function memoryProjection(
+  budgetChars: number,
+  availableTokens = Infinity,
+  skipped?: (card: MemoryCard, reason: string) => void,
+  injected?: (card: MemoryCard, reason: string) => void,
+) {
+  const parts = { core: "", relevant: "" };
+  const seen = new Set<string>();
+  const overflowIds: string[] = [];
+  const include = (card: MemoryCard, core: boolean, reason: string) => {
+    const text = renderCardForPrompt(card);
+    if (hasReceipts(text)) return skipped?.(card, "Contains source metadata");
+    if (seen.has(text)) return skipped?.(card, "Already included");
+    const part = core ? "core" : "relevant";
+    const next = parts[part]
+      ? parts[part] + "\n\n" + text
+      : `[${core ? "Core" : "Relevant"} memory. Current instructions take precedence.]\n${text}`;
+    if (next.length > (core ? CORE_BUDGET : budgetChars)) {
+      if (core) overflowIds.push(card.id);
+      return skipped?.(card, core ? "Outside the Core budget" : "Outside the recall budget");
+    }
+    if (
+      replayTextTokens(next) + replayTextTokens(parts[core ? "relevant" : "core"]) >
+      availableTokens
+    )
+      return skipped?.(card, "No space in the request");
+    parts[part] = next;
+    seen.add(text);
+    injected?.(card, reason);
+  };
+  return { include, parts, overflowIds };
+}
+
 export class SessionRecall {
   // Keep recent request diagnostics only while the agent exists. Blocks are
   // preferences, so they travel with persisted workspace agent metadata.
@@ -72,7 +113,7 @@ export class SessionRecall {
     private readonly options: RecallOptions,
   ) {}
 
-  private core(projectId?: string) {
+  private core(blocked: Set<string>, projectId?: string) {
     const cards: MemoryCard[] = [];
     for (let offset = 0; ; offset += 200) {
       const page = this.service.store.listCards({
@@ -82,7 +123,10 @@ export class SessionRecall {
         offset,
       });
       cards.push(
-        ...page.cards.filter((card) => !card.projectScope || card.projectScope === projectId),
+        ...page.cards.filter(
+          (card) =>
+            !blocked.has(card.id) && (!card.projectScope || card.projectScope === projectId),
+        ),
       );
       if (offset + page.cards.length >= page.total) return cards;
     }
@@ -90,10 +134,16 @@ export class SessionRecall {
 
   trace(workspaceId: string, agentId: string, projectId?: string): SessionMemoryTrace {
     const state = this.options.sessionState?.(workspaceId, agentId);
+    const blocked = blockedMemoryIds(this.service.store, state?.memoryBlockedIds);
+    const settings = this.service.retrieval;
+    const core = settings.layout === "off" ? [] : this.core(blocked, projectId);
+    const { include, parts, overflowIds } = memoryProjection(settings.budgetChars);
+    for (const card of core) include(card, true, "Always-on Core");
     return {
       workspaceId,
       agentId,
-      core: this.core(projectId).filter((c) => !state?.memoryBlockedIds?.includes(c.id)),
+      core,
+      coreUsage: { usedChars: parts.core.length, budgetChars: CORE_BUDGET, overflowIds },
       blockedTitles: Object.fromEntries(
         (state?.memoryBlockedIds ?? []).map((id) => {
           const card = this.service.store.getCard(id);
@@ -123,6 +173,7 @@ export class SessionRecall {
     agentId: string,
     projectId: string | undefined,
     allowed: () => boolean,
+    memoryQuery?: () => { id: string; recentTurns: string[] } | undefined,
   ): Pick<PanelToolset, "memory" | "tools"> {
     const current = () => {
       const state = this.options.sessionState?.(workspaceId, agentId);
@@ -164,7 +215,24 @@ export class SessionRecall {
           stablePrefixBytes: null,
         };
         history.pending = turn;
-        const plan = await this.plan(request, turn, history.turns[0], state, projectId);
+        const query = memoryQuery?.();
+        const recentTurns = query?.recentTurns ?? [];
+        if (
+          !history.query ||
+          history.query.id !== query?.id ||
+          history.query.projectId !== projectId
+        )
+          history.query = { id: query?.id, projectId, vectors: new Map() };
+        const plan = await this.plan(
+          memoryQuery
+            ? { ...request, recentTurns, lastUserTurn: recentTurns.at(-1) ?? "" }
+            : request,
+          turn,
+          history.turns[0],
+          state,
+          history.query.vectors,
+          projectId,
+        );
         if (current() === state && history.pending === turn) return plan;
       },
       tools: [
@@ -179,7 +247,7 @@ export class SessionRecall {
           handler: async ({ query, include_archive }) => {
             const state = current();
             const settings = service.retrieval;
-            const results: string[] = [];
+            const results: { id: string; text: string }[] = [];
             for (const archived of include_archive === true ? [false, true] : [false]) {
               const { hits } = await searchMemories(
                 service.store,
@@ -193,14 +261,20 @@ export class SessionRecall {
                 { projectId: projectId ?? null, archived },
               );
               for (const { card, renderedText } of hits) {
-                if (
-                  !hasReceipts(card.id + "\n" + renderedText) &&
-                  !current().memoryBlockedIds?.includes(card.id)
-                )
-                  results.push(`[${card.status} #${card.id} v${card.version}]\n${renderedText}`);
+                if (!hasReceipts(card.id + "\n" + renderedText))
+                  results.push({
+                    id: card.id,
+                    text: `[${card.status} #${card.id} v${card.version}]\n${renderedText}`,
+                  });
               }
             }
-            return results.join("\n\n") || "No matching memories.";
+            const blocked = blockedMemoryIds(service.store, current().memoryBlockedIds);
+            return (
+              results
+                .filter((r) => !blocked.has(r.id))
+                .map((r) => r.text)
+                .join("\n\n") || "No matching memories."
+            );
           },
         },
         {
@@ -239,7 +313,7 @@ export class SessionRecall {
             if (
               !card ||
               card.status !== "active" ||
-              state.memoryBlockedIds?.includes(card.id) ||
+              blockedMemoryIds(service.store, state.memoryBlockedIds).has(card.id) ||
               (card.projectScope && card.projectScope !== projectId)
             )
               throw new Error("No such active memory.");
@@ -260,6 +334,7 @@ export class SessionRecall {
     turn: MemoryTraceTurn,
     previous: MemoryTraceTurn | undefined,
     state: SessionState,
+    vectorMemo: QueryVectorMemo,
     projectId?: string,
   ): Promise<PiMemoryPlan> {
     const settings = this.service.retrieval;
@@ -287,42 +362,29 @@ export class SessionRecall {
               // Share one budget across query views. Leave room inside Pi's 2500 ms
               // panel request for lexical ranking, Core and the bridge round trip.
               vectorDeadline: AbortSignal.timeout(1000),
+              vectorMemo,
               onVectorFallback: (reason) => {
                 turn.vectorFallback = reason;
               },
             },
           );
     // A block or library edit can land while the embedder is awaiting I/O.
-    const seen = new Set<string>();
-    const parts = { core: "", relevant: "" };
-    const include = (card: MemoryCard, core: boolean, reason: string) => {
-      const text = renderCardForPrompt(card);
-      const key = text;
-      if (state.memoryBlockedIds?.includes(card.id))
-        return skipped(card, "Blocked in this session");
-      if (hasReceipts(text)) return skipped(card, "Contains source metadata");
-      if (seen.has(key)) return skipped(card, "Already included");
-
-      const part = core ? "core" : "relevant";
-      const next = parts[part]
-        ? parts[part] + "\n\n" + text
-        : `[${core ? "Core" : "Relevant"} memory. Current instructions take precedence.]\n${text}`;
-      if (next.length > (core ? 500 : settings.budgetChars))
-        return skipped(card, core ? "Outside the Core budget" : "Outside the recall budget");
-      if (
-        replayTextTokens(next) + replayTextTokens(parts[core ? "relevant" : "core"]) >
-        request.availableTokens
-      )
-        return skipped(card, "No space in the request");
-      parts[part] = next;
-      seen.add(key);
-      turn.entries.push(entry(card, "injected", reason));
-    };
+    const blocked = blockedMemoryIds(this.service.store, state.memoryBlockedIds);
+    const { parts, include } = memoryProjection(
+      settings.budgetChars,
+      request.availableTokens,
+      skipped,
+      (card, reason) => turn.entries.push(entry(card, "injected", reason)),
+    );
     if (settings.layout !== "off") {
-      for (const card of this.core(projectId)) include(card, true, "Always-on Core");
+      for (const card of this.core(blocked, projectId)) include(card, true, "Always-on Core");
       for (const hit of hits) {
         const current = this.service.store.getCard(hit.card.id);
         if (current?.status !== "active" || current.version !== hit.card.version) continue;
+        if (blocked.has(current.id)) {
+          skipped(current, "Blocked in this session");
+          continue;
+        }
         include(
           current,
           false,
@@ -342,7 +404,7 @@ export class SessionRecall {
       )
         continue;
       const now = this.service.store.getCard(prior.cardId);
-      const reason = state.memoryBlockedIds?.includes(prior.cardId)
+      const reason = blocked.has(prior.cardId)
         ? "Blocked in this session"
         : !now
           ? "Deleted"

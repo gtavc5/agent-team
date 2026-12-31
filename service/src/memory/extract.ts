@@ -1,10 +1,24 @@
 import type { UserSubmission } from "../workspace/types";
-import type { MemoryTrack } from "../../../shared/memory";
+import type { MemoryTarget, MemoryTrack } from "../../../shared/memory";
 import type { MemoryStore } from "./store";
 
 type Candidate = { track: MemoryTrack; content: string };
 
-async function extract(text: string, signal: AbortSignal): Promise<Candidate | null> {
+type ExtractTarget = MemoryTarget & { apiKey: string | null };
+
+function environmentTarget(): ExtractTarget {
+  const baseUrl = process.env.YAAT_MEMORY_EXTRACT_BASE_URL?.trim() ?? "";
+  const model = process.env.YAAT_MEMORY_EXTRACT_MODEL?.trim() ?? "";
+  return {
+    mode: baseUrl && model ? "openai-compatible" : "offline",
+    baseUrl,
+    model,
+    apiKey: process.env.YAAT_MEMORY_EXTRACT_API_KEY ?? null,
+  };
+}
+
+// Only undecided prose (undefined) may be sent to the classifier.
+function localDecision(text: string): Candidate | null | undefined {
   // Decline ambiguous mixed input, common transcript wrappers and apparent
   // credentials before either local storage or opt-in remote classification.
   if (
@@ -29,19 +43,24 @@ async function extract(text: string, signal: AbortSignal): Promise<Candidate | n
       ? { track: "fact", content }
       : { track: "behavior", content };
   }
+}
 
-  const base = process.env.YAAT_MEMORY_EXTRACT_BASE_URL?.trim();
-  const model = process.env.YAAT_MEMORY_EXTRACT_MODEL?.trim();
-  if (!base || !model) return null;
-  const key = process.env.YAAT_MEMORY_EXTRACT_API_KEY;
+async function classify(
+  text: string,
+  target: ExtractTarget,
+  signal: AbortSignal,
+): Promise<Candidate | null | { error: string }> {
+  const { baseUrl, model, apiKey } = target;
+  if (!baseUrl || !model) return { error: "Extraction endpoint or model is missing." };
+  const deadline = AbortSignal.timeout(15000);
   try {
-    const response = await fetch(`${base.replace(/\/+$/, "")}/chat/completions`, {
+    const response = await fetch(`${baseUrl.replace(/\/+$/, "")}/chat/completions`, {
       method: "POST",
       redirect: "error",
-      signal: AbortSignal.any([signal, AbortSignal.timeout(15000)]),
+      signal: AbortSignal.any([signal, deadline]),
       headers: {
         "Content-Type": "application/json",
-        ...(key && { Authorization: `Bearer ${key}` }),
+        ...(apiKey && { Authorization: `Bearer ${apiKey}` }),
       },
       body: JSON.stringify({
         model,
@@ -56,28 +75,36 @@ async function extract(text: string, signal: AbortSignal): Promise<Candidate | n
       }),
     });
     if (!response.ok) {
-      await response.body?.cancel();
-      return null;
+      void response.body?.cancel().catch(() => undefined);
+      return { error: `Extraction failed (HTTP ${response.status}).` };
     }
     const result = (await response.json()) as {
-      choices?: Array<{ message?: { content?: string } }>;
+      choices?: Array<{ message?: { content?: unknown } }>;
     };
-    const track = result.choices?.[0]?.message?.content?.trim();
+    const content = result?.choices?.[0]?.message?.content;
+    const track = typeof content === "string" ? content.trim().toLowerCase() : undefined;
     // Model output can select a track, never author prompt text or edit cards.
     if (track === "fact" || track === "behavior") return { track, content: text };
+    if (track === "skip") return null;
+    return { error: "Extraction returned an invalid classification." };
   } catch {
-    // Model unavailable. Only explicit requests can be saved offline.
+    // Neither provider output nor fetch/JSON errors are safe to publish.
+    return {
+      error: deadline.aborted ? "Extraction timed out." : "Extraction request or response failed.",
+    };
   }
-  return null;
 }
 
 export class MemoryExtractor {
+  lastError: string | null = null;
+  lastErrorAt: number | null = null;
   private readonly pending = new Map<string, Promise<void>>();
   private readonly abort = new AbortController();
 
   constructor(
     private readonly store: MemoryStore,
     private readonly changed: () => void,
+    private readonly target: () => ExtractTarget = environmentTarget,
   ) {}
 
   // Preserve delivery order per session even when model calls take different
@@ -85,11 +112,33 @@ export class MemoryExtractor {
   capture = (source: UserSubmission): void => {
     if (this.abort.signal.aborted) return;
     const id = source.workspaceId;
+    const text = source.text.trim();
+    const local = localDecision(text);
+    // Pin the opt-in and destination at capture, not when an earlier call finishes.
+    let target: ExtractTarget | undefined;
+    if (local === undefined) {
+      try {
+        target = this.target();
+      } catch {
+        this.failed("Could not read extraction settings.");
+        return;
+      }
+    }
     const work = (this.pending.get(id) ?? Promise.resolve())
       .then(async () => {
         if (this.store.getWatermark(`extract:${id}`) === source.messageId) return;
-        const candidate = await extract(source.text.trim(), this.abort.signal);
-        if (this.store.commitExtraction(source, candidate)) this.changed();
+        let candidate = local ?? null;
+        let recovered = false;
+        if (target?.mode === "openai-compatible") {
+          if (this.abort.signal.aborted) return;
+          const result = await classify(text, target, this.abort.signal);
+          if (this.abort.signal.aborted) return;
+          if (result && "error" in result) return this.failed(result.error);
+          recovered = this.lastError !== null;
+          this.lastError = this.lastErrorAt = null;
+          candidate = result;
+        }
+        if (this.store.commitExtraction(source, candidate) || recovered) this.changed();
       })
       .catch(() => console.warn("[memory] Could not store extraction decision"))
       .finally(() => {
@@ -97,6 +146,12 @@ export class MemoryExtractor {
       });
     this.pending.set(id, work);
   };
+
+  private failed(error: string): void {
+    this.lastError = error;
+    this.lastErrorAt = Date.now();
+    this.changed();
+  }
 
   async close(): Promise<void> {
     this.abort.abort();

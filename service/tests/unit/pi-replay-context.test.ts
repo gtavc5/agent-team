@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { convertToLlm, ModelRegistry, SessionManager } from "@earendil-works/pi-coding-agent";
-import { contentText, getSystemMessageText } from "@earendil-works/pi-ai";
+import { getSystemMessageText } from "@earendil-works/pi-ai";
 import { expect, it } from "vitest";
 import {
   projectPiMemory,
@@ -176,8 +176,8 @@ it("replans ephemeral memory after compaction and JSONL reopen without duplicati
   session = SessionManager.open(file);
   const next = await projectPiMemory(project(), model, "", (request) => {
     expect(request.compacted).toBe(true);
-    expect(request.recentTurns).toEqual([contentText(user.content), contentText(followUp.content)]);
-    expect(request.lastUserTurn).toBe(contentText(followUp.content));
+    expect(request.recentTurns).toEqual([]);
+    expect(request.lastUserTurn).toBe("");
     return Promise.resolve({ traceId: "two", prefix: "", tail: "replacement" });
   });
   expect(JSON.stringify(next.messages)).not.toMatch(/memory prefix|memory tail/);

@@ -46,6 +46,37 @@ function makeWorkspace(pi: PiSession, callbacks: Partial<WorkspaceCallbacks> = {
   return { ws, agent };
 }
 
+it("uses only the current Pi recipient's authored submission before and after delivery", async () => {
+  const h = piHarness(files);
+  const submitted: string[] = [];
+  const { ws, agent } = makeWorkspace(h.session, {
+    onUserSubmission: ({ text }) => submitted.push(text),
+  });
+  const frames = piFrames("basic-turn");
+  const user = frames.find((f) => f.type === "message_end" && f.message?.role === "user")!;
+  const [{ text }] = user.message!.content as { text: string }[];
+  const authored = { text: text.slice(-8), timeZone: "UTC" };
+  await ws.sendMessage(
+    text,
+    agent.id,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    authored,
+  );
+  const query = () => ws.memoryQuery(agent.id);
+  expect(query()?.recentTurns).toEqual([authored.text]);
+  expect(submitted).toEqual([]);
+  for (const frame of frames) if (frame.type !== "response") h.emit(frame);
+  expect(submitted).toEqual([authored.text]);
+  expect(query()?.recentTurns).toEqual(submitted);
+  expect(ws.clearContext(agent.id)).toBe(true);
+  expect(query()).toBeUndefined();
+});
+
 function report(ws: Workspace, agentId: string, text: string) {
   const envelope = { inputId: "input", text, reportId: "r1" };
   const worker = { workspaceId: "worker", name: "Worker", role: "worker" } as const;

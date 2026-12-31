@@ -179,29 +179,18 @@ export async function projectPiMemory(
   plan: (request: Extract<PiMemoryRequest, { kind: "plan" }>) => Promise<PiMemoryPlan | undefined>,
 ): Promise<{ messages: Messages; traceId?: string; injected: boolean }> {
   const current = messages.filter((m) => m.role !== "custom" || m.customType !== MEMORY);
-  const recentTurns: string[] = [];
-  let lastUser = -1;
-  for (let i = current.length - 1; i >= 0 && recentTurns.length < 3; i--) {
-    const m = current[i];
-    if (m.role !== "user") continue;
-    if (lastUser < 0) lastUser = i;
-    recentTurns.unshift(
-      typeof m.content === "string"
-        ? m.content
-        : m.content
-            .filter((b) => b.type === "text")
-            .map((b) => b.text)
-            .join("\n"),
-    );
-  }
+  // User-role history can contain quotes, paths, and framework-generated work.
+  // Only the owning workspace can supply the original authored query.
+  let lastUser = current.length - 1;
+  while (lastUser >= 0 && current[lastUser].role !== "user") lastUser--;
   const budget = Math.floor(model.contextWindow * 0.83);
   const estimate = replayEstimate(current, model, 12 + replayTextTokens(systemPrompt), budget);
   // Reserve framing for both optional messages, matching replay estimation.
   const availableTokens = Math.max(0, budget - estimate - 24);
   const result = await plan({
     kind: "plan",
-    lastUserTurn: recentTurns.at(-1) ?? "",
-    recentTurns,
+    lastUserTurn: "",
+    recentTurns: [],
     compacted: current.some((m) => m.role === "compactionSummary"),
     availableTokens,
   });

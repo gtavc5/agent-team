@@ -758,7 +758,7 @@ it("compares consecutive SDK request payload bytes and reports recorded usage vi
   let cancelled = false;
   const endpoint = createHttpServer((req, res) => {
     req.resume();
-    if (++requests === 1) res.writeHead(503).end();
+    if (++requests === 1) res.writeHead(400).end();
     else
       res.on("close", () => {
         cancelled = true;
@@ -788,7 +788,17 @@ it("compares consecutive SDK request payload bytes and reports recorded usage vi
       contentHash: cardContentHash(indexed),
     },
   ]);
-  const tools = memory.recall.tools("room", "owner", undefined, () => true);
+  let turnId = 0;
+  const tools = memory.recall.tools(
+    "room",
+    "owner",
+    undefined,
+    () => true,
+    () => ({
+      id: String(turnId),
+      recentTurns: [contentText(user.content)],
+    }),
+  );
   const token = bridge.registerSession({
     agentId: "owner",
     getToolset: () => ({ ...tools, instructions: "" }),
@@ -803,6 +813,7 @@ it("compares consecutive SDK request payload bytes and reports recorded usage vi
   const runner = session.extensionRunner;
   const payloads: Buffer[] = [];
   for (let i = 0; i < 2; i++) {
+    turnId++;
     sessionManager.appendMessage(user);
     const messages = await runner.emitContext(sessionManager.buildSessionProjection().messages);
     // Let Pi build the provider body, stopping before the transport can run.
