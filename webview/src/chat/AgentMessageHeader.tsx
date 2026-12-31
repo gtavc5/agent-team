@@ -91,7 +91,7 @@ export function MessageStatus({
           {...(onOpenContext && {
             type: "button" as const,
             onClick: onOpenContext,
-            "aria-label": `Open session context, ${pct}% / ${formatTokens(ctx.window)}`,
+            "aria-label": `Open memory & session tokens, ${pct}% / ${formatTokens(ctx.window)}`,
           })}
         >
           <ContextRing percent={pct} />

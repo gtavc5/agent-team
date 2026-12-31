@@ -29,6 +29,8 @@ import {
 } from "../storage/layout";
 import { RunGate } from "../storage/run-gate";
 import { TelemetryStore } from "../storage/telemetry";
+import { providerCapabilities } from "../session/acp/capabilities";
+import { MemoryService } from "../memory/service";
 import { recordUsage } from "../usage/ledger";
 import { HistoryResidency } from "../workspace/history-residency";
 import { mirrorScheduleRow } from "../workspace/schedule-handoff";
@@ -88,6 +90,7 @@ export class Server {
   private readonly registry = new WorkspaceRegistry();
   private config: AppConfig;
   private readonly telemetry: TelemetryStore;
+  private readonly memory: MemoryService;
   private baseDir: string;
   private statusTimer: ReturnType<typeof setInterval> | null = null;
   private branchTimer: ReturnType<typeof setInterval> | null = null;
@@ -152,6 +155,11 @@ export class Server {
     ensurePrivateDir(this.uploadsDir, layout.root);
     ensurePrivateDir(layout.runDir, layout.root);
     this.telemetry = new TelemetryStore(baseDir, this.config.telemetry);
+    this.memory = new MemoryService(baseDir, {
+      sessionState: (workspaceId, agentId) => this.registry.any(workspaceId)?.agents.get(agentId),
+      persistSession: (workspaceId) => this.residency.schedule(workspaceId),
+      onEvent: (event) => this.wsHub.broadcastUI({ type: "memory_event", event }),
+    });
     applyRuntimeEnvironment(this.config.server.proxy);
     process.env.YAAT_ACP_PERMISSIONS = this.config.pi.acp?.permissions ?? "yolo";
     if (this.config.pi.acp?.exclude_builtin_skills !== undefined) {
@@ -263,6 +271,7 @@ export class Server {
         }),
     );
     this.workspaceHub = new WorkspaceHub({
+      onUserSubmission: (source) => this.memory.capture(source),
       baseDir,
       uploadsDir: this.uploadsDir,
       registry: this.registry,
@@ -297,7 +306,32 @@ export class Server {
       },
       cancelPiCompression: (id) => this.apfsCompressor.cancel(id),
     });
-    this.projects = new ProjectManager(baseDir, this.workspaceHub.projectHost());
+    // Pi can switch providers without rebuilding the panel toolset. Offer
+    // to the owner once, then check the current provider at dispatch too.
+    const memoryOwner = (workspace: Workspace, agentId: string) =>
+      !workspace.aside &&
+      !workspace.projectLink?.isolated &&
+      workspace.agents.get(agentId)?.session.getState().config.backend === "pi";
+    const supportsRecall = (workspace: Workspace, agentId: string) => {
+      const config = workspace.agents.get(agentId)?.session.getState().config;
+      return (
+        memoryOwner(workspace, agentId) &&
+        !providerCapabilities(config?.model?.split("/")[0]).stateful
+      );
+    };
+    this.projects = new ProjectManager(baseDir, {
+      ...this.workspaceHub.projectHost(),
+      memoryFor: (workspace, agentId) =>
+        memoryOwner(workspace, agentId)
+          ? this.memory.recall.tools(
+              workspace.id,
+              agentId,
+              workspace.projectLink?.projectId,
+              () =>
+                supportsRecall(workspace, agentId) && !workspace.isArchived && this.dispatchAllowed,
+            )
+          : undefined,
+    });
     this.asideHub = new AsideHub({
       hydrateAsideQuote: (quote, target) => this.workspaceHub.hydrateAsideQuote(quote, target),
       baseDir,
@@ -419,16 +453,28 @@ export class Server {
       browserBridge: this.browserBridge,
       telemetry: this.telemetry,
       push: this.push,
-      contextWindowsOf: (id) => {
-        const info = this.registry.root(id)?.getInfo(false);
-        if (!info) return undefined;
-        const windows: Record<string, number> = {};
-        for (const agent of info.agents) {
-          if (agent.context?.window && agent.context.window > 0) {
-            windows[agent.id] = agent.context.window;
-          }
-        }
-        return windows;
+      memory: {
+        baseDir,
+        memory: this.memory,
+        workspaceSummaryOf: (id) => {
+          const ws = this.registry.any(id);
+          if (!ws) return null;
+          const state = ws.getState();
+          const info = ws.getInfo(false);
+          const ctxByAgent = new Map(info.agents.map((a) => [a.id, a.context]));
+          return {
+            id: state.id,
+            name: state.name,
+            archived: ws.isArchived,
+            defaultAgentId: state.agents[0]?.id,
+            projectScope: ws.projectLink?.projectId,
+            agents: state.agents.map((agentState) => ({
+              state: agentState,
+              liveContext: ctxByAgent.get(agentState.id),
+              recallSupported: supportsRecall(ws, agentState.id),
+            })),
+          };
+        },
       },
       previews: new Previews(repoDir),
       workspacesOf: () =>
@@ -915,6 +961,7 @@ export class Server {
     this.catalog.close();
     this.projects.recovery.close();
     this.telemetry.close();
+    await this.memory.close();
     this.quotaService.stop();
     const retiring = this.deploy?.close();
     if (retiring) await retiring;

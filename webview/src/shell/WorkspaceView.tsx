@@ -51,8 +51,7 @@ import type { AgentsPanelActions } from "../panels/AgentsPanel";
 import { fileRoots } from "../panels/fileRoots";
 import type { FilesPanel } from "../panels/FilesPanel";
 import * as filesPanelLoader from "../panels/loadFilesPanel";
-import * as sessionContextLoader from "../panels/loadSessionContext";
-import { clearSessionContextForWorkspace } from "../panels/session-context/snapshotCache";
+import { loadMemoryPanel } from "../memory/loadMemoryPanel";
 import { Rail } from "../panels/Rail";
 import { PanelSpinner, SidePanel } from "../panels/SidePanel";
 import { scopeSessions, scopeSummary, stateSummary } from "../workspace/agents";
@@ -446,6 +445,7 @@ function FilesPanelHost({
 
 function ToolSidePanel({
   openPanel,
+  memoryAgentId,
   workspace,
   project,
   connected,
@@ -457,6 +457,7 @@ function ToolSidePanel({
   chrome,
 }: {
   openPanel: "files" | "changes" | "stats";
+  memoryAgentId?: string;
   workspace: Workspace;
   project: Project | undefined;
   connected: boolean;
@@ -486,8 +487,7 @@ function ToolSidePanel({
       }),
     [workspace.id],
   );
-  const title =
-    openPanel === "files" ? "Files" : openPanel === "changes" ? "Changes" : "Session context";
+  const title = openPanel === "files" ? "Files" : openPanel === "changes" ? "Changes" : "Memory";
   const subtitle = openPanel === "files" ? (project?.name ?? workspace.name) : workspace.name;
   const actions =
     openPanel === "stats" ? (
@@ -516,7 +516,7 @@ function ToolSidePanel({
         />
       </button>
     ) : undefined;
-  // Share one SidePanel shell across Files, Changes, and Session context so tab switches
+  // Share one SidePanel shell across Files, Changes, and Memory so tab switches
   // never stack exitPanel's vertical drop under @starting-style's horizontal slide.
   return (
     <SidePanel title={title} subtitle={subtitle} {...chrome} actions={actions} focusKey={openPanel}>
@@ -546,23 +546,24 @@ function ToolSidePanel({
       {openPanel === "stats" && (
         <LazyOverlay
           key={workspace.id}
-          loader={sessionContextLoader.loadSessionContext}
+          loader={loadMemoryPanel}
           properties={{
             workspaceId: workspace.id,
             connected,
             agents: workspace.agents,
             maximized: chrome.maximized,
+            initialAgentId: memoryAgentId,
             refreshToken: currentContext.refreshToken,
             onLoadingChange: setContextLoading,
           }}
           loading={
             <div className="bp-empty">
-              <p role="status">Loading session context…</p>
+              <p role="status">Loading memory…</p>
             </div>
           }
           error={(retry) => (
             <div className="bp-empty">
-              <p role="alert">Could not load session context.</p>
+              <p role="alert">Could not load memory panel.</p>
               <button type="button" className="panel-btn" onClick={retry}>
                 Retry
               </button>
@@ -749,12 +750,22 @@ export const WorkspaceView = memo(function WorkspaceView({
     textareaRef,
     hasComposer: !!activeWs,
     sealed: projectSealed,
-    sendMessage: (id, content, target, images, quote, source, files) => {
+    sendMessage: (id, content, target, images, quote, source, files, _, authoredStart) => {
       if (activeWsRef.current?.id === id) {
         if (activeWsRef.current.hasNewer) jumpToLatest();
         else cancelPendingJump();
       }
-      return client.sendMessage(id, content, target, images, quote, source, files, onSubmit(id));
+      return client.sendMessage(
+        id,
+        content,
+        target,
+        images,
+        quote,
+        source,
+        files,
+        onSubmit(id),
+        authoredStart,
+      );
     },
     sendAside: client.sendAside,
     getAsideAnchorMessageId: (asideId) =>
@@ -1048,6 +1059,7 @@ export const WorkspaceView = memo(function WorkspaceView({
     openRawView,
     closeRawView,
     openContext,
+    memoryAgentId,
     hidePanel,
     hidePanelOnPhone,
     panelStyle,
@@ -1126,10 +1138,7 @@ export const WorkspaceView = memo(function WorkspaceView({
         closeAgents();
         openAddAgent(id);
       },
-      onClearContext: (id, agentId) => {
-        clearSessionContextForWorkspace(id, agentId);
-        client.clearContext(id, agentId);
-      },
+      onClearContext: client.clearContext,
       onRemoveAgent: client.removeAgent,
       onSetDefaultAgent: client.setDefaultAgent,
       // Through the chat, so the switch shows where it happened.
@@ -1673,6 +1682,7 @@ export const WorkspaceView = memo(function WorkspaceView({
                 openPanel === "changes" ||
                 openPanel === "stats") && (
                 <ToolSidePanel
+                  memoryAgentId={memoryAgentId}
                   openPanel={openPanel}
                   workspace={activeWs}
                   project={activeProject}

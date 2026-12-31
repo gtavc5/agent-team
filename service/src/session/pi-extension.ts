@@ -12,7 +12,12 @@ import { realpathSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { statelessPiReplay } from "./pi-token-estimate";
-import { projectStatelessContext, replayNeedsCompaction } from "./pi-replay-context";
+import type { PiMemoryRequest, PiMemoryPlan } from "./panel-tools";
+import {
+  projectPiMemory,
+  projectStatelessContext,
+  replayNeedsCompaction,
+} from "./pi-replay-context";
 import piCompactLow from "./pi-compact-low";
 import piBashTimeout from "./pi-bash-timeout";
 import piTransientRetry from "./pi-transient-retry";
@@ -549,15 +554,34 @@ export default function piExtension(pi: ExtensionAPI) {
     pi.registerTool(entry.definition);
   }
 
-  function apply(next: Wire.PanelToolsetFrame, restore: string[]) {
+  // Forked child sessions copy persisted tool results. Keep search hits on
+  // the owner only, until the assistant consumes the result.
+  const searchResults = new Map<string, string>();
+  const memoryTools = new Set(["memory_search", "memory_save", "memory_forget"]);
+  let offered: Wire.PanelToolsetFrame | undefined;
+  let memoryEnabled = false;
+  function apply(
+    next: Wire.PanelToolsetFrame,
+    restore: string[],
+    model: ExtensionContext["model"],
+  ) {
+    const enable = !!model && statelessPiReplay(model.provider, model.api);
+    if (
+      signal.aborted ||
+      (offered && next.version <= offered.version && connected && enable === memoryEnabled)
+    )
+      return;
+    if (offered && next.version <= offered.version) next = offered;
+    offered = next;
+    memoryEnabled = enable;
+    if (!enable)
+      next = { ...next, memory: false, tools: next.tools.filter((t) => !memoryTools.has(t.name)) };
     if (readOnly) {
       next = {
         ...next,
         tools: next.tools.filter((tool) => tool.access === "read" && tool.name !== "ask_questions"),
       };
     }
-    if (signal.aborted || (toolset && next.version <= toolset.version && connected)) return;
-    if (toolset && next.version <= toolset.version) next = toolset;
     const previousActive = new Set([...pi.getActiveTools(), ...restore]);
     const existing = new Set(pi.getAllTools().map(({ name }) => name));
     for (const name of owned.keys()) {
@@ -589,6 +613,18 @@ export default function piExtension(pi: ExtensionAPI) {
           isError: boolean;
         };
         if (isError) throw new Error(text);
+        if (name === "memory_search") {
+          searchResults.set(callId, text);
+          return {
+            content: [
+              {
+                type: "text",
+                text: "Search completed. Results are visible only to the requesting turn.",
+              },
+            ],
+            details: {},
+          };
+        }
         return { content: [{ type: "text", text }], details: {} };
       };
       const parameters = schema as Tool["parameters"];
@@ -681,7 +717,14 @@ export default function piExtension(pi: ExtensionAPI) {
 
   async function start(ctx: ExtensionContext) {
     const m = ctx.sessionManager;
-    if (started || m.getHeader()?.parentSession) return;
+    // In-process child sessions can share the owner's environment. Do not
+    // attach an inherited panel even when a fresh session has no parent header.
+    if (
+      started ||
+      m.getHeader()?.parentSession ||
+      (env.YAAT_PANEL_OWNER && m.getSessionId() !== env.YAAT_PANEL_OWNER)
+    )
+      return;
     started = true;
 
     if (
@@ -750,7 +793,7 @@ export default function piExtension(pi: ExtensionAPI) {
           if (frame.kind === "auth_error") return life.abort();
           if (!connected && frame.kind !== "toolset") return socket.close();
           if (frame.kind === "toolset") {
-            apply(frame, restore);
+            apply(frame, restore, ctx.model);
             connected = true;
             toolMode = toolModeFor(ctx.model);
             searchEnabled = toolMode === "deferred_search";
@@ -840,7 +883,9 @@ export default function piExtension(pi: ExtensionAPI) {
 
     const options = event.systemPromptOptions;
     const nextMode = toolModeFor(ctx.model);
-    const modeChanged = connected && nextMode !== toolMode;
+    const previousMemory = memoryEnabled;
+    if (connected && offered) apply(offered, [], ctx.model);
+    const modeChanged = connected && (nextMode !== toolMode || previousMemory !== memoryEnabled);
     const gatewayBefore = gatewayActive;
     if (connected) {
       toolMode = nextMode;
@@ -930,9 +975,57 @@ export default function piExtension(pi: ExtensionAPI) {
     } else reset = detail = undefined;
   });
 
+  type Metrics = Extract<PiMemoryRequest, { kind: "metrics" }>;
+  let pending: Metrics | undefined;
+  let previous: Buffer | undefined;
+  const memoryRequest = async (request: PiMemoryRequest, cancel?: AbortSignal) => {
+    if (!connected || !peer) return;
+    const timeout = AbortSignal.timeout(2500);
+    return peer
+      .request({ kind: "memory", request }, cancel ? AbortSignal.any([cancel, timeout]) : timeout)
+      .catch(() => undefined) as Promise<PiMemoryPlan | undefined>;
+  };
+  // Compare only consecutive provider payloads. Session JSONL and diagnostics
+  // receive neither the payload nor the bytes kept for the next comparison.
+  pi.on("before_provider_request", ({ payload }) => {
+    if (!pending) {
+      previous = undefined;
+      return;
+    }
+    let bytes: Buffer;
+    try {
+      bytes = Buffer.from(JSON.stringify(payload));
+    } catch {
+      previous = undefined;
+      pending.requestBytes = pending.stablePrefixBytes = null;
+      return;
+    }
+    pending.requestBytes = bytes.length;
+    pending.stablePrefixBytes = null;
+    if (previous) {
+      let i = 0;
+      while (i < bytes.length && i < previous.length && bytes[i] === previous[i]) i++;
+      pending.stablePrefixBytes = i;
+    }
+    previous = bytes;
+  });
   pi.on("message_end", ({ message }) => {
     if (!started) return;
     if (message.role === "assistant") {
+      if (message.stopReason !== "error") searchResults.clear();
+      if (pending) {
+        if (pending.requestBytes === null) previous = undefined;
+        if (
+          message.usage?.totalTokens > 0 ||
+          message.usage?.input > 0 ||
+          message.usage?.cacheRead > 0
+        ) {
+          pending.cacheRead = message.usage.cacheRead ?? null;
+          pending.uncachedInput = message.usage.input ?? null;
+        }
+        void memoryRequest(pending);
+        pending = undefined;
+      }
       const error = message.errorMessage ?? "";
       const limited = (detail && error.includes(detail)) || isRateLimitError(error);
       const cooldown = limited || (http429 && !notRecoverable(error));
@@ -959,28 +1052,58 @@ export default function piExtension(pi: ExtensionAPI) {
   });
 
   pi.on("context", ({ messages }, ctx) => {
+    pending = undefined;
     const recovered = recovery.projectPiRecoveryContext(messages) as typeof messages | undefined;
     if (
       !started ||
       !connected ||
       !ctx.model ||
       !statelessPiReplay(ctx.model.provider, ctx.model.api)
-    )
+    ) {
+      previous = undefined;
       return recovered && { messages: recovered };
+    }
     const current = recovered ?? messages;
+    const model = ctx.model;
     return readContinuity(
       pi,
       current,
       current.some((m) => m.role === "compactionSummary"),
       ctx.signal ?? signal,
-    ).then((live) => ({
-      messages: projectStatelessContext(
+    ).then(async (live) => {
+      const projected = projectStatelessContext(
         current,
         live,
         () => ctx.sessionManager.buildSessionProjection(),
         (type, data) => pi.appendEntry(type, data),
-      ),
-    }));
+      );
+      if (!toolset?.memory) {
+        previous = undefined;
+        return { messages: projected };
+      }
+      const ownerMessages = searchResults.size
+        ? projected.map((m) => {
+            if (m.role !== "toolResult" || m.toolName !== "memory_search") return m;
+            const text = searchResults.get(m.toolCallId);
+            return text ? { ...m, content: [{ type: "text" as const, text }] } : m;
+          })
+        : projected;
+      const result = await projectPiMemory(ownerMessages, model, ctx.getSystemPrompt(), (request) =>
+        memoryRequest(request, ctx.signal),
+      );
+      if (result.traceId)
+        pending = {
+          kind: "metrics",
+          traceId: result.traceId,
+          injected: result.injected,
+          stablePrefixBytes: null,
+          requestBytes: null,
+          cacheRead: null,
+          uncachedInput: null,
+        };
+      else previous = undefined;
+      return { messages: result.messages };
+    });
   });
 
   pi.on("turn_end", async (event, ctx) => {

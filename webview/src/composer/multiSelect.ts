@@ -1,3 +1,4 @@
+import { SELECTION_CONTEXT } from "../../../shared/queued-draft";
 import type { AgentInfo, Message, Workspace } from "../domain/client";
 import { MARKDOWN_CHROME, codeText, fencedCode, selectionToMarkdown } from "../ui/clipboard";
 import { originLabel } from "../domain/client";
@@ -48,9 +49,6 @@ const INTENT_META: Record<Intent, { label: string; instruction: string }> = {
   adopt: { label: "Adopt", instruction: "Adopt this approach." },
   fix: { label: "Revise", instruction: "Reconsider or revise this part." },
 };
-
-const SELECTION_CONTEXT =
-  "Use our conversation and the quoted context to interpret my annotations as a whole. Selections may be approximate.";
 
 const PICK_KIND_LABEL: Record<PickKind, string> = {
   text: "Excerpt",

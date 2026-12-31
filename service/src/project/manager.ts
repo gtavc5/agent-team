@@ -709,7 +709,13 @@ export class ProjectManager {
         return { activeWork, references };
       };
     }
-    return forAgent(set, workspace, agentId ?? workspace.resolveAgent()?.info.id);
+    const target = agentId ?? workspace.resolveAgent()?.info.id;
+    const memory = target && this.host.memoryFor?.(workspace, target);
+    if (memory) {
+      set.memory = memory.memory;
+      set.tools.push(...memory.tools);
+    }
+    return forAgent(set, workspace, target);
   }
 
   private workspaceToolset(workspace: Workspace, agentId?: string): PanelToolset {

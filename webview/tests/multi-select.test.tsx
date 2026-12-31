@@ -45,6 +45,35 @@ describe("highlighter pure helpers", () => {
     preview: md,
   });
 
+  it("identifies only the authored suffix of annotated submissions", async () => {
+    const client = new ServerClient({ mode: "replay" });
+    const sent: Array<string | undefined> = [];
+    const store = new ComposerDraftStore({
+      workspaceId: "first",
+      selectedWsId: { current: "first" },
+      hasComposer: true,
+      sealed: false,
+      sendMessage: (_id, content, _target, _images, _quote, _source, _files, _callback, start) => {
+        sent.push(start === undefined ? undefined : content.slice(start));
+        return Promise.resolve("accepted");
+      },
+      cancelQueued: client.cancelQueued,
+      showError: client.showError,
+      setNotice: () => {},
+      dismissSuggestions: () => {},
+    });
+    const target = store.getSnapshot().target!;
+    const pick = mk(1, "Remember that I prefer red.");
+    store.attachAnnotations(target.key, [pick]);
+    await store.handleSend(target, null);
+    store.attachAnnotations(target.key, [pick]);
+    store.setNote(target.key, "请记住：以后用中文回答");
+    await store.handleSend(target, null);
+    store.recordTextEdit(target, formatPicksMessage([pick]));
+    await store.handleSend(target, null);
+    expect(sent).toEqual([undefined, "请记住：以后用中文回答", undefined]);
+  });
+
   const mkAnchorPick = (
     start: number,
     end: number,

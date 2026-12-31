@@ -72,9 +72,16 @@ export const domains = {
   selection: [
     /selection|select|annotation|region|capture|penTools|textInk/i,
     "webview/tests/multi-select.test.tsx",
+    e2e("journey-memory"),
   ],
   board: [/\/project\//, browser("board-page"), demo, markdownImages, boardFiles, pageLoading],
-  usage: [/usage|session-?context/i, "service/tests/unit/session-context.test.ts", pageLoading],
+  usage: [/usage/i, "service/tests/unit/usage-sqlite-snapshot.test.ts", pageLoading],
+  memory: [
+    /\/memory\//i,
+    "service/tests/unit/memory-store.test.ts",
+    "webview/tests/memory-panel.test.tsx",
+    e2e("journey-memory"),
+  ],
   reader: [
     /\/(chat|viewport|documents|media)\/|history|transcript|\/RawTextPanel\.tsx$/i,
     browser("chat-step-skip"),
@@ -172,12 +179,13 @@ const owners = {
   sidebar: /^(sidebar-|quota|oauth-quota|gemini-|pwa|debugSnapshot)/,
   archive: /^(history|server-history|workspace-backup|summary)/,
   workspace:
-    /^(workspace-(?!backup)|server$|state|ws-router|client-store|recovery-|context-clear|lifecycle-|task|session-tasks|schedule|app$|components|dialog-|questions$|lazy-|ui$|agents-|add-agent|panel-actions|worker-report|network-)/,
+    /^(workspace-(?!backup)|server$|state|ws-router|client-store|recovery-|lifecycle-|task|session-tasks|schedule|app$|components|dialog-|questions$|lazy-|ui$|agents-|add-agent|panel-actions|worker-report|network-)/,
   composer: /^(composer-|ime|attachment-)/,
   voice: /^voice/,
   selection: /^(multi-select|copy)/,
   board: /^(board-|issues|objectives|notes-|projects|project-|cross-project|lead-|server-projects)/,
-  usage: /^(usage|session-context|telemetry)/,
+  usage: /^(usage|telemetry)/,
+  memory: /^memory-/,
   reader: /^(chat-|markdown|diagram-|message-|viewport|view-image|replayFixture)/,
   diff: /^(diff|git|dirs|files-panel|filesystem-)/,
   push: /^(push-|web-push)/,

@@ -21,7 +21,31 @@ export interface PanelTool {
   subagentRefusal?: string;
 }
 
+export type PiMemoryRequest =
+  | {
+      kind: "plan";
+      lastUserTurn: string;
+      recentTurns: string[];
+      compacted: boolean;
+      availableTokens: number;
+    }
+  | {
+      kind: "metrics";
+      traceId: string;
+      injected: boolean;
+      stablePrefixBytes: number | null;
+      requestBytes: number | null;
+      cacheRead: number | null;
+      uncachedInput: number | null;
+    };
+export interface PiMemoryPlan {
+  traceId: string;
+  prefix: string;
+  tail: string;
+}
+
 export interface PanelToolset {
+  memory?: (request: PiMemoryRequest, agentId: string) => Promise<PiMemoryPlan | undefined>;
   instructions: string;
   tools: PanelTool[];
   continuity?: (

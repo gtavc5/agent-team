@@ -59,7 +59,10 @@ async function captureBroadcast(backend: Backend, rec: Recording, fixture: Fixtu
   const liveAgents = new Map<string, AgentRuntimeInfo>();
   const at = () => Date.now();
   let heldParity: { live: Frame[]; reopened: Frame[] } | undefined;
+  const captured: { id: string; frameCount: number }[] = [];
   const cb: WorkspaceCallbacks = {
+    onUserSubmission: ({ messageId }) =>
+      captured.push({ id: messageId, frameCount: frames.length }),
     onAgentUpdated: (_ws, agent) => {
       liveAgents.set(agent.id, clone(agent));
       frames.push({ type: "agent_updated", t: at(), agent: clone(agent) });
@@ -101,6 +104,7 @@ async function captureBroadcast(backend: Backend, rec: Recording, fixture: Fixtu
   });
   return {
     frames,
+    captured,
     heldParity,
     workspace: replayed.workspace,
     messages: replayed.messages,
@@ -212,8 +216,15 @@ describe("broadcast parity", () => {
   });
 
   it("keeps interrupted replies unforkable and context clears identifiable after reconnect", async () => {
-    const { frames, workspace } = await replayBroadcast("codex", "steer-interrupt");
+    const { frames, workspace, captured } = await replayBroadcast("codex", "steer-interrupt");
+    const users = workspace.messages.filter((m) => m.kind === "user");
     const stopped = workspace.messages.find((m) => m.kind === "agent")!;
+    // Acknowledging an unread steer must not extract it. Only the subsequent
+    // delivery, after the interrupted turn has closed, can release its prose.
+    expect(captured.map((v) => v.id)).toEqual(users.map((m) => m.id));
+    expect(frames.slice(0, captured[1].frameCount)).toContainEqual(
+      expect.objectContaining({ type: "message_done", messageId: stopped.id }),
+    );
     expect(workspace.clearContext(stopped.agentId!)).toBe(true);
     const live = clientFold(frames, "each").msgs;
     const reopened = clientFold(reconnectFrames(workspace), "each").msgs;

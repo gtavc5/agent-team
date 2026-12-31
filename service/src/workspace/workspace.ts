@@ -1291,12 +1291,16 @@ export class Workspace {
     info: AgentInfo,
     session: HostSessionHandle,
     handler: AgentEntry["handler"],
-    persisted?: Pick<AgentState, "clearCount" | "retiredSessions" | "codexHandoff">,
+    persisted?: Pick<
+      AgentState,
+      "clearCount" | "retiredSessions" | "codexHandoff" | "memoryBlockedIds"
+    >,
   ): AgentEntry {
     return {
       info,
       session,
       codexHandoff: persisted?.codexHandoff,
+      memoryBlockedIds: persisted?.memoryBlockedIds,
       clearCount: persisted?.clearCount ?? 0,
       retiredSessions:
         persisted?.retiredSessions?.map((retired) => ({
@@ -1677,6 +1681,7 @@ export class Workspace {
     quoteSource?: QuoteSource,
     files?: Array<{ name: string; url: string; path: string }>,
     requestId?: string,
+    authored?: { text: string; timeZone: string },
   ): Promise<void> {
     this.dispatcher.assertWritable();
     const intentId = isAdmittedIntentId(requestId) ? requestId : undefined;
@@ -1685,10 +1690,8 @@ export class Workspace {
       onAccepted?.(previousAdmission);
       return;
     }
-    const routed = routeMessage(
-      content,
-      [...this.agents.values()].map(({ info }) => info),
-    );
+    const roster = [...this.agents.values()].map(({ info }) => info);
+    const routed = routeMessage(content, roster);
     const resolvedTarget = target || routed.agent?.id;
     let cleanContent = routed.content;
 
@@ -1809,6 +1812,10 @@ export class Workspace {
         forwardRef,
         quote,
         attachmentIds,
+        authored:
+          authored && conversational && cmdResult === null
+            ? { ...authored, text: routeMessage(authored.text, roster).content }
+            : undefined,
         clientRequestId: intentId,
       },
       conversational,
@@ -2565,6 +2572,7 @@ export class Workspace {
           ...a.info,
           session: a.session.getState(),
           ...(a.codexHandoff && { codexHandoff: a.codexHandoff }),
+          ...(a.memoryBlockedIds?.length && { memoryBlockedIds: a.memoryBlockedIds }),
           ...(a.clearCount > 0 && { clearCount: a.clearCount }),
           ...(a.retiredSessions.length > 0 && { retiredSessions: a.retiredSessions }),
           ...(delivered && { delivered }),

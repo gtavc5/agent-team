@@ -1,0 +1,167 @@
+import type { ReactNode } from "react";
+
+export function formatTokenCount(tokens: number): string {
+  if (!Number.isFinite(tokens)) return "0";
+  const abs = Math.abs(tokens);
+  if (abs >= 1_000_000) return `${(tokens / 1_000_000).toFixed(abs >= 10_000_000 ? 1 : 2)}M`;
+  if (abs >= 1_000) return `${(tokens / 1_000).toFixed(abs >= 100_000 ? 0 : 1)}k`;
+  return Math.round(tokens).toLocaleString();
+}
+
+export function formatPercentage(part: number, total: number): string | null {
+  if (!Number.isFinite(part) || !Number.isFinite(total) || total <= 0) return null;
+  const pct = (part / total) * 100;
+  return `${pct.toFixed(1)}%`;
+}
+
+const categoryLabels: Record<string, string> = {
+  preference_taste: "Preference & Taste",
+  lesson_antipattern: "Lesson & Guardrail",
+  user_profile: "User Profile",
+  environment_infra: "Environment & Infra",
+  core_rule: "Core Rule",
+};
+export const memoryCategories = Object.keys(categoryLabels);
+
+export function humanCategoryLabel(category: string): string {
+  return (
+    categoryLabels[category] ??
+    category.replace(/[_-]+/g, " ").replace(/\b\w/g, (c) => c.toUpperCase())
+  );
+}
+
+export function cardHeadline(card: { title: string; content: string }): string {
+  const explicit = card.title.trim();
+  if (explicit) return explicit;
+  const firstLine = card.content.trim().split(/\r?\n/, 1)[0] ?? "";
+  const clause = firstLine.split(/[。；！？]/, 1)[0]?.trim() || firstLine;
+  return clause.length > 48 ? `${clause.slice(0, 48).trimEnd()}…` : clause;
+}
+
+export interface SectionHeaderProps {
+  title: string;
+  subtitle?: ReactNode;
+  trailing?: ReactNode;
+}
+
+export function SectionHeader({ title, subtitle, trailing }: SectionHeaderProps) {
+  return (
+    <div className="mem-sec-head">
+      <div className="mem-sec-title-group">
+        <span className="mem-sec-title">{title}</span>
+        {subtitle && <span className="mem-sec-sub tnum">{subtitle}</span>}
+      </div>
+      {trailing && <div className="mem-sec-trailing">{trailing}</div>}
+    </div>
+  );
+}
+
+export interface PanelButtonProps {
+  children: ReactNode;
+  onClick: () => void;
+  disabled?: boolean;
+  className?: string;
+  "aria-label"?: string;
+  title?: string;
+}
+
+export function PanelButton({
+  children,
+  onClick,
+  disabled,
+  className,
+  "aria-label": ariaLabel,
+  title,
+}: PanelButtonProps) {
+  return (
+    <button
+      type="button"
+      className={className ?? "panel-btn"}
+      aria-label={ariaLabel}
+      title={title}
+      disabled={disabled}
+      onClick={onClick}
+    >
+      {children}
+    </button>
+  );
+}
+
+export function BrowserNote({
+  role,
+  children,
+}: {
+  role?: "alert" | "status";
+  children: ReactNode;
+}) {
+  return (
+    <div className="mem-note" role={role}>
+      {children}
+    </div>
+  );
+}
+
+export function ErrorBanner({
+  message,
+  actionLabel,
+  onAction,
+}: {
+  message: string;
+  actionLabel?: string;
+  onAction?: () => void;
+}) {
+  return (
+    <div className="mem-error-banner" role="alert">
+      <span className="mem-error-text">{message}</span>
+      {actionLabel && onAction && <PanelButton onClick={onAction}>{actionLabel}</PanelButton>}
+    </div>
+  );
+}
+
+export interface MeterSegment {
+  value: number;
+  color: string;
+  label: string;
+}
+
+export function TokenMeterBar({ segments }: { segments: readonly MeterSegment[] }) {
+  const total = segments.reduce((sum, s) => sum + Math.max(0, s.value), 0);
+  return (
+    <div className="mem-meter" role="img" aria-label="Token composition">
+      {total > 0 ? (
+        segments.map((seg) => {
+          if (seg.value <= 0) return null;
+          const pct = (seg.value / total) * 100;
+          return (
+            <span
+              key={seg.label}
+              className="mem-meter-seg"
+              style={{ width: `${pct}%`, backgroundColor: seg.color }}
+              title={`${seg.label}: ${formatTokenCount(seg.value)}`}
+            />
+          );
+        })
+      ) : (
+        <span className="mem-meter-empty" />
+      )}
+    </div>
+  );
+}
+
+export function Metric({
+  label,
+  value,
+  sub,
+}: {
+  label: string;
+  value: ReactNode;
+  sub?: ReactNode;
+}) {
+  return (
+    <div className="mem-metric">
+      <span className="mem-metric-label">{label}</span>
+      <span className="mem-metric-val tnum">{value}</span>
+      {sub && <span className="mem-metric-sub tnum">{sub}</span>}
+    </div>
+  );
+}

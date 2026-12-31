@@ -33,7 +33,7 @@ Extend an existing test if it can observe the first wrong result. Keep regressio
 
 Slow requires individual tags. Bare calls, unknown names and `all` are rejected. For full coverage spell out each tag. Suites shared across tags run once. Each local pool defaults to two workers. Set `YAAT_TEST_MAX_WORKERS=1` only for serial diagnosis.
 
-- Session and UI: `sidebar archive workspace composer voice selection board usage reader diff push queue aside`
+- Session and UI: `sidebar archive workspace composer voice selection board usage memory reader diff push queue aside`
 - Runtime and tools: `acp pi codex deploy http tooling`
 
 ```sh

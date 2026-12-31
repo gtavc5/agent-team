@@ -1,6 +1,7 @@
 import type { AsideAdvisorSpec } from "./aside";
 import type { ContextUsage } from "./context-usage";
 import type { ExtensionUiEvent, ExtensionUiSnapshot } from "./extension-ui";
+import type { MemoryWsEvent } from "./memory";
 import type { QuestionAnswer } from "./questions";
 import type { QuotaState } from "./quota";
 import type { StreamEvent, ThinkingStats } from "./stream-events";
@@ -144,6 +145,9 @@ export type ClientWsMessage =
   | { type: "set_default_agent"; workspaceId: string; agentId: string }
   | {
       type: "send_message";
+      /** UTF-16 start of the authored suffix. Omitted when provenance is unknown. */
+      authoredStart?: number;
+      sourceTz?: string;
       workspaceId: string;
       content: string;
       target?: string;
@@ -461,6 +465,7 @@ export type ServerWsMessage =
     }
   | { type: "dirs"; prefix: string; dirs: string[] }
   | { type: "quota_snapshot"; quota: QuotaState }
+  | { type: "memory_event"; event: MemoryWsEvent }
   | ({ type: "system_status"; fastCommand?: true } & SystemStatus)
   | { type: "pong" }
   | {
@@ -522,6 +527,7 @@ const SERVER_WS_TYPE_LIST: readonly ServerWsType[] = [
   "search_results",
   "dirs",
   "quota_snapshot",
+  "memory_event",
   "system_status",
   "pong",
   "error",
@@ -701,6 +707,8 @@ export function isServerWsMessage(value: unknown): value is ServerWsMessage {
       return typeof value.prefix === "string" && Array.isArray(value.dirs);
     case "quota_snapshot":
       return isRecord(value.quota);
+    case "memory_event":
+      return isRecord(value.event) && typeof value.event.kind === "string";
     case "system_status":
       return typeof value.osName === "string" && typeof value.hostname === "string";
     case "pong":
@@ -1212,6 +1220,14 @@ export function parseClientWsMessage(raw: Record<string, unknown>): ParseClientW
           type,
           workspaceId: raw.workspaceId,
           content: raw.content,
+          ...(typeof raw.authoredStart === "number" &&
+            Number.isInteger(raw.authoredStart) &&
+            raw.authoredStart >= 0 &&
+            raw.authoredStart < raw.content.length &&
+            typeof raw.sourceTz === "string" && {
+              authoredStart: raw.authoredStart,
+              sourceTz: raw.sourceTz,
+            }),
           ...(optString(raw.target) !== undefined ? { target: optString(raw.target) } : {}),
           ...attachments.value,
           ...(quote ? { quote } : {}),

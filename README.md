@@ -62,7 +62,7 @@ All YAAT settings live in `~/.yaat/config.toml` (or `./.yaat/config.toml` when s
 - **[AGENTS.md](AGENTS.md)** — repository invariants, commenting rules, test tiers, and task routing.
 - **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** — subsystem ownership, import layers, runtime layout, and protocol/state-machine contracts.
 - **[docs/UI_ZEN.md](docs/UI_ZEN.md)** — UI vocabulary, CSS cascade, and visual invariants.
-- **Subsystem contracts:** [Work Handoffs](docs/WORK_HANDOFFS.md) · [Subagent Trace](docs/SUBAGENT_TRACE.md) · [Agent Schedule Tool](docs/AGENT_SCHEDULE.md) · [Usage & Session Context](service/src/usage/README.md) · [Pilot Corpus](service/tests/corpus/README.md).
+- **Subsystem contracts:** [Work Handoffs](docs/WORK_HANDOFFS.md) · [Subagent Trace](docs/SUBAGENT_TRACE.md) · [Agent Schedule Tool](docs/AGENT_SCHEDULE.md) · [Usage](service/src/usage/README.md) · [Pilot Corpus](service/tests/corpus/README.md).
 
 ## Foreground development
 

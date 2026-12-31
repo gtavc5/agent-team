@@ -52,6 +52,7 @@
     "@xterm/xterm": "6.0.0"
   },
   "optionalDependencies": {
-    "node-pty": "1.1.0-beta43"
+    "node-pty": "1.1.0-beta43",
+    "onnxruntime-node": "^1.31.1"
   }
 }

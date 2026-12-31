@@ -57,6 +57,7 @@ type ManualInput = Pick<
   "images" | "files" | "forwardRef" | "quote" | "aside" | "clientRequestId"
 > & {
   attachmentIds?: string[];
+  authored?: { text: string; timeZone: string };
 };
 
 interface DispatchWorkspace {
@@ -539,7 +540,16 @@ export class WorkspaceDispatcher {
     agent: AgentEntry,
     content: string,
     prompt: string,
-    { images, files, forwardRef, quote, aside, attachmentIds, clientRequestId }: ManualInput,
+    {
+      images,
+      files,
+      forwardRef,
+      quote,
+      aside,
+      attachmentIds,
+      clientRequestId,
+      authored,
+    }: ManualInput,
     allowPair: boolean,
     onAccepted?: () => void,
   ): Promise<void> | undefined {
@@ -560,6 +570,8 @@ export class WorkspaceDispatcher {
         }),
       queuedFor: agent.info.id,
     });
+    if (authored?.text && !aside)
+      msg.pendingSubmission = { ...authored, projectId: this.workspace.projectLink?.projectId };
     this.enqueueManualInput(
       msg,
       agent.info.id,
@@ -1280,8 +1292,16 @@ export class WorkspaceDispatcher {
         scopeId: !msg.assignment && inherit ? scope.id : msg.id,
       };
     }
+    const submission = msg.pendingSubmission;
     const { quote, reportId } = this.queue.settle(msg, status);
     this.cb?.onSaveNow?.();
+    if (status === "done" && submission)
+      this.cb?.onUserSubmission?.({
+        ...submission,
+        workspaceId: this.workspace.id,
+        messageId: msg.id,
+        timestamp: msg.timestamp,
+      });
     if (msg.assignment) this.cb?.onAssignmentSettled?.(this.workspace.id);
     if (msg.triggerId && this.cb?.schedules)
       mirrorScheduleRow(this.cb.schedules, this.workspace.id, msg);

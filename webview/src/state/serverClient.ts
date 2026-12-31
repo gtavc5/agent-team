@@ -1,3 +1,4 @@
+import type { MemoryWsEvent } from "../../../shared/memory";
 import type { TracePage, TraceTarget, TraceWindow } from "../../../shared/subagent-trace";
 import type { UiDialogAnswer } from "../../../shared/ui-dialog";
 import type {
@@ -107,9 +108,18 @@ export class ServerClient {
     });
   }
 
+  private readonly memoryListeners = new Set<(event: MemoryWsEvent) => void>();
+
   getState = (): ClientState => this.store.getState();
 
   subscribe = (listener: () => void): (() => void) => this.store.subscribe(listener);
+
+  subscribeMemoryEvents = (listener: (event: MemoryWsEvent) => void): (() => void) => {
+    this.memoryListeners.add(listener);
+    return () => {
+      this.memoryListeners.delete(listener);
+    };
+  };
 
   start = (): void => {
     if (!this.stopped) return;
@@ -173,6 +183,10 @@ export class ServerClient {
 
       case "telemetry_config":
         configureTelemetry(msg.telemetryEnabled === true);
+        break;
+
+      case "memory_event":
+        for (const listener of this.memoryListeners) listener(msg.event);
         break;
 
       case "turns_list": {
@@ -742,6 +756,7 @@ export class ServerClient {
     source?: "composer",
     files?: Message["files"],
     onConversation?: () => void,
+    authoredStart?: number,
   ): Promise<SendOutcome> => {
     if (this.transport.isProbing()) await this.transport.waitForProbe();
     const data: Extract<ClientWsMessage, { type: "send_message" }> = {
@@ -752,6 +767,10 @@ export class ServerClient {
       images,
       files,
       quote,
+      ...(authoredStart !== undefined && {
+        authoredStart,
+        sourceTz: Intl.DateTimeFormat().resolvedOptions().timeZone,
+      }),
     };
     if (source === "composer") {
       const origin = quote?.workspaceId;

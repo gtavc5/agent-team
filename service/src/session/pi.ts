@@ -105,7 +105,7 @@ function readOnlyToolset(tools: PanelToolset | null): PanelToolset {
     : base.includes(READ_ONLY_ADVISOR_INSTRUCTIONS)
       ? base
       : `${READ_ONLY_ADVISOR_INSTRUCTIONS}\n\n${base}`;
-  return { tools: filtered, instructions, continuity: tools?.continuity };
+  return { tools: filtered, instructions, continuity: tools?.continuity, memory: tools?.memory };
 }
 
 const MEDIA_WARN_BYTES = 20 * 1024 * 1024;
@@ -902,6 +902,7 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
         ...options.env,
         PI_CODING_AGENT_DIR: agentDir,
         YAAT_PANEL_TOKEN: token,
+        YAAT_PANEL_OWNER: id,
         YAAT_PANEL_PORT: String(port),
         ...(this.childRoot
           ? {

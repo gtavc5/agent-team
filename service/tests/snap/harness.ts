@@ -276,7 +276,20 @@ export async function replay(
       at(e.t);
       if ("step" in e) {
         const op = e.step.op;
-        if (op === "send" && !e.step.requeued) running.push(ws.sendMessage(e.step.text));
+        if (op === "send" && !e.step.requeued)
+          running.push(
+            ws.sendMessage(
+              e.step.text,
+              undefined,
+              undefined,
+              undefined,
+              undefined,
+              undefined,
+              undefined,
+              undefined,
+              cb?.onUserSubmission ? { text: e.step.text, timeZone: "UTC" } : undefined,
+            ),
+          );
         else if (op === "compact") running.push(ws.sendMessage("/compact"));
         else if (op === "interrupt" || op === "abort") running.push(ws.interruptAll());
         else if (op === "end") restart(ws, host, tools);

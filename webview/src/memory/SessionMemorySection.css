@@ -1,0 +1,32 @@
+.mem-session-trace {
+  & .mem-trace-metrics {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-1) var(--space-2);
+  }
+  overflow-wrap: anywhere;
+  & summary {
+    cursor: pointer;
+    padding-block: var(--space-1);
+  }
+  & summary::marker {
+    color: var(--text-muted);
+  }
+  & .mem-trace-entry {
+    margin-inline-start: var(--space-3);
+  }
+  & .mem-trace-turn + .mem-trace-turn {
+    border-top: 1px solid var(--border);
+  }
+  & .mem-trace-body {
+    display: grid;
+    gap: var(--space-2);
+    padding-block: var(--space-1) var(--space-2);
+  }
+  & .mem-trace-body p {
+    white-space: pre-wrap;
+  }
+  & .mem-trace-correction > summary {
+    color: var(--accent-text);
+  }
+}

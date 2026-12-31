@@ -42,9 +42,6 @@ export const ACTIVE_TELEMETRY_ACTIONS = [
   "schedule.dismiss",
   "chat.file_link",
   "chat.send",
-  "context.step_select",
-  "context.raw_view",
-  "context.load_older",
   "chat.send_quote_same",
   "chat.send_quote_cross",
   "chat.stop",
@@ -78,6 +75,9 @@ export const LEGACY_TELEMETRY_ACTIONS = [
   "stats.turn_toggle",
   "stats.step_toggle",
   "usage.records",
+  "context.step_select",
+  "context.raw_view",
+  "context.load_older",
 ] as const;
 export const TELEMETRY_ACTIONS = [
   ...ACTIVE_TELEMETRY_ACTIONS,

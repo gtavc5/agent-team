@@ -2,7 +2,7 @@ import type { Notice } from "../ui/Toast";
 import type { PickItem } from "./multiSelect";
 import type { RefObject } from "react";
 import { sameLogicalModel } from "../../../shared/models";
-import { canRestoreQueuedDraft } from "../../../shared/queued-draft";
+import { canRestoreQueuedDraft, SELECTION_CONTEXT } from "../../../shared/queued-draft";
 import {
   clipAsidePreview,
   type AsideAdvisorSpec,
@@ -17,7 +17,7 @@ import {
   type SendOutcome,
 } from "../domain/client";
 import { fitComposer } from "../viewport/fitComposer";
-import { restoreImages, uploadFile, uploadImages, type PendingImage } from "./uploadImage";
+import { restoreImages, uploadImages, uploadFile, type PendingImage } from "./uploadImage";
 
 export type PendingAttachment =
   PendingImage | { kind: "file"; file: File | null; uploaded: MessageAttachment | null };
@@ -105,6 +105,8 @@ export type ComposerDraftContext = {
     quote?: MessageQuote,
     source?: "composer",
     files?: MessageAttachment[],
+    onConversation?: () => void,
+    authoredStart?: number,
   ) => Promise<SendOutcome>;
   sendAside?: (params: {
     parentWorkspaceId: string;
@@ -1018,6 +1020,8 @@ export class ComposerDraftStore {
     if (!hasPayload(submitted)) return;
     const scope = this.asideScope;
     if (scope?.kind === "draft" && !scope.picks.length) return;
+    // A cancelled queued draft may already contain formatted selections.
+    const authored = draftContent(submitted);
     const pickedQuote = scope ? null : this.activeQuote;
     this.sending = true;
     this.publishSnapshot();
@@ -1028,11 +1032,9 @@ export class ComposerDraftStore {
         submitted.attachments.length || submitted.annotations.length
           ? await this.preparePayload(
               submitted,
-              () =>
-                this.context.usesPi?.(wsId, scope, draftContent(submitted), recipient, retry) ??
-                false,
+              () => this.context.usesPi?.(wsId, scope, authored, recipient, retry) ?? false,
             )
-          : { content: draftContent(submitted) };
+          : { content: authored };
       if (scope) {
         await this.sendToAside(scope, submitted, payload, epoch, retry);
         return;
@@ -1045,6 +1047,10 @@ export class ComposerDraftStore {
         toWireQuote(pickedQuote ?? submitted.quote),
         "composer",
         payload.files,
+        undefined,
+        authored && !authored.includes(SELECTION_CONTEXT) && payload.content.endsWith(authored)
+          ? payload.content.length - authored.length
+          : undefined,
       );
       if (outcome !== "accepted") return;
       const current = this.drafts.get(wsId);

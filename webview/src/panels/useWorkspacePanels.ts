@@ -83,7 +83,17 @@ export function useWorkspacePanels({
     setOpenPanel(id);
     setMaxFor(null);
   }, []);
-  const openContext = useCallback(() => showPanel("stats"), [showPanel]);
+  const [memoryTarget, setMemoryTarget] = useState<{ wsId: string | null; agentId?: string }>();
+  const openContext = useCallback(
+    (agentId?: string) => {
+      setMemoryTarget({ wsId: activeWsIdRef.current, agentId });
+      showPanel("stats");
+    },
+    [showPanel],
+  );
+  useEffect(() => {
+    if (openPanel !== "stats" || memoryTarget?.wsId !== activeWsId) setMemoryTarget(undefined);
+  }, [activeWsId, openPanel, memoryTarget]);
   const togglePanel = useCallback(
     (id: PanelId) => {
       if (activeRawView) {
@@ -161,7 +171,7 @@ export function useWorkspacePanels({
       : []),
     panelItem("files", "Files"),
     panelItem("changes", "Changes", { quiet: true }),
-    panelItem("stats", "Session context"),
+    panelItem("stats", "Memory"),
     {
       id: "verification",
       label: "Verify",
@@ -223,6 +233,7 @@ export function useWorkspacePanels({
     openRawView,
     closeRawView,
     openContext,
+    memoryAgentId: memoryTarget?.wsId === activeWsId ? memoryTarget.agentId : undefined,
     hidePanel,
     hidePanelOnPhone,
     railItems,

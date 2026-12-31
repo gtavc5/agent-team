@@ -187,6 +187,7 @@ export class DeliveryQueue {
     const quote = msg.quote ? { quote: null } : undefined;
     msg.status = status;
     delete msg.pendingDelivery;
+    delete msg.pendingSubmission;
     delete msg.queuedEnvelope;
     if (msg.queuedFor) msg.to ??= msg.queuedFor;
     delete msg.queuedFor;

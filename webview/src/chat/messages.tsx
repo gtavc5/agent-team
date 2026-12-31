@@ -192,7 +192,7 @@ export const MessageItem = memo(function MessageItem({
   hasReply?: boolean;
   onStartingRow?: (row: HTMLDivElement | null) => void;
   onOpenWorkspace?: (workspaceId: string) => void;
-  onOpenContext?: () => void;
+  onOpenContext?: (agentId?: string) => void;
   onOpenRaw?: (request: RawViewRequest) => void;
   onQuote?: (msg: Message) => void;
   onAside?: (msg: Message, anchorRect?: DOMRect) => void;
@@ -446,7 +446,7 @@ export const MessageItem = memo(function MessageItem({
                 time={compact ? undefined : time}
                 timeTitle={compact ? undefined : timeTitle}
                 streaming={compact ? false : streaming}
-                onOpenContext={onOpenContext}
+                onOpenContext={onOpenContext && (() => onOpenContext(msg.agentId ?? undefined))}
               />
             )}
           </div>

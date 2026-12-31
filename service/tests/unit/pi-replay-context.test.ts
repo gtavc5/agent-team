@@ -1,7 +1,9 @@
+import { readFileSync } from "node:fs";
 import { convertToLlm, ModelRegistry, SessionManager } from "@earendil-works/pi-coding-agent";
-import { getSystemMessageText } from "@earendil-works/pi-ai";
+import { contentText, getSystemMessageText } from "@earendil-works/pi-ai";
 import { expect, it } from "vitest";
 import {
+  projectPiMemory,
   projectStatelessContext,
   replayNeedsCompaction,
 } from "../../src/session/pi-replay-context";
@@ -137,4 +139,51 @@ it("preserves six serialized prefixes, appends changes and resets work at compac
   expect(JSON.stringify(fresh)).not.toContain("corrected assignment");
   expect(JSON.stringify(fresh).match(/first assignment/g)).toHaveLength(1);
   expect(JSON.stringify(fresh.at(-3))).toContain("first assignment");
+});
+
+it("replans ephemeral memory after compaction and JSONL reopen without duplicating work", async () => {
+  const runtime = await offlineRuntime();
+  const model = runtime.getModels("openai").find((m) => m.api === "openai-responses")!;
+  const root = testDirectory("memory-replay-");
+  let session = SessionManager.create(root, root);
+  const [user, reply] = recordedMessages("basic-turn");
+  const { checkpoint, followUp } = htmlCompaction();
+  if (user.role !== "user") throw Error("Missing user prompt");
+  session.appendCompaction(
+    checkpoint.summary,
+    session.appendMessage(user),
+    checkpoint.tokensBefore,
+  );
+  session.appendMessage(reply);
+  session.appendMessage(followUp);
+  const project = () =>
+    projectStatelessContext(
+      session.buildSessionProjection().messages.filter((m) => m.role !== "system"),
+      { activeWork: "current assignment", manual: false, references: {} },
+      () => session.buildSessionProjection(),
+      (type, data) => session.appendCustomEntry(type, data),
+    );
+  const plan = () =>
+    Promise.resolve({ traceId: "one", prefix: "memory prefix", tail: "memory tail" });
+  const first = await projectPiMemory(project(), model, "", plan);
+  expect(first.injected).toBe(true);
+  expect(JSON.stringify(first.messages[0])).toContain("memory prefix");
+  expect(JSON.stringify(first.messages.at(-2))).toContain("memory tail");
+  expect(first.messages.at(-1)).toEqual(followUp);
+  expect((await projectPiMemory(first.messages, model, "", plan)).messages).toEqual(first.messages);
+  const file = session.getSessionFile()!;
+  expect(readFileSync(file, "utf8")).not.toMatch(/memory prefix|memory tail|yaat-memory/);
+  session = SessionManager.open(file);
+  const next = await projectPiMemory(project(), model, "", (request) => {
+    expect(request.compacted).toBe(true);
+    expect(request.recentTurns).toEqual([contentText(user.content), contentText(followUp.content)]);
+    expect(request.lastUserTurn).toBe(contentText(followUp.content));
+    return Promise.resolve({ traceId: "two", prefix: "", tail: "replacement" });
+  });
+  expect(JSON.stringify(next.messages)).not.toMatch(/memory prefix|memory tail/);
+  expect(JSON.stringify(next.messages).match(/current assignment/g)).toHaveLength(1);
+  expect(JSON.stringify(next.messages.at(-2))).toContain("replacement");
+  expect(
+    (await projectPiMemory(next.messages, { ...model, contextWindow: 100 }, "", plan)).messages,
+  ).toEqual(project());
 });

@@ -1,7 +1,7 @@
 import type { QuestionDialogs } from "./questions";
 import { z } from "zod";
 import { row, string, type Row } from "./lf-json";
-import type { PanelTool, PanelToolset } from "./panel-tools";
+import type { PanelTool, PanelToolset, PiMemoryRequest } from "./panel-tools";
 import type { QuotaSnapshot } from "../quota/schema";
 import { normalizePanelToolArgs, panelToolJsonSchema } from "./panel-schema";
 
@@ -73,6 +73,7 @@ export type PanelEvent =
 type Call = { kind: "call"; name: string; params: unknown; callId: string };
 export type PanelOp =
   | PanelEvent
+  | { kind: "memory"; id: string; request: PiMemoryRequest }
   | { kind: "continuity"; id: string; keys: string[]; task: boolean }
   | (Call & { id: string })
   | { kind: "ready"; report: PanelReadyReport }
@@ -86,6 +87,7 @@ export function panelToolset(version: number, tools: PanelToolset | null) {
   return {
     kind: "toolset" as const,
     version,
+    ...(tools?.memory && { memory: true }),
     instructions: tools?.instructions ?? "",
     tools: (tools?.tools ?? []).map((tool) => ({
       tier: tool.tier,

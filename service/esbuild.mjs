@@ -31,6 +31,34 @@ function stagePty() {
     });
   if (process.platform === "darwin") fs.chmodSync(path.join(target, native, "spawn-helper"), 0o755);
 }
+
+// Stage only the current platform/arch native binding for onnxruntime-node plus
+// onnxruntime-common CJS runtime so external YAAT_BUILD_OUT_DIR bundles run
+// memory-embed-worker.js without copying other platforms' binaries.
+function stageOnnxRuntime() {
+  const ortRoot = path.resolve(import.meta.dirname, "../node_modules/onnxruntime-node");
+  const commonRoot = path.resolve(import.meta.dirname, "../node_modules/onnxruntime-common");
+  const platformBin = path.join("bin", "napi-v6", process.platform, process.arch);
+  const bindingFile = path.join(ortRoot, platformBin, "onnxruntime_binding.node");
+  if (!fs.existsSync(bindingFile) || !fs.existsSync(commonRoot)) {
+    console.warn("Local ONNX embeddings unavailable: no onnxruntime-node binary for this platform");
+    return;
+  }
+  const ortTarget = path.join(outdir, "node_modules/onnxruntime-node");
+  const commonTarget = path.join(outdir, "node_modules/onnxruntime-common");
+  const runtimeFilter = (src) => !/\.(map|pdb|d\.ts|tsbuildinfo)$/.test(src);
+  for (const name of ["package.json", "dist", platformBin]) {
+    const src = path.join(ortRoot, name);
+    if (!fs.existsSync(src)) continue;
+    fs.cpSync(src, path.join(ortTarget, name), { recursive: true, filter: runtimeFilter });
+  }
+  for (const name of ["package.json", "dist/cjs"]) {
+    const src = path.join(commonRoot, name);
+    if (!fs.existsSync(src)) continue;
+    fs.cpSync(src, path.join(commonTarget, name), { recursive: true, filter: runtimeFilter });
+  }
+}
+
 const releaseMarker = (name) => ({
   name: "release-marker",
   setup(build) {
@@ -39,6 +67,7 @@ const releaseMarker = (name) => ({
       else built.add(name);
       if (name === "server" && !errors.length) {
         stagePty();
+        stageOnnxRuntime();
         for (const file of ["browser-bridge.mjs", "yaat-browser.mjs"])
           fs.copyFileSync(
             path.resolve(import.meta.dirname, "../scripts", file),
@@ -74,7 +103,7 @@ const resolvePiSessionManager = () => {
   }
 };
 
-// Server and context-worker bundles only need session-manager projection helpers from
+// The server bundle only needs session-manager projection helpers from
 // @earendil-works/pi-coding-agent; resolving the subpath keeps CJS bundles self-contained (~30 KB
 // instead of pulling the 9 MB CLI/TUI/provider barrel).
 const piSessionManagerOnly = {
@@ -107,13 +136,13 @@ const common = {
 const builds = [
   {
     ...common,
-    external: ["node-pty"],
-    // The search index runs in a worker thread (history-service.ts).
+    external: ["node-pty", "onnxruntime-node"],
+    // Background workers run in worker threads beside server.js.
     entryPoints: {
       server: "src/index.ts",
       "usage-worker": "src/usage/worker.ts",
-      "context-worker": "src/usage/context-worker.ts",
       "history-worker": "src/workspace/history-worker.ts",
+      "memory-embed-worker": "src/memory/embed-worker.ts",
     },
     banner: {
       js: 'var __yaat_import_meta_url = require("node:url").pathToFileURL(__filename).href;',

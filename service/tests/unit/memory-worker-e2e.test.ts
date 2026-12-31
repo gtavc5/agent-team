@@ -1,0 +1,808 @@
+import { execFileSync, spawnSync } from "node:child_process";
+import { once } from "node:events";
+import * as fs from "node:fs";
+import * as http from "node:http";
+import * as path from "node:path";
+import process from "node:process";
+import { expect, it, onTestFinished, vi } from "vitest";
+import type { MemoryWsEvent } from "../../../shared/memory";
+import type { UsageObservation } from "../../../shared/usage";
+import { MemoryService } from "../../src/memory/service";
+import { Auth } from "../../src/server/auth";
+import { HttpHandler } from "../../src/server/http";
+import { emptyUsage } from "../../src/session/types";
+import { insertObservation, withLedger } from "../../src/usage/ledger";
+import type { LiveWorkspaceSummarySource } from "../../src/usage/session-summary";
+import { recordWorkspaceBinding } from "../../src/usage/workspace-bindings";
+import type { AgentState } from "../../src/workspace/types";
+import { deferred } from "./helpers/async";
+import { closeLoopback, listenOnLoopback } from "./helpers/http-test-scenarios";
+import { loopbackRequest } from "./helpers/loopback-request";
+import { testDirectory } from "./helpers/temp-directory";
+
+// Serialized model from memory-store.test.ts: opset 13 ReduceMean over the sequence
+// axis, float32 input_ids[batch, seq] -> sentence_embedding[batch, 1].
+const reduceMeanModel = Buffer.from(
+  "CAg6qgEKSQoJaW5wdXRfaWRzEhJzZW50ZW5jZV9lbWJlZGRpbmciClJlZHVjZU1lYW4qCwoEYXhlczgBoAEHKg8KCGtlZXBkaW1zGAGgAQISDW1pbmltYWxfZW1iZWRaIwoJaW5wdXRfaWRzEhYKFAgBEhAKBxIFYmF0Y2gKBRIDc2VxYikKEnNlbnRlbmNlX2VtYmVkZGluZxITChEIARINCgcSBWJhdGNoCgIIAUIECgAQDQ==",
+  "base64",
+);
+
+function buildWorker() {
+  const out = testDirectory("memory-release-");
+  execFileSync(process.execPath, ["esbuild.mjs"], {
+    cwd: path.resolve(__dirname, "../.."),
+    env: { ...process.env, YAAT_BUILD_OUT_DIR: out },
+  });
+  const workerPath = path.join(out, "memory-embed-worker.js");
+  expect(fs.statSync(workerPath).isFile()).toBe(true);
+  const modules = path.join(out, "node_modules");
+  for (const pkg of ["onnxruntime-node", "onnxruntime-common"]) {
+    expect(fs.statSync(path.join(modules, pkg, "package.json")).isFile()).toBe(true);
+  }
+  const binaries = path.join(modules, "onnxruntime-node/bin/napi-v6");
+  expect(fs.readdirSync(binaries)).toEqual([process.platform]);
+  expect(fs.readdirSync(path.join(binaries, process.platform))).toEqual([process.arch]);
+
+  return workerPath;
+}
+
+it("switches a cold ONNX rebuild to FTS without aborting the Node process", () => {
+  const workerPath = buildWorker();
+  const child = spawnSync(
+    process.execPath,
+    [
+      "-e",
+      `
+    require('tsx/cjs');
+    const assert = require('node:assert/strict');
+    const fs = require('node:fs');
+    const http = require('node:http');
+    const path = require('node:path');
+    const { once } = require('node:events');
+    const { MemoryService } = require('./src/memory/service.ts');
+    const { handleMemoryHttp } = require('./src/server/http/memory.ts');
+    const [baseDir, workerPath, model] = process.argv.slice(1);
+    (async () => {
+      const svc = new MemoryService(baseDir, { workerPath });
+      const dir = svc.embedder.localModelDir();
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, 'model.onnx'), Buffer.from(model, 'base64'));
+      svc.createCard({ track: 'fact', content: 'Cold start' });
+      const replies = [];
+      const onWorker = worker => worker.on('message', msg => replies.push(msg.type));
+      process.once('worker', onWorker);
+      const job = svc.startEmbeddingJob('rebuild');
+      await Promise.resolve();
+      await svc.updateSettings({ embedderMode: 'fts-only' });
+      process.off('worker', onWorker);
+      assert.equal(svc.getJob(job.id).status, 'cancelled');
+      assert.deepEqual(replies, ['embed', 'unload']);
+      await svc.updateSettings({ embedderMode: 'local-onnx' });
+      const server = http.createServer((req, res) => handleMemoryHttp(req, res, req.url,
+        new URLSearchParams(), { baseDir, memory: svc }));
+      server.listen(0, '127.0.0.1');
+      await once(server, 'listening');
+      const url = 'http://127.0.0.1:' + server.address().port + '/api/memory/';
+      const start = await fetch(url + 'embedder/rebuild', {
+        method: 'POST',
+        headers: { Connection: 'close' },
+      });
+      assert.equal(start.status, 202);
+      const { job: next } = await start.json();
+      const switched = await fetch(url + 'settings', { method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', Connection: 'close' }, body: JSON.stringify({ embedderMode: 'fts-only' }) });
+      assert.equal(switched.status, 200);
+      assert.equal((await switched.json()).settings.embedderMode, 'fts-only');
+      assert.equal(svc.getJob(next.id).status, 'cancelled');
+      server.closeAllConnections();
+      await new Promise((resolve) => server.close(resolve));
+      await svc.close();
+      console.log('cold switches closed cleanly');
+    })();
+  `,
+      testDirectory("memory-cold-"),
+      workerPath,
+      reduceMeanModel.toString("base64"),
+    ],
+    {
+      cwd: path.resolve(__dirname, "../.."),
+      env: { ...process.env, ESBUILD_WORKER_THREADS: "0" },
+      encoding: "utf8",
+      timeout: 20000,
+    },
+  );
+  expect(
+    { status: child.status, signal: child.signal },
+    `${child.stdout}\n${child.stderr}`,
+  ).toEqual({
+    status: 0,
+    signal: null,
+  });
+  expect(child.stdout).toContain("cold switches closed cleanly");
+}, 30_000);
+
+it("runs the external YAAT_BUILD_OUT_DIR memory worker with only the host ONNX runtime", async () => {
+  const workerPath = buildWorker();
+  const svc = new MemoryService(testDirectory("memory-data-"), { workerPath });
+  onTestFinished(() => svc.close());
+  const dir = svc.embedder.localModelDir();
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, "model.onnx"), reduceMeanModel);
+
+  // Without a bundle, the development path can also perform inference inline.
+  const spawned = vi.fn();
+  process.once("worker", spawned);
+  try {
+    expect(await svc.embedder.checkStatus()).toMatchObject({ ready: true, runtimeAvailable: true });
+    expect(spawned).toHaveBeenCalledOnce();
+  } finally {
+    process.off("worker", spawned);
+  }
+  svc.createCard({ track: "fact", content: "The build runs locally." });
+  svc.createCard({ track: "behavior", content: "Always run tests before release." });
+  const job = svc.startEmbeddingJob("rebuild")!;
+  await svc.waitForActiveEmbedJob();
+  expect(svc.getJob(job.id)).toMatchObject({ status: "completed", processed: 2, failed: 0 });
+  expect(svc.getStats().embeddedForActiveModel).toBe(2);
+  const result = await svc.searchSandbox({ mode: "vector", lastUserTurn: "deployment checklist" });
+  expect(result.meta.usedVector).toBe(true);
+  expect(result.hits[0].vectorScore).toBe(1);
+  expect(svc.getSettings().embedder).toMatchObject({ modelLoaded: true, dimensions: 1 });
+  expect((await svc.unloadEmbedder()).modelLoaded).toBe(false);
+}, 30_000);
+
+it("keeps echoed bearer credentials out of embedding status and failed jobs", async () => {
+  const apiKey = "sk-secret-echo-test-12345";
+  let authorization: string | undefined;
+  const server = http.createServer((req, res) => {
+    authorization = req.headers.authorization;
+    res.writeHead(401).end(`Rejected ${authorization}`);
+  });
+  const port = await listenOnLoopback(server);
+  onTestFinished(() => closeLoopback(server));
+  const svc = new MemoryService(testDirectory("memory-echo-"));
+  onTestFinished(() => svc.close());
+  await svc.updateSettings({
+    embedderMode: "openai-compatible",
+    openaiCompatible: { baseUrl: `http://127.0.0.1:${port}/v1`, model: "echo", apiKey },
+  });
+  svc.createCard({ track: "fact", content: "test" });
+  const job = svc.startEmbeddingJob("rebuild")!;
+  await svc.waitForActiveEmbedJob();
+  expect(authorization).toBe(`Bearer ${apiKey}`);
+  const failed = svc.getJob(job.id)!;
+  expect(failed.status).toBe("failed");
+  for (const message of [failed.error, svc.embedder.getStatusSync().fallbackReason]) {
+    expect(message).toContain("HTTP 401");
+    expect(message).not.toContain(apiKey);
+  }
+});
+
+it("does not restore obsolete vectors when a card changes during inference", async () => {
+  const svc = new MemoryService(testDirectory("memory-edit-"));
+  onTestFinished(() => svc.close());
+  const card = svc.createCard({ track: "fact", content: "before" });
+  const server = http.createServer((_req, res) => {
+    svc.patchCard(card.id, { content: "after" });
+    res.end(JSON.stringify({ data: [{ embedding: [1] }] }));
+  });
+  const port = await listenOnLoopback(server);
+  onTestFinished(() => closeLoopback(server));
+  await svc.updateSettings({
+    embedderMode: "openai-compatible",
+    openaiCompatible: { baseUrl: `http://127.0.0.1:${port}/v1`, model: "edit" },
+  });
+  const job = svc.startEmbeddingJob("rebuild")!;
+  await svc.waitForActiveEmbedJob();
+  expect(svc.getJob(job.id)?.status).toBe("completed");
+  expect(svc.getCardDetail(card.id)).toMatchObject({ content: "after", hasActiveEmbedding: false });
+});
+
+it("cancels an in-flight rebuild before another provider can receive the next batch", async () => {
+  const first = http.createServer();
+  const firstPort = await listenOnLoopback(first);
+  onTestFinished(() => closeLoopback(first));
+  let redirectedRequests = 0;
+  const second = http.createServer((_req, res) => {
+    redirectedRequests++;
+    res.end(JSON.stringify({ data: [{ embedding: [1] }] }));
+  });
+  const secondPort = await listenOnLoopback(second);
+  onTestFinished(() => closeLoopback(second));
+  const svc = new MemoryService(testDirectory("memory-switch-"));
+  onTestFinished(() => svc.close());
+  await svc.updateSettings({
+    embedderMode: "openai-compatible",
+    openaiCompatible: { baseUrl: `http://127.0.0.1:${firstPort}/v1`, model: "first" },
+  });
+  for (let i = 0; i < 33; i++) svc.createCard({ track: "fact", content: `Private item ${i}` });
+  const inFlight = once(first, "request");
+  const job = svc.startEmbeddingJob("rebuild")!;
+  const settled = svc.waitForActiveEmbedJob();
+  const [req, res] = (await inFlight) as [http.IncomingMessage, http.ServerResponse];
+  let body = "";
+  for await (const chunk of req.setEncoding("utf8")) body += chunk;
+  const { input } = JSON.parse(body) as { input: string[] };
+  expect(input).toHaveLength(32);
+  await svc.updateSettings({
+    openaiCompatible: { baseUrl: `http://127.0.0.1:${secondPort}/v1`, model: "second" },
+  });
+  res.end(JSON.stringify({ data: input.map((_, index) => ({ index, embedding: [1] })) }));
+  await settled;
+  expect(redirectedRequests).toBe(0);
+  expect(svc.getJob(job.id)?.status).toBe("cancelled");
+});
+
+it("broadcasts cancellation exactly once before a replacement job starts", async () => {
+  const progress: string[] = [];
+  const svc = new MemoryService(testDirectory("memory-replace-"), {
+    onEvent(event) {
+      if (event.kind === "job_progress") progress.push(`${event.job.id}:${event.job.status}`);
+    },
+  });
+  onTestFinished(() => svc.close());
+  const server = http.createServer((_req, res) =>
+    res.end(JSON.stringify({ data: [{ embedding: [1] }] })),
+  );
+  const port = await listenOnLoopback(server);
+  onTestFinished(() => closeLoopback(server));
+  await svc.updateSettings({
+    embedderMode: "openai-compatible",
+    openaiCompatible: { baseUrl: `http://127.0.0.1:${port}/v1`, model: "replace" },
+  });
+  svc.createCard({ track: "fact", content: "test" });
+  const inFlight = once(server, "request");
+  const old = svc.startEmbeddingJob("rebuild")!;
+  await inFlight;
+  const oldDone = svc.waitForActiveEmbedJob();
+  const next = svc.startEmbeddingJob("rebuild")!;
+  await Promise.all([oldDone, svc.waitForActiveEmbedJob()]);
+  expect(svc.getJob(old.id)?.status).toBe("cancelled");
+  expect(progress.slice(0, 3)).toEqual([
+    `${old.id}:running`,
+    `${old.id}:cancelled`,
+    `${next.id}:running`,
+  ]);
+  expect(progress.slice(3).every((entry) => entry.startsWith(`${next.id}:`))).toBe(true);
+  expect(progress.at(-1)).toBe(`${next.id}:completed`);
+});
+
+it("cancels a rebuild on the first completed batch and broadcasts the persisted progress", async () => {
+  const batches: number[] = [];
+  const server = http.createServer((req, res) => {
+    void (async () => {
+      let body = "";
+      for await (const chunk of req.setEncoding("utf8")) body += chunk;
+      const { input } = JSON.parse(body) as { input: string[] };
+      batches.push(input.length);
+      const data = input.map((_, index) => ({ index, embedding: [1, 0] }));
+      res.setHeader("Content-Type", "application/json");
+      setTimeout(() => res.end(JSON.stringify({ data })), 30);
+    })();
+  });
+  const port = await listenOnLoopback(server);
+  onTestFinished(() => closeLoopback(server));
+  const events: MemoryWsEvent[] = [];
+  const svc = new MemoryService(testDirectory("memory-cancel-"), {
+    onEvent(event) {
+      events.push(event);
+      if (
+        event.kind === "job_progress" &&
+        event.job.status === "running" &&
+        event.job.processed > 0
+      ) {
+        svc.cancelJob(event.job.id);
+      }
+    },
+  });
+  onTestFinished(() => svc.close());
+  await svc.updateSettings({
+    embedderMode: "openai-compatible",
+    openaiCompatible: { baseUrl: `http://127.0.0.1:${port}/v1`, model: "batch-test" },
+  });
+  for (let i = 0; i < 80; i++) svc.createCard({ track: "fact", content: `Batch item ${i}` });
+  const job = svc.startEmbeddingJob("rebuild")!;
+  expect(job).toMatchObject({ status: "running", processed: 0, total: 80 });
+  await svc.waitForActiveEmbedJob();
+  expect(batches).toEqual([32]);
+  expect(svc.getStats().embeddedForActiveModel).toBe(32);
+  const cancelled = svc.getJob(job.id);
+  expect(cancelled).toMatchObject({ status: "cancelled", processed: 32, total: 80, failed: 0 });
+  const progress = events.flatMap((event) => (event.kind === "job_progress" ? [event.job] : []));
+  expect(progress[0]).toEqual(job);
+  expect(progress[1]).toMatchObject({ id: job.id, status: "running", processed: 32 });
+  expect(progress.at(-1)).toEqual(cancelled);
+  expect(events).toContainEqual({ kind: "cards_changed", reason: "create" });
+  expect(
+    events.some(
+      (e) =>
+        e.kind === "embedder_status" &&
+        e.status.mode === "openai-compatible" &&
+        e.status.ready &&
+        e.status.dimensions === 2,
+    ),
+  ).toBe(true);
+});
+
+async function memoryHttp(svc: MemoryService, live?: LiveWorkspaceSummarySource) {
+  const baseDir = svc.baseDir;
+  const handler = new HttpHandler({
+    auth: new Auth(() => null),
+    webDir: baseDir,
+    uploadsDir: path.join(baseDir, "uploads"),
+    baseDir,
+    memory: { baseDir, memory: svc, workspaceSummaryOf: (id) => (live?.id === id ? live : null) },
+  });
+  const server = http.createServer((req, res) => handler.handle(req, res));
+  const port = await listenOnLoopback(server);
+  onTestFinished(() => closeLoopback(server));
+  return async (route: string, method = "GET", body?: unknown, status = 200): Promise<unknown> => {
+    const response = await loopbackRequest(port, `/api/memory/${route}`, {
+      method,
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    expect(response.status).toBe(status);
+    return JSON.parse(response.body.toString("utf8"));
+  };
+}
+
+it("serves live per-agent session-summary totals across reconnect, clear and shared bindings", async () => {
+  const base = testDirectory("memory-summary-");
+  const svc = new MemoryService(base);
+  onTestFinished(() => svc.close());
+  const workspaceId = "room";
+  function agent(id: string, backend: "pi" | "codex", sessionId: string): AgentState {
+    const model = backend === "pi" ? "antigravity-acp/gemini-4-neon" : "gpt-5.4";
+    return {
+      id,
+      name: id,
+      model,
+      isDefault: id === "alpha",
+      avatar: id[0],
+      color: "#4285f4",
+      session: { config: { backend, cwd: base, model }, sessionId, usage: emptyUsage() },
+    };
+  }
+  const pi = agent("alpha", "pi", "pi-old");
+  const codex = agent("beta", "codex", "thread");
+  const liveContext = { tokens: 5000, window: 100_000, estimated: true } as const;
+  const live: LiveWorkspaceSummarySource = {
+    id: workspaceId,
+    name: "Room",
+    archived: false,
+    defaultAgentId: pi.id,
+    agents: [
+      { state: pi, liveContext },
+      { state: codex, liveContext: null },
+    ],
+  };
+  const row: UsageObservation = {
+    source: "pi",
+    sessionId: "pi-old",
+    id: "turn",
+    unit: "inference",
+    timestamp: null,
+    model: pi.model,
+    input: 20,
+    cacheRead: 70,
+    cacheWrite: 10,
+    output: 15,
+    price: { kind: "unpriced", usd: null },
+  };
+  const prices = { schedules: [], receipts: [] };
+  withLedger(base, (db) => {
+    insertObservation(db, { ...row, workspaceId }, prices);
+    insertObservation(
+      db,
+      {
+        ...row,
+        workspaceId,
+        source: "acp",
+        piSessionId: "pi-old",
+        id: "monitor:1",
+        input: 40,
+        output: 5,
+      },
+      prices,
+    );
+    insertObservation(
+      db,
+      { ...row, source: "codex", model: codex.model, sessionId: "thread", input: 120 },
+      prices,
+    );
+    recordWorkspaceBinding(db, "codex", "thread", workspaceId);
+  });
+  const request = await memoryHttp(svc, live);
+  await request("session-summary", "GET", undefined, 400);
+  await request("session-summary?workspaceId=unknown", "GET", undefined, 404);
+  const route = `session-summary?workspaceId=${workspaceId}&agentId=beta`;
+  const summary = await request(route);
+  const beta = {
+    agentId: "beta",
+    accountingStatus: "ok",
+    liveContext: null,
+    conversation: { calls: 1, prompt: 200, total: 215, cacheHitRate: 0.35 },
+    monitor: null,
+  };
+  expect(summary).toMatchObject({
+    workspaceId,
+    selectedAgentId: "beta",
+    agents: [
+      {
+        agentId: "alpha",
+        accountingStatus: "ok",
+        liveContext,
+        conversation: {
+          calls: 1,
+          input: 20,
+          cacheRead: 70,
+          cacheWrite: 10,
+          output: 15,
+          prompt: 100,
+          total: 115,
+          cacheHitRate: 0.7,
+        },
+        monitor: {
+          calls: 1,
+          input: 40,
+          cacheRead: 70,
+          cacheWrite: 10,
+          output: 5,
+          prompt: 120,
+          total: 125,
+          cacheHitRate: 70 / 120,
+        },
+      },
+      beta,
+    ],
+  });
+  const reconnect = await memoryHttp(svc, live);
+  expect(await reconnect(route)).toEqual(summary);
+
+  // Clear rotates only Alpha's session; the old ledger rows remain intact.
+  pi.session.sessionId = "pi-new";
+  pi.clearCount = 1;
+  live.agents[0].liveContext = null;
+  expect(await reconnect(route)).toMatchObject({
+    agents: [
+      {
+        agentId: "alpha",
+        clearCount: 1,
+        liveContext: null,
+        accountingStatus: "pending",
+        conversation: null,
+        monitor: null,
+      },
+      beta,
+    ],
+  });
+  withLedger(base, (db) => {
+    insertObservation(db, { ...row, workspaceId, sessionId: "pi-new", output: 42 }, prices);
+    recordWorkspaceBinding(db, "codex", "thread", "other-room");
+  });
+  expect(await reconnect(route)).toMatchObject({
+    agents: [
+      {
+        agentId: "alpha",
+        accountingStatus: "ok",
+        conversation: { calls: 1, total: 142 },
+        monitor: null,
+      },
+      {
+        agentId: "beta",
+        accountingStatus: "ambiguous",
+        ambiguousRows: 1,
+        conversation: null,
+        monitor: null,
+      },
+    ],
+  });
+});
+
+it("previews and commits imports idempotently and masks the API key in HTTP settings", async () => {
+  const svc = new MemoryService(testDirectory("memory-import-http-"));
+  onTestFinished(() => svc.close());
+  const request = await memoryHttp(svc);
+  const payload = {
+    content: JSON.stringify([
+      { id: "A", category: "preference_taste", content: "Prefer small patches." },
+      { id: "B", category: "environment_infra", content: "Local builds use Node." },
+    ]),
+    options: { triggerEmbeddingBackfill: false },
+  };
+  expect(await request("import/dry-run", "POST", payload)).toMatchObject({
+    validRows: 2,
+    newCount: 2,
+  });
+  expect(await request("cards")).toEqual({ cards: [], total: 0 });
+  expect(await request("import/commit", "POST", payload)).toMatchObject({ created: 2 });
+  const cards = (await request("cards")) as { total: number; cards: Array<{ id: string }> };
+  expect(cards.total).toBe(2);
+  expect(cards.cards.map((c) => c.id).sort()).toEqual(["A", "B"]);
+  expect(await request("import/commit", "POST", payload)).toMatchObject({
+    created: 0,
+    updated: 0,
+    unchanged: 2,
+  });
+  expect(await request("cards")).toEqual(cards);
+
+  const apiKey = "test-private-key-never-echo";
+  const patched = await request("settings", "PATCH", { openaiCompatible: { apiKey } });
+  for (const response of [patched, await request("settings")]) {
+    expect(response).toMatchObject({ settings: { openaiCompatible: { hasApiKey: true } } });
+    expect(JSON.stringify(response)).not.toContain(apiKey);
+  }
+});
+
+it.each(["rebuild", "import"])("queues a scoped import behind an in-flight %s", async (first) => {
+  const server = http.createServer();
+  const port = await listenOnLoopback(server);
+  onTestFinished(() => closeLoopback(server));
+  const svc = new MemoryService(testDirectory("memory-queue-"));
+  onTestFinished(() => svc.close());
+  await svc.updateSettings({
+    embedderMode: "openai-compatible",
+    openaiCompatible: { baseUrl: `http://127.0.0.1:${port}/v1`, model: "queue" },
+  });
+  const importCards = (...contents: string[]) =>
+    svc.commitImport({
+      content: JSON.stringify(contents.map((content) => ({ content }))),
+      options: { triggerEmbeddingBackfill: true },
+    });
+  const inFlight = once(server, "request");
+  const originals = ["alpha", "beta"];
+  if (first === "rebuild") {
+    for (const content of originals) svc.createCard({ track: "fact", content });
+  }
+  const id =
+    first === "rebuild"
+      ? svc.startEmbeddingJob("rebuild")!.id
+      : importCards(...originals).backfillJobId!;
+  const settled = svc.waitForActiveEmbedJob();
+  const [, res] = (await inFlight) as [http.IncomingMessage, http.ServerResponse];
+  server.on("request", (_req, next) => next.end(JSON.stringify({ data: [{ embedding: [1] }] })));
+  const queued = importCards("gamma");
+  res.end(JSON.stringify({ data: originals.map((_, index) => ({ index, embedding: [1] })) }));
+  await settled;
+  expect(svc.getJob(id)).toMatchObject({ status: "completed", processed: 2 });
+  expect(queued.backfillJobId).toBe(id);
+  const jobs = svc.listJobs().filter((job) => job.kind !== "import");
+  expect(jobs.map((job) => job.status)).toEqual(["completed", "completed"]);
+  expect(svc.listCards().cards.map((card) => card.hasActiveEmbedding)).toEqual([true, true, true]);
+});
+
+it.each(["opt-out", "retrieval save"])(
+  "preserves scoped remote consent across %s",
+  async (action) => {
+    const inputs: string[][] = [];
+    const held = deferred<() => void>();
+    const server = http.createServer((req, res) => {
+      let body = "";
+      req.setEncoding("utf8").on("data", (chunk: string) => {
+        body += chunk;
+      });
+      req.on("end", () => {
+        const { input } = JSON.parse(body) as { input: string[] };
+        inputs.push(input);
+        const reply = () =>
+          res.end(JSON.stringify({ data: input.map(() => ({ embedding: [1] })) }));
+        if (inputs.length === 1) held.resolve(reply);
+        else reply();
+      });
+    });
+    const port = await listenOnLoopback(server);
+    onTestFinished(() => closeLoopback(server));
+    const svc = new MemoryService(testDirectory("memory-consent-"));
+    onTestFinished(() => svc.close());
+    const { settings } = await svc.updateSettings({
+      embedderMode: "openai-compatible",
+      openaiCompatible: { baseUrl: `http://127.0.0.1:${port}/v1`, model: "queue" },
+    });
+    const commit = (id: string, content: string, triggerEmbeddingBackfill = true) =>
+      svc.commitImport({
+        content: JSON.stringify([{ id, content }]),
+        options: { triggerEmbeddingBackfill },
+      });
+    const jobId = commit("A", "alpha").backfillJobId!;
+    const release = await held.promise;
+    if (action === "opt-out") expect(commit("B", "beta").backfillJobId).toBe(jobId);
+    expect(commit("C", "gamma").backfillJobId).toBe(jobId);
+    if (action === "opt-out") {
+      expect(commit("B", "private revision", false).backfillJobId).toBeNull();
+    } else {
+      await svc.updateSettings({ retrieval: { budgetChars: 2600 } });
+      await svc.updateSettings({ ...settings, retrieval: { budgetChars: 2800 } });
+      await svc.updateSettings({ localOnnx: { idleUnloadMs: 30000 } });
+    }
+    release();
+    await svc.waitForActiveEmbedJob();
+    expect(svc.getJob(jobId)?.status).toBe("completed");
+    expect(inputs).toEqual([["alpha"], ["gamma"]]);
+    expect(svc.getCardDetail("C")).toMatchObject({ version: 1, hasActiveEmbedding: true });
+    if (action === "opt-out")
+      expect(svc.getCardDetail("B")).toMatchObject({
+        version: 2,
+        content: "private revision",
+        hasActiveEmbedding: false,
+      });
+  },
+);
+
+it("rejects stale rebuild targets before sending any remote requests", async () => {
+  let requests = 0;
+  const server = http.createServer((_req, res) => {
+    requests++;
+    res.end(JSON.stringify({ data: [{ embedding: [1] }] }));
+  });
+  const port = await listenOnLoopback(server);
+  onTestFinished(() => closeLoopback(server));
+  const svc = new MemoryService(testDirectory("memory-target-"));
+  onTestFinished(() => svc.close());
+  const request = await memoryHttp(svc);
+  svc.createCard({ track: "fact", content: "private" });
+  await svc.updateSettings({
+    embedderMode: "openai-compatible",
+    openaiCompatible: { baseUrl: `http://127.0.0.1:${port}/v1`, model: "current" },
+  });
+  for (const body of [
+    { expectedMode: "local-onnx" },
+    { expectedModelId: "old" },
+    { expectedModelId: null },
+  ]) {
+    expect(await request("embedder/rebuild", "POST", body, 400)).toEqual({
+      error: "Embedding target changed on the server; refresh settings and try again.",
+    });
+  }
+  await svc.waitForActiveEmbedJob();
+  expect(requests).toBe(0);
+  expect(svc.listJobs()).toEqual([]);
+});
+
+it("keeps imports local by default and limits opted-in remote embedding to the import", async () => {
+  const inputs: string[][] = [];
+  const server = http.createServer((req, res) => {
+    let body = "";
+    req.setEncoding("utf8").on("data", (chunk: string) => {
+      body += chunk;
+    });
+    req.on("end", () => {
+      const { input } = JSON.parse(body) as { input: string[] };
+      inputs.push(input);
+      res.end(JSON.stringify({ data: input.map((_, index) => ({ index, embedding: [1] })) }));
+    });
+  });
+  const port = await listenOnLoopback(server);
+  onTestFinished(() => closeLoopback(server));
+  const svc = new MemoryService(testDirectory("mem-consent-"));
+  onTestFinished(() => svc.close());
+  for (const content of ["older", "oldest"]) svc.createCard({ track: "fact", content });
+  await svc.updateSettings({
+    embedderMode: "openai-compatible",
+    openaiCompatible: { baseUrl: `http://127.0.0.1:${port}/v1`, model: "test" },
+  });
+  const req = { content: JSON.stringify([{ id: "local", content: "local" }]) };
+  expect(svc.dryRunImport(req).newCount).toBe(1);
+  expect(inputs).toEqual([]);
+  const result = svc.commitImport(req);
+  await svc.waitForActiveEmbedJob();
+  expect.soft(result.backfillJobId).toBeNull();
+  expect.soft(inputs).toEqual([]);
+  const optedIn = svc.commitImport({
+    content: JSON.stringify([{ id: "remote", content: "remote" }]),
+    options: { triggerEmbeddingBackfill: true },
+  });
+  expect(optedIn.backfillJobId).not.toBeNull();
+  await svc.waitForActiveEmbedJob();
+  expect(inputs).toEqual([["remote"]]);
+  svc.startEmbeddingJob("backfill");
+  await svc.waitForActiveEmbedJob();
+  expect(inputs[1].sort()).toEqual(["local", "older", "oldest"]);
+});
+
+it("returns the single cleared status broadcast at the end of a local model download", async () => {
+  const server = http.createServer((req, res) =>
+    res.end(req.url?.endsWith(".onnx") ? reduceMeanModel : "{}"),
+  );
+  const port = await listenOnLoopback(server);
+  onTestFinished(() => closeLoopback(server));
+  const events: MemoryWsEvent[] = [];
+  const svc = new MemoryService(testDirectory("mem-download-"), {
+    onEvent: (event) => events.push(event),
+  });
+  onTestFinished(() => svc.close());
+  await svc.updateSettings({ localOnnx: { hfBaseUrl: `http://127.0.0.1:${port}` } });
+  events.length = 0;
+  const status = await svc.downloadLocalModel();
+  expect(status.downloading).toBeNull();
+  expect(events.at(-1)).toEqual({ kind: "embedder_status", status });
+  expect(
+    events.filter((event) => event.kind === "embedder_status" && !event.status.downloading),
+  ).toHaveLength(1);
+});
+
+it("records loaded state and schedules idle unload when a cold local rebuild is cancelled mid-inference", async () => {
+  const svc = new MemoryService(testDirectory("mem-cancel-idle-"));
+  onTestFinished(() => svc.close());
+  const dir = svc.embedder.localModelDir();
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, "model.onnx"), reduceMeanModel);
+  await svc.updateSettings({ localOnnx: { idleUnloadMs: 30_000 } });
+  svc.createCard({ track: "fact", content: "Cancelled cold inference" });
+
+  const scheduled: Array<{ fn: () => void; delay: number }> = [];
+  const realSetTimeout = globalThis.setTimeout;
+  const spy = vi.spyOn(globalThis, "setTimeout").mockImplementation(((
+    fn: (...args: unknown[]) => void,
+    delay?: number,
+    ...args: unknown[]
+  ) => {
+    if (delay === 30_000) {
+      scheduled.push({ fn: () => fn(...args), delay });
+      return { unref() {} } as unknown as ReturnType<typeof setTimeout>;
+    }
+    return realSetTimeout(fn, delay, ...args);
+  }) as typeof setTimeout);
+  onTestFinished(() => spy.mockRestore());
+
+  const job = svc.startEmbeddingJob("rebuild")!;
+  await Promise.resolve();
+  svc.cancelJob(job.id);
+  await svc.waitForActiveEmbedJob();
+
+  expect(svc.getJob(job.id)?.status).toBe("cancelled");
+  expect(svc.embedder.getStatusSync().modelLoaded).toBe(true);
+  expect(scheduled).toHaveLength(1);
+  scheduled[0].fn();
+  await vi.waitFor(() => expect(svc.embedder.getStatusSync().modelLoaded).toBe(false));
+});
+
+it("accounts for skipped stale snapshots so completed scoped jobs report processed === total", async () => {
+  const gate = deferred();
+  const received: string[] = [];
+  let callIndex = 0;
+  const server = http.createServer((req, res) => {
+    let body = "";
+    req.setEncoding("utf8").on("data", (chunk: string) => {
+      body += chunk;
+    });
+    req.on("end", () => {
+      const { input } = JSON.parse(body) as { input: string[] };
+      received.push(...input);
+      const reply = () =>
+        res.end(JSON.stringify({ data: input.map((_, index) => ({ index, embedding: [1] })) }));
+      if (callIndex++ === 0) void gate.promise.then(reply);
+      else reply();
+    });
+  });
+  const port = await listenOnLoopback(server);
+  onTestFinished(() => closeLoopback(server));
+  const svc = new MemoryService(testDirectory("mem-skipped-count-"));
+  onTestFinished(() => svc.close());
+  await svc.updateSettings({
+    embedderMode: "openai-compatible",
+    openaiCompatible: { baseUrl: `http://127.0.0.1:${port}/v1`, model: "test" },
+  });
+
+  // 33 cards -> batch 1 (32 cards, held) + batch 2 (1 card mutated before batch 2 runs).
+  const rows = Array.from({ length: 33 }, (_, i) => ({
+    id: `BATCH-${String(i).padStart(2, "0")}`,
+    content: `Card number ${i}`,
+  }));
+  const imported = svc.commitImport({
+    content: JSON.stringify(rows),
+    options: { triggerEmbeddingBackfill: true },
+  });
+  await vi.waitFor(() => expect(received.length).toBe(32));
+  svc.patchCard("BATCH-32", { content: "Mutated locally before batch 2" });
+  gate.resolve();
+  await svc.waitForActiveEmbedJob();
+
+  const job = svc.getJob(imported.backfillJobId!)!;
+  expect(job.status).toBe("completed");
+  expect(job.total).toBe(33);
+  expect(job.processed).toBe(33);
+  expect(job.failed).toBe(0);
+  expect(job.detail.skipped).toBe(1);
+  expect(received).not.toContain("Mutated locally before batch 2");
+});

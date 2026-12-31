@@ -1,0 +1,815 @@
+import { once } from "node:events";
+import type {
+  MemoryCard,
+  MemoryRetrievalSettings,
+  RetrievalHit,
+  RetrievalMode,
+  RetrievalSandboxRequest,
+  RetrievalSandboxResponse,
+  RetrievalViewName,
+} from "../../../shared/memory";
+import { cardIndexText, renderCardForPrompt } from "./render";
+import type { MemoryStore, VectorSlab } from "./store";
+
+export interface QueryEmbedder {
+  embedQuery(
+    text: string,
+    signal?: AbortSignal,
+  ): Promise<{ modelId: string; vector: Float32Array } | null>;
+  getFallbackReason(): string | null;
+  getActiveModelId(): string | null;
+}
+
+const zhSegmenter = new Intl.Segmenter("zh", { granularity: "word" });
+
+const CJK_RE = /^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]+$/u;
+
+const SHORT_FILLER_QUERIES = new Set([
+  "ok",
+  "okay",
+  "yes",
+  "no",
+  "yep",
+  "nope",
+  "sure",
+  "thanks",
+  "thx",
+  "ty",
+  "done",
+  "continue",
+  "go",
+  "good",
+  "great",
+  "nice",
+  "hi",
+  "hello",
+  "好的",
+  "好",
+  "行",
+  "嗯",
+  "嗯嗯",
+  "收到",
+  "继续",
+  "谢谢",
+  "可以",
+  "没问题",
+  "明白",
+  "了解",
+  "知道了",
+  "开始吧",
+  "继续吧",
+  "辛苦了",
+]);
+
+const STOP_TERMS = new Set([
+  "the",
+  "and",
+  "for",
+  "with",
+  "that",
+  "this",
+  "from",
+  "have",
+  "will",
+  "your",
+  "about",
+  "what",
+  "when",
+  "where",
+  "which",
+  "they",
+  "them",
+  "then",
+  "than",
+  "into",
+  "just",
+  "like",
+  "make",
+  "more",
+  "some",
+  "very",
+  "also",
+  "only",
+  "been",
+  "were",
+  "are",
+  "was",
+  "can",
+  "you",
+  "not",
+  "but",
+  "all",
+  "any",
+  "how",
+  "一个",
+  "这个",
+  "那个",
+  "这些",
+  "那些",
+  "一下",
+  "一些",
+  "东西",
+  "可以",
+  "能够",
+  "应该",
+  "需要",
+  "如果",
+  "但是",
+  "因为",
+  "所以",
+  "然后",
+  "或者",
+  "还是",
+  "不是",
+  "没有",
+  "自己",
+  "我们",
+  "你们",
+  "他们",
+  "什么",
+  "怎么",
+  "这样",
+  "那样",
+  "比如",
+  "就是",
+  "已经",
+  "不要",
+  "不能",
+  "不会",
+  "帮我",
+  "看看",
+  "关于",
+  "之前",
+  "请问",
+  "现在",
+  "这里",
+  "那里",
+]);
+
+interface WeightedTerm {
+  term: string;
+  weight: number;
+  codePoints: number;
+}
+
+export function extractQueryTerms(raw: string): WeightedTerm[] {
+  const normalized = raw.trim().toLowerCase();
+  if (!normalized) return [];
+
+  const seen = new Map<string, WeightedTerm>();
+  const add = (term: string, weight: number) => {
+    const clean = term.trim().toLowerCase();
+    const cps = [...clean].length;
+    if (cps < 2) return;
+    if (STOP_TERMS.has(clean)) return;
+    if (/^\d+$/.test(clean)) return;
+    const prev = seen.get(clean);
+    if (!prev || weight > prev.weight) {
+      seen.set(clean, { term: clean, weight, codePoints: cps });
+    }
+  };
+
+  // Preserve short whole CJK queries (e.g. "审稿", "短句", "联通") even if ICU segments them into 1+1 chars.
+  const fullCps = [...normalized].length;
+  if (fullCps >= 2 && fullCps <= 4 && CJK_RE.test(normalized)) {
+    add(normalized, 1.0);
+  }
+
+  let pendingSingleCjk = "";
+  const flushPendingCjk = () => {
+    if (!pendingSingleCjk) return;
+    const chars = [...pendingSingleCjk];
+    if (chars.length >= 2) {
+      if (chars.length <= 3) add(pendingSingleCjk, 1.0);
+      for (let i = 0; i <= chars.length - 2; i++) {
+        add(chars[i] + chars[i + 1], chars.length === 2 ? 1.0 : 0.75);
+      }
+    }
+    pendingSingleCjk = "";
+  };
+
+  for (const seg of zhSegmenter.segment(normalized)) {
+    if (!seg.isWordLike) {
+      flushPendingCjk();
+      continue;
+    }
+    const token = seg.segment.trim();
+    const cps = [...token].length;
+    if (cps === 1 && CJK_RE.test(token)) {
+      pendingSingleCjk += token;
+      continue;
+    }
+    flushPendingCjk();
+    if (cps < 2) continue;
+    add(token, 1.0);
+
+    // For longer CJK compounds (4+ Han chars), also add overlapping 2-char CJK
+    // sub-terms at lower weight so offline FTS matches partial stems deterministically.
+    if (cps >= 4 && CJK_RE.test(token)) {
+      const chars = [...token];
+      for (let i = 0; i <= chars.length - 2; i++) {
+        add(chars[i] + chars[i + 1], 0.5);
+      }
+    }
+  }
+  flushPendingCjk();
+
+  return [...seen.values()].slice(0, 32);
+}
+
+function isFillerOnlyQuery(raw: string): boolean {
+  const stripped = raw
+    .trim()
+    .toLowerCase()
+    .replace(/[\p{P}\p{S}\s]+/gu, "");
+  if (!stripped) return true;
+  if (SHORT_FILLER_QUERIES.has(stripped)) return true;
+  return [...stripped].length < 2;
+}
+
+function quoteFtsPhrase(term: string): string {
+  return `"${term.replaceAll('"', '""')}"`;
+}
+
+function countOccurrences(haystackLower: string, needleLower: string): number {
+  if (!needleLower) return 0;
+  let count = 0;
+  let pos = 0;
+  while ((pos = haystackLower.indexOf(needleLower, pos)) !== -1) {
+    count++;
+    pos += needleLower.length;
+  }
+  return count;
+}
+
+function parseLatestIsoDayMs(asOfRange: string | null, asOf: string | null): number | null {
+  const text = `${asOfRange ?? ""} ${asOf ?? ""}`;
+  const matches = [...text.matchAll(/\b(20\d{2}-\d{2}-\d{2})\b/g)];
+  if (!matches.length) return null;
+  let best = -Infinity;
+  for (const m of matches) {
+    const ms = Date.parse(`${m[1]}T00:00:00Z`);
+    if (Number.isFinite(ms) && ms > best) best = ms;
+  }
+  return Number.isFinite(best) ? best : null;
+}
+
+function computeFactRecencyBoost(
+  card: Pick<MemoryCard, "track" | "asOf" | "asOfRange" | "updatedAt">,
+  maxBoost: number,
+  nowMs: number,
+): number {
+  // Fact track only: enduring Behavior/Craft rules never decay by recency.
+  if (card.track !== "fact" || maxBoost <= 0) return 0;
+  const refMs = parseLatestIsoDayMs(card.asOfRange, card.asOf) ?? card.updatedAt;
+  const ageDays = Math.max(0, (nowMs - refMs) / (24 * 60 * 60 * 1000));
+  return maxBoost * Math.exp(-ageDays / 365);
+}
+
+interface ViewCandidate {
+  id: string;
+  ftsScore: number;
+  vectorScore: number | null;
+  baseScore: number;
+  matchedTerms: string[];
+}
+
+// FTS5 supplies long-term matches. Rank all terms (including two-character
+// literals outside the trigram index) with the same BM25 saturation and IDF.
+// Lengths are in characters because ICU words and SQLite trigrams disagree.
+interface SearchScope {
+  vectorDeadline?: AbortSignal;
+  onVectorFallback?: (reason: "timeout" | "unavailable") => void;
+  projectId?: string | null;
+  archived?: boolean;
+  skipped?: (card: MemoryCard, reason: string) => void;
+}
+
+function runLexicalSearch(
+  store: MemoryStore,
+  queryText: string,
+  filter: { trackFilter: "all" | "fact" | "behavior"; includeCore: boolean; blocked: Set<string> },
+  scope: SearchScope,
+) {
+  const terms = extractQueryTerms(queryText);
+  const out = new Map<string, { score: number; matchedTerms: string[] }>();
+  if (!terms.length) return out;
+
+  const where = ["m.status = ?"];
+  const args: (string | null)[] = [scope.archived ? "archived" : "active"];
+  if (filter.trackFilter !== "all") {
+    where.push("m.track = ?");
+    args.push(filter.trackFilter);
+  }
+  if (!filter.includeCore) where.push("m.always_on_core = 0");
+  if (scope.projectId !== undefined) {
+    where.push("(m.project_scope IS NULL OR m.project_scope = ?)");
+    args.push(scope.projectId);
+  }
+  const from = "FROM memories AS m WHERE " + where.join(" AND ");
+  const stats = store.db
+    .prepare(
+      `SELECT COUNT(*) AS n,
+    AVG(length(m.title)+length(m.content)+length(m.scope_condition)) AS avgLen ${from}`,
+    )
+    .get(...args)!;
+  const n = Number(stats.n);
+  if (!n) return out;
+  const avgLen = Math.max(1, Number(stats.avgLen));
+  const long = store.db.prepare(`SELECT f.memory_id AS id, f.search_text AS text
+    FROM memories_fts AS f JOIN memories AS m ON m.id = f.memory_id
+    WHERE f.search_text MATCH ? AND ${where.join(" AND ")}`);
+  type Doc = { id: string; text: string };
+  // Scan at most once per view for all bigrams. A per-term instr(lower(...))
+  // scan repeated the same UTF-8 concatenation dozens of times per card.
+  const shortDocs = terms.some((t) => t.codePoints === 2)
+    ? (
+        store.db
+          .prepare(
+            `SELECT m.id,m.title||char(10)||m.content||char(10)||m.scope_condition AS text ${from}`,
+          )
+          .all(...args) as Doc[]
+      ).map(({ id, text }) => ({ id, text: text.toLowerCase() }))
+    : [];
+  const k1 = 1.2,
+    b = 0.75;
+  let denominator = 0;
+  for (const item of terms) {
+    const matches =
+      item.codePoints < 3
+        ? shortDocs.filter((d) => d.text.includes(item.term))
+        : (long.all(quoteFtsPhrase(item.term), ...args) as Doc[]);
+    // Include unmatched terms in the denominator. Otherwise one generic match
+    // in an unrelated query looks as strong as a literal one-word query.
+    const weight = item.weight * Math.log1p((n - matches.length + 0.5) / (matches.length + 0.5));
+    denominator += weight;
+    for (const { id, text } of matches) {
+      if (filter.blocked.has(id)) continue;
+      const tf = countOccurrences(text.toLowerCase(), item.term);
+      if (!tf) continue;
+      const entry = out.get(id) ?? { score: 0, matchedTerms: [] as string[] };
+      entry.score += (weight * tf) / (tf + k1 * (1 - b + (b * text.length) / avgLen));
+      entry.matchedTerms.push(item.term);
+      out.set(id, entry);
+    }
+  }
+  // Divide by the query-specific upper bound, including the (k1 + 1)
+  // factor common to both numerator and denominator.
+  for (const entry of out.values()) entry.score /= denominator;
+  return out;
+}
+
+function dotCosine(slab: VectorSlab, rowIndex: number, queryVec: Float32Array): number {
+  const dim = slab.dimensions;
+  const base = rowIndex * dim;
+  let sum = 0;
+  for (let i = 0; i < dim; i++) {
+    sum += slab.vectors[base + i] * queryVec[i];
+  }
+  return sum;
+}
+
+function dotBetweenRows(slab: VectorSlab, idxA: number, idxB: number): number {
+  const dim = slab.dimensions;
+  const baseA = idxA * dim;
+  const baseB = idxB * dim;
+  let sum = 0;
+  for (let i = 0; i < dim; i++) {
+    sum += slab.vectors[baseA + i] * slab.vectors[baseB + i];
+  }
+  return Math.max(0, Math.min(1, sum));
+}
+
+function charBigrams(text: string): Set<string> {
+  const clean = text.toLowerCase().replace(/\s+/g, "");
+  const chars = [...clean];
+  const set = new Set<string>();
+  for (let i = 0; i < chars.length - 1; i++) {
+    set.add(chars[i] + chars[i + 1]);
+  }
+  return set;
+}
+
+function jaccardSets(a: Set<string>, b: Set<string>): number {
+  if (!a.size || !b.size) return 0;
+  let inter = 0;
+  const [small, big] = a.size <= b.size ? [a, b] : [b, a];
+  for (const x of small) if (big.has(x)) inter++;
+  return inter / (a.size + b.size - inter);
+}
+
+export async function searchMemories(
+  store: MemoryStore,
+  embedder: QueryEmbedder | null,
+  settings: MemoryRetrievalSettings,
+  request: RetrievalSandboxRequest,
+  scope: SearchScope = {},
+): Promise<RetrievalSandboxResponse> {
+  const startedAt = performance.now();
+  const requestedMode: RetrievalMode = request.mode ?? "auto";
+  const maxCards = Math.max(1, Math.min(30, request.maxCards ?? settings.maxCards));
+  if (
+    request.budgetChars !== undefined &&
+    (!Number.isFinite(request.budgetChars) || request.budgetChars < 0)
+  ) {
+    throw new RangeError("budgetChars must be a non-negative number");
+  }
+  const budgetChars = Math.min(32_000, Math.floor(request.budgetChars ?? settings.budgetChars));
+  const trackFilter = request.trackFilter ?? "all";
+  const includeCore = request.includeCore ?? false;
+  const blocked = new Set(request.sessionBlockedIds ?? []);
+  const vectorWeight = request.vectorWeight ?? settings.vectorWeight;
+  const ftsWeight = request.ftsWeight ?? settings.ftsWeight;
+  const mmrLambda = request.mmrLambda ?? settings.mmrLambda;
+  const weightSum = vectorWeight + ftsWeight > 0 ? vectorWeight + ftsWeight : 1;
+  const normVecW = vectorWeight / weightSum;
+  const normFtsW = ftsWeight / weightSum;
+
+  const lastTurn = request.lastUserTurn.trim();
+  const recentList = (request.recentTurns ?? [])
+    .map((t) => t.trim())
+    .filter(Boolean)
+    .slice(-3);
+  const recentJoined = recentList.join("\n").trim();
+
+  const views: Array<{ name: RetrievalViewName; text: string }> = [];
+  if (lastTurn) views.push({ name: "last_user_turn", text: lastTurn });
+  if (recentJoined && recentJoined !== lastTurn) {
+    views.push({ name: "recent_3_turns", text: recentJoined });
+  }
+
+  const totalActiveRow = store.db
+    .prepare("SELECT COUNT(*) AS cnt FROM memories WHERE status = ?")
+    .get(scope.archived ? "archived" : "active");
+  const totalActiveCandidates = Number(totalActiveRow?.cnt ?? 0);
+
+  const activeModelId = embedder?.getActiveModelId() ?? null;
+  let fallbackReason: string | null = embedder?.getFallbackReason() ?? null;
+
+  if (
+    !views.length ||
+    totalActiveCandidates === 0 ||
+    (views.length === 1 && isFillerOnlyQuery(views[0].text))
+  ) {
+    return {
+      hits: [],
+      meta: {
+        requestedMode,
+        effectiveMode: "fts",
+        usedVector: false,
+        activeModelId,
+        fallbackReason,
+        viewsUsed: views.map((v) => v.name),
+        totalActiveCandidates,
+        suppressedByThreshold: views.length > 0 && totalActiveCandidates > 0,
+        budgetChars,
+        usedChars: 0,
+        maxCards,
+        durationMs: Math.round((performance.now() - startedAt) * 100) / 100,
+      },
+    };
+  }
+
+  // Decide whether vector search can run (strictly using embeddings for the active model only).
+  let slab: VectorSlab | null = null;
+  const viewVectors = new Map<RetrievalViewName, Float32Array>();
+
+  if (!scope.archived && requestedMode !== "fts" && embedder && activeModelId) {
+    slab = store.getVectorSlab(activeModelId);
+    if (!slab) {
+      fallbackReason =
+        fallbackReason ??
+        "No active embeddings indexed for the current model yet; using offline text search.";
+    } else {
+      const signal = scope.vectorDeadline;
+      // Native inference already running must drain on the worker queue.
+      // Stop waiting for it here, even if it rejects after the deadline.
+      const expired = signal && once(signal, "abort").then(() => null);
+      for (const view of views) {
+        if (signal?.aborted) break;
+        try {
+          const query = embedder.embedQuery(view.text, signal);
+          const res = await (expired ? Promise.race([query, expired]) : query);
+          if (res && res.modelId === slab.modelId && res.vector.length === slab.dimensions) {
+            viewVectors.set(view.name, res.vector);
+          } else if (!fallbackReason) {
+            fallbackReason =
+              embedder.getFallbackReason() ?? "Embedder unavailable; using text search.";
+          }
+        } catch (err) {
+          fallbackReason = `Embedder fallback: ${err instanceof Error ? err.message : String(err)}`;
+        }
+      }
+      if (signal?.aborted) {
+        viewVectors.clear();
+        fallbackReason = "Vector lookup timed out; using text search.";
+      }
+      if (!viewVectors.size) scope.onVectorFallback?.(signal?.aborted ? "timeout" : "unavailable");
+    }
+  }
+
+  const usedVector = slab !== null && viewVectors.size > 0;
+  const effectiveMode: "hybrid" | "fts" | "vector" = usedVector
+    ? requestedMode === "vector"
+      ? "vector"
+      : "hybrid"
+    : "fts";
+
+  // Preload eligible card IDs when vector search is active so track/core/blocked filters apply cleanly.
+  let eligibleIds: Set<string> | null = null;
+  if (usedVector) {
+    const trackSql = trackFilter === "all" ? "" : " AND track = ?";
+    const coreSql = includeCore ? "" : " AND always_on_core = 0";
+    const rows = store.db
+      .prepare(
+        `SELECT id FROM memories WHERE status = 'active'${trackSql}${coreSql}
+        ${scope.projectId === undefined ? "" : "AND (project_scope IS NULL OR project_scope = ?)"}`,
+      )
+      .all(
+        ...(trackFilter === "all" ? [] : [trackFilter]),
+        ...(scope.projectId === undefined ? [] : [scope.projectId]),
+      ) as Array<{ id: string }>;
+    eligibleIds = new Set(rows.map((r) => String(r.id)).filter((id) => !blocked.has(id)));
+  }
+
+  const minScore =
+    request.minScore ?? (usedVector ? settings.minScoreHybrid : settings.minScoreFts);
+
+  // Score each view independently.
+  const perViewRanked = new Map<RetrievalViewName, ViewCandidate[]>();
+  let anyAboveZeroBeforeThreshold = false;
+
+  for (const view of views) {
+    const lexical =
+      effectiveMode === "vector"
+        ? new Map<string, { score: number; matchedTerms: string[] }>()
+        : runLexicalSearch(
+            store,
+            view.text,
+            {
+              trackFilter,
+              includeCore,
+              blocked,
+            },
+            scope,
+          );
+
+    const queryVec = viewVectors.get(view.name) ?? null;
+    const candidates: ViewCandidate[] = [];
+
+    if (usedVector && slab && queryVec && eligibleIds) {
+      for (let i = 0; i < slab.ids.length; i++) {
+        const id = slab.ids[i];
+        if (!eligibleIds.has(id)) continue;
+        const vecScore = Math.max(0, dotCosine(slab, i, queryVec));
+        const lex = lexical.get(id);
+        const ftsScore = lex?.score ?? 0;
+        const baseScore =
+          effectiveMode === "vector" ? vecScore : normVecW * vecScore + normFtsW * ftsScore;
+        if (baseScore > 0) anyAboveZeroBeforeThreshold = true;
+        // Require stronger threshold when there is zero lexical overlap to suppress short-turn noise.
+        const threshold = ftsScore > 0 ? minScore * 0.6 : minScore;
+        if (baseScore < threshold) continue;
+        candidates.push({
+          id,
+          ftsScore,
+          vectorScore: vecScore,
+          baseScore,
+          matchedTerms: lex?.matchedTerms ?? [],
+        });
+      }
+      // Include active cards that matched lexically even if not yet embedded.
+      for (const [id, lex] of lexical) {
+        if (slab.indexById.has(id)) continue;
+        if (lex.score > 0) anyAboveZeroBeforeThreshold = true;
+        if (lex.score < settings.minScoreFts) continue;
+        candidates.push({
+          id,
+          ftsScore: lex.score,
+          vectorScore: null,
+          baseScore: lex.score * 0.9,
+          matchedTerms: lex.matchedTerms,
+        });
+      }
+    } else {
+      for (const [id, lex] of lexical) {
+        if (lex.score > 0) anyAboveZeroBeforeThreshold = true;
+        if (lex.score < minScore) continue;
+        candidates.push({
+          id,
+          ftsScore: lex.score,
+          vectorScore: null,
+          baseScore: lex.score,
+          matchedTerms: lex.matchedTerms,
+        });
+      }
+    }
+
+    candidates.sort((a, b) => b.baseScore - a.baseScore || a.id.localeCompare(b.id));
+    perViewRanked.set(view.name, candidates.slice(0, Math.max(maxCards * 6, 40)));
+  }
+
+  // Interleave views rank-by-rank and deduplicate by card ID.
+  interface MergedCandidate {
+    id: string;
+    ftsScore: number;
+    vectorScore: number | null;
+    baseScore: number;
+    recencyBoost: number;
+    relevance: number;
+    matchedViews: RetrievalViewName[];
+    matchedTerms: string[];
+  }
+
+  const mergedMap = new Map<string, MergedCandidate>();
+  const interleavedOrder: string[] = [];
+  const viewEntries = views.map((v) => {
+    const list = perViewRanked.get(v.name) ?? [];
+    const topScore = list.length ? Math.max(0.25, list[0].baseScore) : 1;
+    return { name: v.name, list, topScore };
+  });
+  const maxDepth = Math.max(0, ...viewEntries.map((e) => e.list.length));
+  const multiView = viewEntries.filter((e) => e.list.length > 0).length > 1;
+
+  for (let rank = 0; rank < maxDepth; rank++) {
+    for (const { name, list, topScore } of viewEntries) {
+      const cand = list[rank];
+      if (!cand) continue;
+      // When fusing a short last_user_turn with a longer recent_3_turns query, raw lexical
+      // coverage scales inversely with query length. Blend per-view relative score so top
+      // hits of recent_3_turns interleave fairly instead of being crowded out by tail hits.
+      const normalizedBase = multiView
+        ? 0.45 * cand.baseScore + 0.55 * (cand.baseScore / topScore)
+        : cand.baseScore;
+      const prev = mergedMap.get(cand.id);
+      if (!prev) {
+        interleavedOrder.push(cand.id);
+        mergedMap.set(cand.id, {
+          id: cand.id,
+          ftsScore: cand.ftsScore,
+          vectorScore: cand.vectorScore,
+          baseScore: normalizedBase,
+          recencyBoost: 0,
+          relevance: normalizedBase,
+          matchedViews: [name],
+          matchedTerms: [...cand.matchedTerms],
+        });
+      } else {
+        if (!prev.matchedViews.includes(name)) prev.matchedViews.push(name);
+        prev.ftsScore = Math.max(prev.ftsScore, cand.ftsScore);
+        if (cand.vectorScore !== null) {
+          prev.vectorScore =
+            prev.vectorScore === null
+              ? cand.vectorScore
+              : Math.max(prev.vectorScore, cand.vectorScore);
+        }
+        // Small multi-view agreement bonus when both latest turn and recent context agree.
+        prev.baseScore = Math.min(1, Math.max(prev.baseScore, normalizedBase) + 0.05);
+        const terms = new Set([...prev.matchedTerms, ...cand.matchedTerms]);
+        prev.matchedTerms = [...terms];
+      }
+    }
+  }
+
+  if (!interleavedOrder.length) {
+    return {
+      hits: [],
+      meta: {
+        requestedMode,
+        effectiveMode,
+        usedVector,
+        activeModelId,
+        fallbackReason,
+        viewsUsed: views.map((v) => v.name),
+        totalActiveCandidates,
+        suppressedByThreshold: anyAboveZeroBeforeThreshold,
+        budgetChars,
+        usedChars: 0,
+        maxCards,
+        durationMs: Math.round((performance.now() - startedAt) * 100) / 100,
+      },
+    };
+  }
+
+  // Hydrate candidate cards and apply fact-only recency tie-breaker.
+  const cardsMap = scope.archived ? null : store.getActiveCardsMap(interleavedOrder, activeModelId);
+  const nowMs = Date.now();
+  const pool: Array<{ cand: MergedCandidate; card: MemoryCard; bigrams?: Set<string> }> = [];
+
+  for (const id of interleavedOrder) {
+    const card = cardsMap ? cardsMap.get(id) : store.getCard(id);
+    const cand = mergedMap.get(id);
+    if (!card || !cand || card.status !== (scope.archived ? "archived" : "active")) continue;
+    cand.recencyBoost = computeFactRecencyBoost(card, settings.factRecencyMaxBoost, nowMs);
+    cand.relevance = Math.min(1.15, cand.baseScore + cand.recencyBoost);
+    pool.push({ cand, card });
+  }
+
+  // Keep dual-view interleaving order as primary priority tie-break, while running MMR
+  // diversity reranking so near-duplicates do not crowd out distinct complementary cards.
+  const similarityBetween = (
+    a: { card: MemoryCard; bigrams?: Set<string> },
+    b: { card: MemoryCard; bigrams?: Set<string> },
+  ): number => {
+    if (slab) {
+      const idxA = slab.indexById.get(a.card.id);
+      const idxB = slab.indexById.get(b.card.id);
+      if (idxA !== undefined && idxB !== undefined) {
+        return dotBetweenRows(slab, idxA, idxB);
+      }
+    }
+    a.bigrams ??= charBigrams(cardIndexText(a.card));
+    b.bigrams ??= charBigrams(cardIndexText(b.card));
+    return jaccardSets(a.bigrams, b.bigrams);
+  };
+
+  const selected: Array<{
+    card: MemoryCard;
+    cand: MergedCandidate;
+    finalScore: number;
+    mmrPenalty: number;
+    renderedText: string;
+    renderedChars: number;
+  }> = [];
+  const remaining = [...pool];
+  let usedChars = 0;
+
+  // Give dual-view interleaved top ranks a small order bonus so multi-view interleaving
+  // is preserved even when scores between views differ in scale.
+  const interleaveRankBonus = (idx: number) => Math.max(0, 0.05 - idx * 0.006);
+
+  while (selected.length < maxCards && remaining.length > 0) {
+    let bestPos = -1;
+    let bestScore = -Infinity;
+    let bestPenalty = 0;
+
+    for (let i = 0; i < remaining.length; i++) {
+      const item = remaining[i];
+      let maxSim = 0;
+      for (const picked of selected) {
+        const sim = similarityBetween(item, picked);
+        if (sim > maxSim) maxSim = sim;
+      }
+      const mmrPenalty = selected.length > 0 ? (1 - mmrLambda) * maxSim : 0;
+      const origIdx = interleavedOrder.indexOf(item.card.id);
+      const score = mmrLambda * (item.cand.relevance + interleaveRankBonus(origIdx)) - mmrPenalty;
+      if (score > bestScore) {
+        bestScore = score;
+        bestPos = i;
+        bestPenalty = mmrPenalty;
+      }
+    }
+
+    if (bestPos < 0) break;
+    const [picked] = remaining.splice(bestPos, 1);
+    const renderedText = renderCardForPrompt(picked.card);
+    const renderedChars = renderedText.length;
+
+    if (usedChars + renderedChars > budgetChars) {
+      scope.skipped?.(picked.card, "Outside the recall budget");
+      continue;
+    }
+
+    usedChars += renderedChars;
+    selected.push({
+      card: picked.card,
+      cand: picked.cand,
+      finalScore: Math.max(0, Math.round(bestScore * 10000) / 10000),
+      mmrPenalty: Math.round(bestPenalty * 10000) / 10000,
+      renderedText,
+      renderedChars,
+    });
+  }
+
+  const hits: RetrievalHit[] = selected.map((item) => ({
+    card: item.card,
+    finalScore: item.finalScore,
+    ftsScore: Math.round(item.cand.ftsScore * 10000) / 10000,
+    vectorScore:
+      item.cand.vectorScore === null ? null : Math.round(item.cand.vectorScore * 10000) / 10000,
+    recencyBoost: Math.round(item.cand.recencyBoost * 10000) / 10000,
+    mmrPenalty: item.mmrPenalty,
+    matchedViews: item.cand.matchedViews,
+    matchedTerms: item.cand.matchedTerms,
+    renderedChars: item.renderedChars,
+    renderedText: item.renderedText,
+  }));
+
+  return {
+    hits,
+    meta: {
+      requestedMode,
+      effectiveMode,
+      usedVector,
+      activeModelId,
+      fallbackReason,
+      viewsUsed: views.map((v) => v.name),
+      totalActiveCandidates,
+      suppressedByThreshold: false,
+      budgetChars,
+      usedChars,
+      maxCards,
+      durationMs: Math.round((performance.now() - startedAt) * 100) / 100,
+    },
+  };
+}

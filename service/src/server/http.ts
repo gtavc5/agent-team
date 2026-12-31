@@ -9,6 +9,7 @@ import { detectImageExt } from "../storage/image";
 import { isSameOriginRequest, isUnsafeHttpMethod, json, readJson } from "./http/response";
 import { HtmlPreviews } from "./http/html-previews";
 import { VoiceRoutes } from "./http/voice";
+import { handleMemoryHttp, type MemoryRouteDeps } from "./http/memory";
 import { yaatLayout, ensurePrivateDir } from "../storage/layout";
 import { StreamSizeLimit, writeAtomicStream } from "../storage/atomic-write";
 import * as fs from "fs";
@@ -26,12 +27,6 @@ import {
   matchWorkspacesToPreviews,
   type WorkspaceMatchInfo,
 } from "./http/previews";
-import {
-  ContextNotFoundError,
-  parseContextItemRequest,
-  parseContextRequest,
-} from "../usage/context-request";
-import { sessionContextItemView, sessionContextView } from "../usage/context-service";
 import { parseUsageRequest, type UsageRequest } from "../usage/request";
 import { usageView } from "../usage/service";
 import { PushStore, SubscriptionLimit } from "../push/store";
@@ -124,7 +119,7 @@ interface HttpOptions {
   };
   telemetry?: TelemetryStore;
   push?: PushStore;
-  contextWindowsOf?: (workspaceId: string) => Record<string, number> | undefined;
+  memory?: MemoryRouteDeps;
   previews?: Previews;
   workspacesOf?: () => WorkspaceMatchInfo[];
   voice?: VoiceRoutes;
@@ -349,48 +344,9 @@ export class HttpHandler {
         );
       }
 
-      const contextRoute = /^\/api\/workspaces\/([^/]+)\/context(?:\/(item))?$/.exec(pathname);
-      if (req.method === "GET" && contextRoute) {
-        const workspaceId = contextRoute[1];
-        if (this.options.cwdOf?.(workspaceId) === undefined)
-          return json(res, 404, { error: "No such workspace" });
-        if (contextRoute[2] === "item") {
-          try {
-            const query = parseContextItemRequest(workspaceId, url.searchParams);
-            return void sessionContextItemView(this.options.baseDir, query).then(
-              (body) => (body ? json(res, 200, body) : json(res, 404, { error: "No such item" })),
-              (error: unknown) =>
-                error instanceof RangeError
-                  ? error.message === "Step out of range"
-                    ? json(res, 400, { error: "Step out of range", code: "step_out_of_range" })
-                    : json(res, 400, { error: "Invalid context item query" })
-                  : error instanceof ContextNotFoundError
-                    ? json(res, 404, { error: error.message })
-                    : json(res, 503, { error: "Session context unavailable" }),
-            );
-          } catch {
-            return json(res, 400, { error: "Invalid context item query" });
-          }
-        }
-        try {
-          const query = parseContextRequest(workspaceId, url.searchParams);
-          return void sessionContextView(
-            this.options.baseDir,
-            query,
-            this.options.contextWindowsOf?.(workspaceId),
-          ).then(
-            (view) => json(res, 200, view),
-            (error: unknown) =>
-              error instanceof RangeError
-                ? error.message === "Step out of range"
-                  ? json(res, 400, { error: "Step out of range", code: "step_out_of_range" })
-                  : json(res, 400, { error: "Invalid context query" })
-                : error instanceof ContextNotFoundError
-                  ? json(res, 404, { error: error.message })
-                  : json(res, 503, { error: "Session context unavailable" }),
-          );
-        } catch {
-          return json(res, 400, { error: "Invalid context query" });
+      if (pathname.startsWith("/api/memory") && this.options.memory) {
+        if (await handleMemoryHttp(req, res, pathname, url.searchParams, this.options.memory)) {
+          return;
         }
       }
 

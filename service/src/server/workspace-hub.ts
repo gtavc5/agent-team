@@ -77,6 +77,7 @@ export interface WorkspaceHubDeps {
   isRecoveryReady: () => boolean;
   observeDeployActivity: () => void;
   track: <T>(work: Promise<T>) => Promise<T>;
+  onUserSubmission?: WorkspaceCallbacks["onUserSubmission"];
   onWorkspaceArchived?: (workspaceId: string) => void;
   cancelPiCompression: (workspaceId: string) => Promise<void>;
 }
@@ -545,6 +546,7 @@ export class WorkspaceHub {
     onAccepted?: (conversational?: boolean) => void,
     files?: Array<{ name: string; url: string; path: string }>,
     requestId?: string,
+    authored?: { text: string; timeZone: string },
   ): Promise<void> {
     const block = this.sendBlock(workspaceId);
     if (block) throw new Error(block.message);
@@ -566,6 +568,7 @@ export class WorkspaceHub {
       quoteSource,
       files,
       requestId,
+      authored,
     );
     this.deps.residency.schedule(workspaceId);
   }
@@ -1136,6 +1139,7 @@ export class WorkspaceHub {
     );
     return {
       ...transcriptCallbacks,
+      onUserSubmission: this.deps.onUserSubmission,
       globalFast: this.deps.globalFast,
       onMessageDone: (...args) => {
         transcriptCallbacks.onMessageDone(...args);

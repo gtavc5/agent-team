@@ -50,7 +50,11 @@ const catalog = {
   sidebar: ["app", "Toggle Sidebar", ["Sidebar", "切换侧栏", "侧边栏"], "⌘B"],
   files: ["live", "Open Files", ["Files", "文件", "打开文件"]],
   terminal: ["terminal", "Open Terminal", ["Terminal", "WebShell", "终端", "打开终端"]],
-  context: ["live", "Open Session Context", ["Session context", "Context", "会话上下文", "上下文"]],
+  context: [
+    "live",
+    "Open Memory",
+    ["Memory", "Session context", "Context", "记忆", "长期记忆", "会话上下文", "上下文"],
+  ],
   agents: ["ws", "Open Agents", ["Agents", "智能体", "代理"]],
   archive: ["archive", "Archive Current Session", ["Archive session", "归档当前会话", "归档聊天"]],
   snapshot: [

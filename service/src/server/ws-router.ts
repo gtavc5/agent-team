@@ -909,6 +909,9 @@ export class WsMessageRouter {
             return { name, url, path: file };
           }),
           intentId,
+          msg.authoredStart !== undefined && msg.sourceTz
+            ? { text: msg.content.slice(msg.authoredStart), timeZone: msg.sourceTz }
+            : undefined,
         );
         sendReceipt();
       } catch (error) {

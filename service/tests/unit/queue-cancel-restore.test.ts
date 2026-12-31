@@ -9,7 +9,7 @@ import { saveWorkspace, saveIndex, loadAll, closeHistory } from "../../src/works
 import type { WorkspaceState } from "../../src/workspace/types";
 import { summarizeMessages, wireMessage } from "../../src/workspace/summary";
 import { FakeHost, FakeSession } from "./fakes";
-import { createWorkspace } from "./helpers/workspace-fixture";
+import { createWorkspace, workspaceCallbacks } from "./helpers/workspace-fixture";
 
 async function boundaryQueue(explicitOnly = false, projectFirst = false) {
   const host = new FakeHost();
@@ -30,9 +30,17 @@ async function boundaryQueue(explicitOnly = false, projectFirst = false) {
     saved.push(loadAll(dir)[0]);
   };
   const onMessageDone = vi.fn<WorkspaceCallbacks["onMessageDone"]>();
-  const { ws, agent, registry } = createWorkspace(host, { onSaveNow, onMessageDone }, "mock/test", {
-    backend: "pi",
-  });
+  const submissions: string[] = [];
+  const onUserSubmission: NonNullable<WorkspaceCallbacks["onUserSubmission"]> = ({ text }) =>
+    submissions.push(text);
+  const { ws, agent, registry } = createWorkspace(
+    host,
+    { onSaveNow, onMessageDone, onUserSubmission },
+    "mock/test",
+    {
+      backend: "pi",
+    },
+  );
   saveIndex(dir, [ws.id]);
   onTestFinished(() => ws.dispose());
   const session = Object.assign(host.lastSession!, {
@@ -51,7 +59,17 @@ async function boundaryQueue(explicitOnly = false, projectFirst = false) {
     ).toBe("queued");
   const receipts: string[] = [];
   for (const text of ["first queued", "second queued"])
-    await ws.sendMessage(text, undefined, undefined, undefined, () => receipts.push(text));
+    await ws.sendMessage(
+      text,
+      undefined,
+      undefined,
+      undefined,
+      () => receipts.push(text),
+      undefined,
+      undefined,
+      undefined,
+      { text, timeZone: "UTC" },
+    );
   expect(receipts).toEqual(["first queued", "second queued"]);
   expect(
     saved.map((snapshot) =>
@@ -68,7 +86,21 @@ async function boundaryQueue(explicitOnly = false, projectFirst = false) {
     expect(steer?.envelope).toMatchObject({ inputId: row.id, text: row.content, trigger: "user" });
     return steer!;
   };
-  return { ws, agent, registry, session, host, promote, first, row, saved, onMessageDone, dir };
+  return {
+    ws,
+    agent,
+    registry,
+    session,
+    host,
+    promote,
+    first,
+    row,
+    saved,
+    onMessageDone,
+    dir,
+    submissions,
+    onUserSubmission,
+  };
 }
 
 function endBoundaryTurn(ws: Workspace, agentId: string, session: FakeSession) {
@@ -105,11 +137,14 @@ describe("WorkspaceDispatcher boundary steers", () => {
   });
 
   it("reads only the explicitly promoted row and leaves the earlier row queued", async () => {
-    const { ws, session, agent, first, row, promote } = await boundaryQueue();
+    const { ws, session, agent, first, row, promote, submissions } = await boundaryQueue();
     const steer = promote();
     expect(steer.claim()).toBe(true);
     expect(ws.cancelQueued(row.id)).toBe(false);
+    expect.soft(submissions).toEqual([]);
     steer.finish("read");
+    steer.finish("read");
+    expect(submissions).toEqual([row.content]);
     expect(row.status).toBe("done");
     expect(first.status).toBe("queued");
     expect(session.nextBoundarySteer?.()).toBeUndefined();
@@ -136,8 +171,19 @@ describe("WorkspaceDispatcher boundary steers", () => {
   );
 
   it("restores a rejected boundary claim in FIFO order exactly once after an immediate crash", async () => {
-    const { ws, registry, agent, host, promote, first, row, saved, onMessageDone } =
-      await boundaryQueue();
+    const {
+      ws,
+      registry,
+      agent,
+      host,
+      promote,
+      first,
+      row,
+      saved,
+      onMessageDone,
+      submissions,
+      onUserSubmission,
+    } = await boundaryQueue();
     const steer = promote();
     expect(steer.claim()).toBe(true);
     expect(saved.at(-1)?.messages?.find((m) => m.id === row.id)).toMatchObject({
@@ -159,9 +205,13 @@ describe("WorkspaceDispatcher boundary steers", () => {
       queuedFor: agent.id,
     });
     expect(row.steering).toBeFalsy();
+    expect.soft(submissions).toEqual([]);
     await ws.dispose();
 
-    const restored = Workspace.fromState(atBroadcast!, registry);
+    const restored = Workspace.fromState(atBroadcast!, registry, {
+      ...workspaceCallbacks,
+      onUserSubmission,
+    });
     onTestFinished(() => restored.dispose());
     const session = host.lastSession!;
     restored.settleStartingOnRestore();
@@ -178,6 +228,7 @@ describe("WorkspaceDispatcher boundary steers", () => {
     );
     endBoundaryTurn(restored, agent.id, session);
     expect(session.sent).toEqual(["first queued", "second queued"]);
+    expect(submissions).toEqual(session.sent);
   });
 
   it("never replays a written steer without a receipt, live or after restore", async () => {

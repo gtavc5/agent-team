@@ -167,7 +167,12 @@ export class PanelBridge {
           peer.send(panelToolset(route.version, route.getToolset()));
           if (route.ready) void route.onReconnect?.().catch(() => undefined);
         } else if (op.kind === "cancel") calls.get(op.id)?.abort();
-        else if (op.kind === "call" || op.kind === "steer" || op.kind === "continuity") {
+        else if (
+          op.kind === "call" ||
+          op.kind === "steer" ||
+          op.kind === "continuity" ||
+          op.kind === "memory"
+        ) {
           if (typeof op.id !== "string" || !op.id || op.id.length > 128 || calls.has(op.id))
             return peer.close();
           const abort = new AbortController();
@@ -192,9 +197,13 @@ export class PanelBridge {
 
   private async invoke(
     route: Route,
-    op: Extract<PanelOp, { kind: "call" | "steer" | "continuity" }>,
+    op: Extract<PanelOp, { kind: "call" | "steer" | "continuity" | "memory" }>,
     signal: AbortSignal,
   ) {
+    if (op.kind === "memory") {
+      if (route.agentId) return route.getToolset()?.memory?.(op.request, route.agentId);
+      return;
+    }
     if (op.kind === "continuity") {
       const tools = route.getToolset();
       const { inputId, manual, pending } = route.compactIntent?.() ?? { manual: false };

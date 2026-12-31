@@ -1,0 +1,1301 @@
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, expect, it, vi } from "vitest";
+import type {
+  EmbedderRuntimeStatus,
+  ImportCommitResponse,
+  ImportDryRunResponse,
+  MemoryCard,
+  MemoryCardDetail,
+  MemoryJobSummary,
+  MemorySettings,
+  MemoryStats,
+  RetrievalSandboxResponse,
+  SessionTokenSummaryResponse,
+} from "../../shared/memory";
+import type { ServerWsMessage } from "../../shared/ws-protocol";
+import { MemoryPanel } from "../src/memory/MemoryPanel";
+import { ServerProvider } from "../src/state/serverContext";
+import { FakeSocket } from "./fakeSocket";
+import { agent } from "./helpers/fixtures";
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  FakeSocket.instances = [];
+});
+
+const lead = agent("lead", {
+  name: "Lead",
+  context: { tokens: 32000, window: 128000, estimated: true },
+});
+const helper = agent("helper", { name: "Helper", isDefault: false });
+const summary: SessionTokenSummaryResponse = {
+  workspaceId: "ws-1",
+  workspaceName: "Project",
+  archived: false,
+  selectedAgentId: lead.id,
+  agents: [lead, helper].map((a) => ({
+    agentId: a.id,
+    agentName: a.name,
+    model: a.model,
+    backend: "pi",
+    liveContext: a === lead ? { tokens: 1000, window: 128000 } : undefined,
+    accountingStatus: a === lead ? "ok" : "ambiguous",
+    conversation:
+      a === lead
+        ? {
+            calls: 3,
+            input: 2000,
+            cacheRead: 7500,
+            cacheWrite: 500,
+            output: 1200,
+            prompt: 10000,
+            total: 11200,
+            cacheHitRate: 0.75,
+          }
+        : null,
+    monitor:
+      a === lead
+        ? {
+            calls: 1,
+            input: 50,
+            cacheRead: 0,
+            cacheWrite: 0,
+            output: 12,
+            prompt: 50,
+            total: 62,
+            cacheHitRate: 0,
+          }
+        : null,
+    ambiguousRows: a === lead ? 0 : 2,
+    clearCount: 0,
+    retiredCount: 0,
+    archived: false,
+  })),
+};
+
+const rule: MemoryCard = {
+  id: "rule-1",
+  title: "Review style",
+  content: "Use concise reviews.",
+  track: "behavior",
+  category: "preference_taste",
+  scopeCondition: "On pull requests",
+  durability: "durable",
+  status: "active",
+  supersededBy: null,
+  alwaysOnCore: false,
+  protected: true,
+  version: 2,
+  importRecordKey: null,
+  origin: "manual",
+  asOf: null,
+  asOfRange: null,
+  sourceSentAt: null,
+  sourceTz: null,
+  confidence: null,
+  projectScope: null,
+  createdAt: 1,
+  updatedAt: 2,
+  lineageCount: 1,
+  hasActiveEmbedding: true,
+};
+const fact: MemoryCard = {
+  ...rule,
+  id: "fact-2",
+  title: "Host OS",
+  content: "The host runs Linux.",
+  track: "fact",
+  category: "environment_infra",
+  scopeCondition: "On local hosts",
+  alwaysOnCore: true,
+  protected: false,
+};
+const stats: MemoryStats = {
+  totalCards: 2,
+  activeCards: 2,
+  archivedCards: 0,
+  supersededCards: 0,
+  activeByTrack: { behavior: 1, fact: 1 },
+  coreCards: 1,
+  protectedCards: 1,
+  lineageEdges: 2,
+  distinctLineageSources: 1,
+  activeModelId: "local-e5",
+  embeddedForActiveModel: 2,
+  staleEmbeddingsOtherModels: 0,
+};
+const settings: MemorySettings = {
+  embedderMode: "local-onnx",
+  localOnnx: { modelId: "local-e5", hfBaseUrl: "https://huggingface.co", idleUnloadMs: 60000 },
+  openaiCompatible: {
+    baseUrl: "https://example.com/v1",
+    model: "remote-e5",
+    hasApiKey: false,
+    apiKeyEnv: "YAAT_MEMORY_EMBED_API_KEY",
+    dimensions: null,
+  },
+  retrieval: {
+    budgetChars: 1800,
+    maxCards: 4,
+    minScoreHybrid: 0.3,
+    minScoreFts: 0.16,
+    vectorWeight: 0.6,
+    ftsWeight: 0.4,
+    mmrLambda: 0.78,
+    factRecencyMaxBoost: 0.05,
+  },
+};
+const embedder: EmbedderRuntimeStatus = {
+  mode: "local-onnx",
+  activeModelId: "local-e5",
+  ready: true,
+  runtimeAvailable: true,
+  modelDownloaded: true,
+  modelLoaded: true,
+  dimensions: 384,
+  downloading: null,
+  fallbackReason: null,
+};
+
+function mountPanel(
+  agents = [lead, helper],
+  jobs: MemoryJobSummary[] = [],
+  config = settings,
+  initialSummary = summary,
+) {
+  vi.stubGlobal("WebSocket", FakeSocket);
+  const writes = vi.fn<(method: string, path: string, body: unknown) => void>();
+  const cards = [{ ...rule }, { ...fact }];
+  const routes: Record<string, (query: URLSearchParams, body: unknown) => unknown> = {
+    "GET session-summary": (query) => ({
+      ...initialSummary,
+      selectedAgentId: query.get("agentId") ?? lead.id,
+    }),
+    "GET sessions/ws-1/trace": (query) => ({
+      workspaceId: "ws-1",
+      agentId: query.get("agentId"),
+      core: [],
+      turns: [],
+      blockedIds: [],
+      blockedTitles: {},
+    }),
+    "GET stats": () => stats,
+    "GET jobs": () => ({ jobs }),
+    "GET settings": () => ({
+      settings: config,
+      embedder: { ...embedder, mode: config.embedderMode },
+    }),
+    "GET cards": (query) => {
+      const list = cards.filter(
+        (card) =>
+          (!query.has("track") || card.track === query.get("track")) &&
+          (query.get("coreOnly") !== "1" || card.alwaysOnCore),
+      );
+      return { cards: list, total: list.length };
+    },
+  };
+  for (const card of cards) {
+    routes[`GET cards/${card.id}`] = (): MemoryCardDetail => ({
+      ...card,
+      promptPreview: `[${card.track}] ${card.content}`,
+      lineage: [
+        {
+          memoryId: card.id,
+          sourceId: "source-17",
+          relation: "derived",
+          createdAt: 1,
+          sharedWithIds: cards.filter((peer) => peer !== card).map((peer) => peer.id),
+        },
+      ],
+    });
+    routes[`PATCH cards/${card.id}`] = (_, body) => Object.assign(card, body);
+  }
+  vi.stubGlobal(
+    "fetch",
+    vi.fn<typeof fetch>((input, init) => {
+      const url = new URL(input instanceof Request ? input.url : input, location.href);
+      const method = init?.method ?? "GET";
+      const body: unknown = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
+      if (method !== "GET") writes(method, url.pathname, body);
+      const route = routes[`${method} ${url.pathname.replace(/^\/api\/memory\//, "")}`];
+      if (!route) throw new Error(`Unexpected ${method} ${url.pathname}`);
+      return Promise.resolve(route(url.searchParams, body)).then((result) =>
+        result instanceof Response ? result : Response.json(result),
+      );
+    }),
+  );
+  const panel = (connected: boolean) => (
+    <ServerProvider>
+      <MemoryPanel
+        workspaceId="ws-1"
+        connected={connected}
+        agents={agents}
+        maximized={false}
+        refreshToken={0}
+        onLoadingChange={() => {}}
+      />
+    </ServerProvider>
+  );
+  const { rerender } = render(panel(true));
+  const setConnected = (connected: boolean) => rerender(panel(connected));
+  const socket = FakeSocket.instances[0];
+  act(() => socket.open());
+  return {
+    cards,
+    routes,
+    writes,
+    socket,
+    setConnected,
+    setAgent: (next: typeof lead) => {
+      agents = [next];
+      rerender(panel(true));
+    },
+  };
+}
+
+const click = (name: string | RegExp) => fireEvent.click(screen.getByRole("button", { name }));
+const change = (label: string | RegExp, value: string) =>
+  fireEvent.change(screen.getByLabelText(label), { target: { value } });
+function expectMetric(label: string, value: string) {
+  expect(screen.getByText(label).nextElementSibling?.textContent).toBe(value);
+}
+
+it("prefers live estimated occupancy, separates monitor usage and switches to unattributed usage without zeros", async () => {
+  mountPanel();
+  const tokens = within(screen.getByRole("region", { name: "Session tokens" }));
+  await tokens.findByText("11.2k total");
+  expect(tokens.getByText("75% cache")).toBeTruthy();
+  expect(tokens.queryByText("Prompt")).toBeNull();
+  fireEvent.click(screen.getByTitle("Expand session tokens"));
+  expect(tokens.getByText("32.0k / 128k (25%)")).toBeTruthy();
+  expect(tokens.getByText("Estimated")).toBeTruthy();
+  expectMetric("Total", "11.2k");
+  expectMetric("Prompt", "10.0k");
+  expectMetric("Cache Hit", "75.0%");
+  expectMetric("Output", "1.2k");
+  expect(tokens.getByText("Safety monitor tracked separately: 1 call (62 tokens)")).toBeTruthy();
+  click("Helper");
+  await tokens.findByText(/attribution paused to avoid miscounting/);
+  expect(tokens.getByText("No active context window reading yet.")).toBeTruthy();
+  expect(
+    tokens.queryByText(/Estimated|Safety monitor|Total|Prompt|Cache Hit|Output|^0%?$/),
+  ).toBeNull();
+  click("Lead");
+  expect(await tokens.findByText("11.2k")).toBeTruthy();
+});
+
+it("distinguishes explicitly unknown occupancy from an absent reading even with a server snapshot", async () => {
+  mountPanel([{ ...lead, context: null }]);
+  fireEvent.click(screen.getByTitle("Expand session tokens"));
+  await screen.findByText("11.2k");
+  expect(screen.getByText("Window unknown")).toBeTruthy();
+  expect(screen.getByText("Context window occupancy is unknown for this turn.")).toBeTruthy();
+  expect(screen.queryByText("Estimated")).toBeNull();
+});
+
+it("reports an empty session and opens the sandbox directly from Session Memory", async () => {
+  mountPanel();
+  const session = within(screen.getByRole("region", { name: "Session memory" }));
+  await session.findByText("No turns recorded yet.");
+  expect(screen.queryByLabelText("Latest user turn")).toBeNull();
+  fireEvent.click(session.getByRole("button", { name: "Try Sandbox" }));
+  expect(screen.getByLabelText("Latest user turn")).toBeTruthy();
+  expect(screen.getByText("Background Consolidation (Sleep)")).toBeTruthy();
+});
+
+it("reloads current Core on live updates and reconnect and clears it on agent switch", async () => {
+  const { routes, socket, setConnected } = mountPanel();
+  const session = within(screen.getByRole("region", { name: "Session memory" }));
+  await session.findByText("No turns recorded yet.");
+  let core = [fact];
+  routes["GET sessions/ws-1/trace"] = (query) => ({
+    workspaceId: "ws-1",
+    agentId: query.get("agentId"),
+    blockedIds: [],
+    blockedTitles: {},
+    turns: [],
+    unsupported: query.get("agentId") === helper.id,
+    core,
+  });
+  act(() =>
+    socket.receive({
+      type: "memory_event",
+      event: { kind: "trace_changed", workspaceId: "ws-1", agentId: lead.id },
+    } satisfies ServerWsMessage),
+  );
+  await session.findByText(/Host OS/);
+  setConnected(false);
+  core = [{ ...fact, title: "Changed offline" }];
+  setConnected(true);
+  await session.findByText(/Changed offline/);
+  fireEvent.click(screen.getByTitle("Expand session tokens"));
+  click("Helper");
+  const switched = within(screen.getByRole("region", { name: "Session memory" }));
+  expect(switched.queryByText(/Changed offline/)).toBeNull();
+  await switched.findByText("Recall is unavailable for this agent.");
+  expect(switched.queryByText(/Active Core/)).toBeNull();
+});
+
+it("filters cards by track and core, opens provenance peers and discloses the model prompt", async () => {
+  mountPanel();
+  await screen.findByText(rule.title);
+  expect(screen.getByText(fact.title)).toBeTruthy();
+  change("Filter memory cards", "behavior");
+  await waitFor(() => expect(screen.queryByText(fact.title)).toBeNull());
+  expect(screen.getByText(rule.title)).toBeTruthy();
+  change("Filter memory cards", "fact");
+  await screen.findByText(fact.title);
+  expect(screen.queryByText(rule.title)).toBeNull();
+  change("Filter memory cards", "all");
+  await screen.findByText(rule.title);
+  change("Filter memory cards", "core");
+  await waitFor(() => expect(screen.queryByText(rule.title)).toBeNull());
+  expect(screen.getByText(fact.title)).toBeTruthy();
+  change("Filter memory cards", "all");
+  await screen.findByText(rule.title);
+  click(/Review style/);
+  // Both responsive layouts are mounted in jsdom; exercise the docked inspector.
+  const detail = within(document.querySelector<HTMLElement>(".mem-card-inline-detail")!);
+  await detail.findByText("On pull requests");
+  expect(detail.getByText("Provenance lineage (1 source)")).toBeTruthy();
+  expect(detail.getByText("source-17")).toBeTruthy();
+  expect(detail.getByText("Shared with")).toBeTruthy();
+  const preview = detail.getByRole("button", { name: /Model prompt preview/ });
+  const prompt = `[behavior] ${rule.content}`;
+  expect(detail.queryByText(prompt)).toBeNull();
+  fireEvent.click(preview);
+  expect(detail.getByText(prompt)).toBeTruthy();
+  fireEvent.click(preview);
+  expect(detail.queryByText(prompt)).toBeNull();
+  fireEvent.click(detail.getByRole("button", { name: fact.id }));
+  expect(await screen.findAllByText("On local hosts")).not.toHaveLength(0);
+});
+
+it("saves edited content with independent core and protection flags and reloads the detail", async () => {
+  const { writes } = mountPanel();
+  fireEvent.click(await screen.findByRole("button", { name: /Review style/ }));
+  const detail = within(document.querySelector<HTMLElement>(".mem-card-inline-detail")!);
+  fireEvent.click(await detail.findByRole("button", { name: "Edit" }));
+  const content = "Start reviews with blocking issues.";
+  fireEvent.change(detail.getByLabelText("Memory content"), { target: { value: content } });
+  const core = detail.getByRole<HTMLInputElement>("checkbox", { name: /Always-on Core/ });
+  const protectedBox = detail.getByRole<HTMLInputElement>("checkbox", { name: /Protected/ });
+  expect([core.checked, protectedBox.checked]).toEqual([false, true]);
+  fireEvent.click(core);
+  expect([core.checked, protectedBox.checked]).toEqual([true, true]);
+  fireEvent.click(protectedBox);
+  expect([core.checked, protectedBox.checked]).toEqual([true, false]);
+  fireEvent.click(detail.getByRole("button", { name: "Save" }));
+  await detail.findByText(content);
+  expect(writes).toHaveBeenCalledWith(
+    "PATCH",
+    "/api/memory/cards/rule-1",
+    expect.objectContaining({ content, alwaysOnCore: true, protected: false }),
+  );
+  expect(detail.getByText("Core")).toBeTruthy();
+  expect(detail.queryByText("Protected")).toBeNull();
+});
+
+const preview: ImportDryRunResponse = {
+  detectedFormat: "jsonl",
+  totalRows: 3,
+  validRows: 3,
+  filteredOutRows: 0,
+  invalidRows: [],
+  countsByTrack: { behavior: 2, fact: 1 },
+  countsByCategory: { preference_taste: 2, environment_infra: 1 },
+  newCount: 2,
+  updateCount: 0,
+  unchangedCount: 1,
+  protectedSkipCount: 0,
+  existingDuplicateCount: 1,
+  intraBatchDuplicateCount: 0,
+  lineageEdgeCount: 4,
+  distinctSourceCount: 2,
+  missingSourceSentAtCount: 3,
+  warnings: ["3 rows lack source timestamps"],
+  sample: [],
+};
+
+it("previews pasted JSONL with unchanged records, tracks, lineage and warnings before committing the same payload", async () => {
+  const { routes, writes } = mountPanel();
+  const content = [
+    { id: "a", category: "preference_taste", content: rule.content, source_ids: ["s1"] },
+    { id: "b", category: "environment_infra", content: fact.content, source_ids: ["s1", "s2"] },
+    { id: "c", category: "preference_taste", content: "Use lists.", source_ids: ["s2"] },
+  ]
+    .map((row) => JSON.stringify(row))
+    .join("\n");
+  routes["POST import/dry-run"] = () => preview;
+  routes["POST import/commit"] = (): ImportCommitResponse => ({
+    ...preview,
+    created: 2,
+    updated: 0,
+    unchanged: 1,
+    protectedSkipped: 0,
+    lineageEdgesRecorded: 3,
+    jobId: "import-1",
+    backfillJobId: null,
+  });
+  click(/Import/);
+  change("Format", "jsonl");
+  change("Paste payload", content);
+  click("Dry-run preview");
+  await screen.findByText("Dry-Run Preview (no changes written)");
+  const payload = { content, options: { format: "jsonl", defaultTrack: "behavior" } };
+  expect(writes.mock.calls).toEqual([["POST", "/api/memory/import/dry-run", payload]]);
+  expectMetric("New cards", "2");
+  expectMetric("Tracks", "2 B / 1 F");
+  expectMetric("Will update", "0");
+  expectMetric("Lineage edges", "4");
+  expect(screen.getByText("2 distinct sources")).toBeTruthy();
+  expect(screen.getByText("3 rows lack source timestamps")).toBeTruthy();
+  click("Import cards");
+  await screen.findByText("Import Complete");
+  expect(writes).toHaveBeenLastCalledWith("POST", "/api/memory/import/commit", payload);
+  expectMetric("Created", "2");
+  expectMetric("Updated", "0");
+  expect(screen.getByText("0 protected skipped · 1 unchanged")).toBeTruthy();
+});
+
+it("searches latest and recent turns, explains scores and replaces the preview with threshold suppression", async () => {
+  const { routes, writes } = mountPanel();
+  const renderedText = "[preference] Use concise reviews.";
+  const result: RetrievalSandboxResponse = {
+    hits: [
+      {
+        card: rule,
+        finalScore: 0.823,
+        ftsScore: 0.76,
+        vectorScore: 0.91,
+        recencyBoost: 0.032,
+        mmrPenalty: 0.041,
+        matchedViews: ["last_user_turn", "recent_3_turns"],
+        matchedTerms: ["concise", "reviews"],
+        renderedChars: renderedText.length,
+        renderedText,
+      },
+    ],
+    meta: {
+      requestedMode: "auto",
+      effectiveMode: "hybrid",
+      usedVector: true,
+      activeModelId: "local-e5",
+      fallbackReason: null,
+      viewsUsed: ["last_user_turn", "recent_3_turns"],
+      totalActiveCandidates: 2,
+      suppressedByThreshold: false,
+      budgetChars: 1800,
+      usedChars: renderedText.length,
+      maxCards: 4,
+      durationMs: 8,
+    },
+  };
+  routes["POST sandbox/search"] = () => result;
+  await screen.findByText(rule.title);
+  click("Sandbox");
+  change("Latest user turn", "  Write concise reviews  ");
+  change(/Recent conversation turns/, "First review\n\n  Second review ");
+  click("Run");
+  const hit = within(await screen.findByRole("article"));
+  expect(writes).toHaveBeenCalledWith("POST", "/api/memory/sandbox/search", {
+    lastUserTurn: "Write concise reviews",
+    recentTurns: ["First review", "Second review"],
+    mode: "auto",
+    budgetChars: 1800,
+    maxCards: 4,
+  });
+  for (const text of [
+    rule.title,
+    "0.823",
+    "Text 0.76",
+    "Semantic 0.91",
+    "Recency +0.032",
+    "Diversity -0.041",
+    "Latest turn",
+    "Recent turns",
+    "concise",
+    "reviews",
+  ]) {
+    expect(hit.getByText(text)).toBeTruthy();
+  }
+  expect(hit.queryByText(renderedText)).toBeNull();
+  click("Prompt preview");
+  expect(hit.getByText(renderedText)).toBeTruthy();
+  routes["POST sandbox/search"] = () => ({
+    hits: [],
+    meta: { ...result.meta, usedChars: 0, suppressedByThreshold: true },
+  });
+  change("Latest user turn", "Unrelated question");
+  click("Run");
+  await screen.findByText("No memories recalled — query stayed below the relevance threshold.");
+  expect(screen.queryByRole("article")).toBeNull();
+  expect(screen.queryByText(renderedText)).toBeNull();
+});
+
+it("saves retrieval changes without submitting engine settings", async () => {
+  const { routes, writes } = mountPanel();
+  routes["PATCH settings"] = () => ({
+    settings: { ...settings, retrieval: { ...settings.retrieval, budgetChars: 2600 } },
+    embedder,
+  });
+  click("Settings");
+  await screen.findByDisplayValue("1800");
+  change("Character budget", "2600");
+  click("Save settings");
+  await screen.findByText("Settings saved.");
+  expect(writes.mock.calls).toEqual([
+    [
+      "PATCH",
+      "/api/memory/settings",
+      {
+        retrieval: {
+          budgetChars: 2600,
+          maxCards: 4,
+          minScoreHybrid: 0.3,
+          minScoreFts: 0.16,
+          mmrLambda: 0.78,
+        },
+      },
+    ],
+  ]);
+});
+
+it("clears the draft key when changing endpoints or leaving remote mode", async () => {
+  const { routes, writes } = mountPanel();
+  const baseUrl = "https://new.example/v1";
+  routes["PATCH settings"] = () => ({
+    settings: {
+      ...settings,
+      embedderMode: "openai-compatible",
+      openaiCompatible: { ...settings.openaiCompatible, baseUrl },
+    },
+    embedder: { ...embedder, mode: "openai-compatible" },
+  });
+  click("Settings");
+  await screen.findByDisplayValue("local-e5");
+  click("OpenAI-Compatible");
+  change(/^API key/, "previous-endpoint-key");
+  change("Endpoint Base URL", baseUrl);
+  expect(screen.getByLabelText<HTMLInputElement>(/^API key/).value).toBe("");
+  change(/^API key/, "unsaved-key");
+  click("Local ONNX");
+  click("OpenAI-Compatible");
+  expect(screen.getByLabelText<HTMLInputElement>(/^API key/).value).toBe("");
+  click("Save settings");
+  await screen.findByText("Settings saved.");
+  expect(writes.mock.lastCall?.[2]).toEqual({
+    embedderMode: "openai-compatible",
+    openaiCompatible: {
+      baseUrl,
+      model: "remote-e5",
+      apiKeyEnv: settings.openaiCompatible.apiKeyEnv,
+    },
+  });
+});
+
+it("switches embedding engines and clears the write-only API key after saving settings", async () => {
+  const { routes, writes } = mountPanel();
+  const saved: MemorySettings = {
+    ...settings,
+    embedderMode: "openai-compatible",
+    openaiCompatible: { ...settings.openaiCompatible, hasApiKey: true },
+  };
+  routes["PATCH settings"] = () => ({
+    settings: saved,
+    embedder: { ...embedder, mode: saved.embedderMode },
+  });
+  click(/Settings/);
+  await screen.findByDisplayValue("local-e5");
+  click("Offline Text");
+  expect(screen.getByText(/Offline full-text search/)).toBeTruthy();
+  expect(screen.queryByLabelText("Multilingual ONNX model")).toBeNull();
+  click("Local ONNX");
+  expect(screen.getByLabelText("Multilingual ONNX model")).toBeTruthy();
+  click("OpenAI-Compatible");
+  const key = "test-only-embedding-key";
+  change(/^API key/, key);
+  click("Save settings");
+  await screen.findByText("Settings saved.");
+  expect(writes).toHaveBeenCalledWith(
+    "PATCH",
+    "/api/memory/settings",
+    expect.objectContaining({
+      embedderMode: "openai-compatible",
+      openaiCompatible: {
+        apiKeyEnv: settings.openaiCompatible.apiKeyEnv,
+        apiKey: key,
+        baseUrl: "https://example.com/v1",
+        model: "remote-e5",
+      },
+    }),
+  );
+  expect(screen.getByPlaceholderText<HTMLInputElement>("Saved — leave blank to keep").value).toBe(
+    "",
+  );
+  expect(document.body.innerHTML).not.toContain(key);
+  click("Save settings");
+  await screen.findByText("No settings changed.");
+  expect(writes).toHaveBeenCalledTimes(1);
+});
+
+const job: MemoryJobSummary = {
+  id: "job-1",
+  kind: "embed_rebuild",
+  status: "running",
+  total: 2,
+  processed: 0,
+  failed: 0,
+  detail: {},
+  error: null,
+  startedAt: 1,
+  updatedAt: 1,
+  finishedAt: null,
+};
+
+it("waits for another client's indexing target and refreshes its missing count", async () => {
+  const { routes, socket, writes } = mountPanel();
+  click("Settings");
+  const backfill = await screen.findByRole<HTMLButtonElement>("button", {
+    name: "Backfill missing (0)",
+  });
+  const rebuild = screen.getByRole<HTMLButtonElement>("button", { name: /Rebuild all embeddings/ });
+  expect(backfill.disabled).toBe(false);
+  const remote = { ...settings, embedderMode: "openai-compatible" as const };
+  const status = {
+    ...embedder,
+    mode: remote.embedderMode,
+    activeModelId: "openai:https://example.com/v1:remote-e5",
+  };
+  const refresh = Promise.withResolvers<{
+    settings: MemorySettings;
+    embedder: EmbedderRuntimeStatus;
+  }>();
+  routes["GET settings"] = () => refresh.promise;
+  routes["GET stats"] = () => ({
+    ...stats,
+    activeModelId: status.activeModelId,
+    embeddedForActiveModel: 0,
+  });
+  routes["POST embedder/rebuild"] = () => ({ job: { ...job, kind: "embed_backfill" } });
+  act(() =>
+    socket.receive({
+      type: "memory_event",
+      event: { kind: "embedder_status", status },
+    } satisfies ServerWsMessage),
+  );
+  expect(backfill.disabled).toBe(true);
+  expect(rebuild.disabled).toBe(true);
+  fireEvent.click(backfill);
+  expect(writes).not.toHaveBeenCalled();
+  expect(screen.getByText("Syncing active engine…")).toBeTruthy();
+  refresh.resolve({ settings: remote, embedder: status });
+  await screen.findByText("Target: Remote endpoint (remote-e5 · https://example.com/v1)");
+  await screen.findByText("Backfill missing (2)");
+  await waitFor(() => expect(backfill.disabled).toBe(false));
+  change("Model name", "another-model");
+  expect(backfill.disabled).toBe(true);
+  expect(rebuild.disabled).toBe(true);
+  change("Model name", "remote-e5");
+  fireEvent.click(backfill);
+  await screen.findByText("Backfilling 0 / 2");
+  expect(writes).toHaveBeenCalledWith("POST", "/api/memory/embedder/rebuild", {
+    mode: "backfill",
+    expectedMode: remote.embedderMode,
+    expectedModelId: status.activeModelId,
+  });
+  click("Import");
+  expect(screen.getByText(/Imports stay local.*Settings → Vector Index/)).toBeTruthy();
+});
+
+it("blocks indexing across same-engine model changes and ignores a superseded settings response", async () => {
+  const { routes, socket } = mountPanel();
+  click("Settings");
+  const backfill = await screen.findByRole<HTMLButtonElement>("button", {
+    name: /Backfill missing/,
+  });
+  const switchModel = (modelId: string) => {
+    const status = { ...embedder, activeModelId: `local-onnx:${modelId}` };
+    act(() =>
+      socket.receive({
+        type: "memory_event",
+        event: { kind: "embedder_status", status },
+      } satisfies ServerWsMessage),
+    );
+    return {
+      settings: { ...settings, localOnnx: { ...settings.localOnnx, modelId } },
+      embedder: status,
+    };
+  };
+  const first = Promise.withResolvers<ReturnType<typeof switchModel>>();
+  const second = Promise.withResolvers<ReturnType<typeof switchModel>>();
+  routes["GET settings"] = () => first.promise;
+  const old = switchModel("old");
+  expect(backfill.disabled).toBe(true);
+  routes["GET settings"] = () => second.promise;
+  second.resolve(switchModel("latest"));
+  await screen.findByDisplayValue("latest");
+  await act(async () => {
+    first.resolve(old);
+    await first.promise;
+  });
+  expect(screen.getByText("Target: Local ONNX (latest)")).toBeTruthy();
+  expect(backfill.disabled).toBe(false);
+});
+
+it.each(["completed", "missing"])("clears a %s rebuild on reconnect", async (state) => {
+  const { routes, setConnected } = mountPanel(undefined, [job]);
+  click(/Settings/);
+  await screen.findByText("Rebuilding 0 / 2");
+  setConnected(false);
+  expect(screen.getByRole("button", { name: "Cancel" })).toBeTruthy();
+  expect(document.querySelector(".mem-progress-fill")).toBeTruthy();
+  const rebuild = () =>
+    screen.getByRole<HTMLButtonElement>("button", { name: "Rebuild all embeddings (2)" });
+  expect(rebuild().disabled).toBe(true);
+
+  const completed = { ...job, status: "completed", processed: 2, updatedAt: 2, finishedAt: 2 };
+  routes["GET jobs"] = () => ({ jobs: state === "completed" ? [completed] : [] });
+  setConnected(true);
+  await waitFor(() => expect(rebuild().disabled).toBe(false));
+  expect(screen.queryByRole("button", { name: "Cancel" })).toBeNull();
+  expect(document.querySelector(".mem-progress-fill")).toBeNull();
+});
+
+it("keeps replacement rebuild progress and cancels it by ID after a late cancellation", async () => {
+  const { routes, writes, socket } = mountPanel();
+  routes["POST embedder/rebuild"] = () => ({ job });
+  const replacement = { ...job, id: "job-2", startedAt: 2, updatedAt: 2, processed: 1 };
+  routes["POST jobs/job-2/cancel"] = () => ({ job: { ...replacement, status: "cancelled" } });
+  click(/Settings/);
+  await screen.findByText("Loaded in worker");
+  click("Rebuild all embeddings (2)");
+  await screen.findByText("Rebuilding 0 / 2");
+  expect(writes).toHaveBeenCalledWith("POST", "/api/memory/embedder/rebuild", {
+    mode: "rebuild",
+    expectedMode: settings.embedderMode,
+    expectedModelId: embedder.activeModelId,
+  });
+  const progress = () => document.querySelector<HTMLElement>(".mem-progress-fill")?.style.width;
+  expect(progress()).toBe("0%");
+  act(() =>
+    socket.receive({
+      type: "memory_event",
+      event: { kind: "job_progress", job: replacement },
+    } satisfies ServerWsMessage),
+  );
+  await screen.findByText("Rebuilding 1 / 2");
+  expect(progress()).toBe("50%");
+  act(() =>
+    socket.receive({
+      type: "memory_event",
+      event: {
+        kind: "job_progress",
+        job: { ...job, status: "cancelled", updatedAt: 3, finishedAt: 3 },
+      },
+    } satisfies ServerWsMessage),
+  );
+  expect(progress()).toBe("50%");
+  click("Cancel");
+  expect(writes).toHaveBeenLastCalledWith("POST", "/api/memory/jobs/job-2/cancel", undefined);
+});
+
+it("keeps a completed rebuild finished when its running start response arrives late", async () => {
+  const { routes, socket } = mountPanel();
+  const running = { ...job, id: "job-2" };
+  const start = Promise.withResolvers<{ job: MemoryJobSummary }>();
+  routes["POST embedder/rebuild"] = () => start.promise;
+  click(/Settings/);
+  const rebuild = await screen.findByRole<HTMLButtonElement>("button", {
+    name: "Rebuild all embeddings (2)",
+  });
+  fireEvent.click(rebuild);
+  expect(rebuild.disabled).toBe(true);
+  act(() =>
+    socket.receive({
+      type: "memory_event",
+      event: {
+        kind: "job_progress",
+        job: { ...running, status: "completed", processed: 2, updatedAt: 2, finishedAt: 2 },
+      },
+    } satisfies ServerWsMessage),
+  );
+  await act(async () => {
+    start.resolve({ job: running });
+    await Promise.resolve();
+  });
+  expect(rebuild.disabled).toBe(false);
+  expect(screen.queryByRole("button", { name: "Cancel" })).toBeNull();
+});
+
+function inlineDetail() {
+  return within(document.querySelector<HTMLElement>(".mem-card-inline-detail")!);
+}
+
+async function openBeforeCorrection() {
+  const { cards, socket, writes, routes } = mountPanel();
+  Object.assign(cards[0], { version: 1, protected: false, content: "Old review policy." });
+  fireEvent.click(await screen.findByRole("button", { name: /Review style/ }));
+  const pane = inlineDetail();
+  await pane.findByText("Old review policy.");
+  const correct = () => {
+    Object.assign(cards[0], rule);
+    act(() =>
+      socket.receive({
+        type: "memory_event",
+        event: { kind: "cards_changed", reason: "patch" },
+      } satisfies ServerWsMessage),
+    );
+  };
+  return { pane, correct, writes, routes };
+}
+
+it("refreshes idle detail and the expanded preview before a Core-only save", async () => {
+  const { pane, correct, writes } = await openBeforeCorrection();
+  fireEvent.click(pane.getByRole("button", { name: /Model prompt preview/ }));
+  correct();
+  await pane.findByText(rule.content);
+  expect(pane.getByText(`[behavior] ${rule.content}`)).toBeTruthy();
+  expect(pane.getByText("Protected")).toBeTruthy();
+  fireEvent.click(pane.getByText("Edit"));
+  fireEvent.click(pane.getByLabelText(/^Always-on Core/));
+  fireEvent.click(pane.getByText("Save"));
+  await pane.findByText("Core");
+  expect(writes.mock.calls).toEqual([
+    ["PATCH", "/api/memory/cards/rule-1", { alwaysOnCore: true, expectedVersion: 2 }],
+  ]);
+});
+
+it("preserves a draft through an external correction and a 409 until Reload latest", async () => {
+  const { pane, correct, writes, routes } = await openBeforeCorrection();
+  routes["PATCH cards/rule-1"] = () =>
+    Response.json({ error: "Card version conflict" }, { status: 409 });
+  fireEvent.click(pane.getByText("Edit"));
+  const draft = "  My draft  ";
+  fireEvent.change(pane.getByLabelText("Memory content"), { target: { value: draft } });
+  correct();
+  await pane.findByText(/This card was updated elsewhere/);
+  expect(pane.getByText("Reload latest")).toBeTruthy();
+  expect(pane.getByLabelText<HTMLTextAreaElement>("Memory content").value).toBe(draft);
+  fireEvent.click(pane.getByText("Save"));
+  await pane.findByText("Card version conflict");
+  expect(writes.mock.lastCall?.[2]).toEqual({ content: draft.trim(), expectedVersion: 1 });
+  expect(pane.getByLabelText<HTMLTextAreaElement>("Memory content").value).toBe(draft);
+  fireEvent.click(pane.getByText("Reload latest"));
+  await pane.findByText(rule.content);
+  expect(pane.queryByText("Reload latest")).toBeNull();
+  expect(pane.queryByLabelText("Memory content")).toBeNull();
+});
+
+it("skips unchanged edits and versions archive requests", async () => {
+  const { pane, writes } = await openBeforeCorrection();
+  fireEvent.click(pane.getByText("Edit"));
+  fireEvent.click(pane.getByText("Save"));
+  expect(writes).not.toHaveBeenCalled();
+  fireEvent.click(pane.getByText("Archive"));
+  await pane.findByText("Restore");
+  expect(writes.mock.lastCall?.[2]).toEqual({ status: "archived", expectedVersion: 1 });
+});
+
+it("returns to the previous page when quick archive empties the last page", async () => {
+  const { routes, cards } = mountPanel();
+  const firstPage = Array.from({ length: 40 }, (_, index) => ({
+    ...fact,
+    id: `note-${index}`,
+    title: `Note ${index}`,
+  }));
+  routes["GET cards"] = (query) => {
+    const offset = Number(query.get("offset"));
+    const list = [...firstPage, cards[0]].filter((card) => card.status === query.get("status"));
+    return { cards: list.slice(offset, offset + Number(query.get("limit"))), total: list.length };
+  };
+  fireEvent.click(await screen.findByRole("button", { name: "Next" }));
+  fireEvent.click(await screen.findByTitle(`Archive ${rule.title}`));
+  await screen.findByText("Note 0");
+  expect(screen.getByText("Note 39")).toBeTruthy();
+  expect(screen.queryByText(rule.title)).toBeNull();
+});
+
+it("shows a quick archive conflict on the affected card and reloads without retrying the write", async () => {
+  const { routes, writes, cards } = mountPanel();
+  routes["PATCH cards/rule-1"] = () =>
+    Response.json({ error: "Card version conflict" }, { status: 409 });
+  const archive = await screen.findByTitle(`Archive ${rule.title}`);
+  fireEvent.click(archive);
+  const row = within(archive.closest<HTMLElement>(".mem-card-wrap")!);
+  expect((await row.findByRole("alert")).textContent).toContain("Card version conflict");
+  Object.assign(cards[0], { title: "Updated review style", version: rule.version + 1 });
+  fireEvent.click(row.getByRole("button", { name: "Reload list" }));
+  await row.findByText("Updated review style");
+  expect(row.queryByRole("alert")).toBeNull();
+  expect(writes.mock.calls).toEqual([
+    ["PATCH", "/api/memory/cards/rule-1", { status: "archived", expectedVersion: rule.version }],
+  ]);
+});
+
+it.each([false, true])("edits an unprotected card with explicit opt-out: %s", async (optOut) => {
+  const { writes } = mountPanel();
+  fireEvent.click(await screen.findByRole("button", { name: /Host OS/ }));
+  const pane = inlineDetail();
+  fireEvent.click(await pane.findByText("Edit"));
+  const box = pane.getByLabelText<HTMLInputElement>(/^Protected/);
+  expect(box.checked).toBe(false);
+  fireEvent.change(pane.getByLabelText("Memory content"), { target: { value: "Linux host" } });
+  expect(box.checked).toBe(true);
+  if (optOut) fireEvent.click(box);
+  fireEvent.click(pane.getByText("Save"));
+  await pane.findByText("Linux host");
+  const patch = writes.mock.lastCall?.[2];
+  expect(patch).toMatchObject({ expectedVersion: fact.version, content: "Linux host" });
+  expect(patch).not.toHaveProperty("alwaysOnCore");
+  if (optOut) expect(patch).toHaveProperty("protected", false);
+  else expect(patch).not.toHaveProperty("protected");
+});
+
+it("discards content and checkbox drafts on Cancel", async () => {
+  mountPanel();
+  fireEvent.click(await screen.findByRole("button", { name: /Host OS/ }));
+  const pane = inlineDetail();
+  fireEvent.click(await pane.findByText("Edit"));
+  fireEvent.change(pane.getByLabelText("Memory content"), { target: { value: "discard me" } });
+  fireEvent.click(pane.getByLabelText(/^Protected/));
+  fireEvent.click(pane.getByText("Cancel"));
+  fireEvent.click(pane.getByText("Edit"));
+  expect(pane.getByDisplayValue(fact.content)).toBeTruthy();
+  expect(pane.getByLabelText<HTMLInputElement>(/^Protected/).checked).toBe(false);
+  expect(pane.getByRole("option", { name: "Environment & Infra", selected: true })).toBeTruthy();
+  expect(pane.getByLabelText(/^Always-on Core/)).toBeTruthy();
+});
+
+it.each([false, true])("ignores a late first card GET (after save: %s)", async (afterSave) => {
+  const { routes, writes } = mountPanel();
+  const pending = Promise.withResolvers<void>();
+  const getRule = routes["GET cards/rule-1"];
+  routes["GET cards/rule-1"] = (query, body) => pending.promise.then(() => getRule(query, body));
+  fireEvent.click(await screen.findByRole("button", { name: /Review style/ }));
+  click(/Host OS/);
+  const pane = inlineDetail();
+  await pane.findByText(fact.content);
+  const release = async () =>
+    act(async () => {
+      pending.resolve();
+      await pending.promise;
+    });
+  if (!afterSave) await release();
+  fireEvent.click(pane.getByText("Edit"));
+  fireEvent.change(pane.getByLabelText("Memory content"), { target: { value: "New host" } });
+  fireEvent.click(pane.getByText("Save"));
+  expect(writes.mock.lastCall?.[1]).toBe("/api/memory/cards/fact-2");
+  await pane.findByText("New host");
+  if (afterSave) await release();
+  expect(pane.getByText("New host")).toBeTruthy();
+});
+
+it("keeps a filtered-out lineage peer readable and dismissible inline", async () => {
+  mountPanel();
+  await screen.findByText(fact.title);
+  change("Filter memory cards", "behavior");
+  await waitFor(() => expect(screen.queryByText(fact.title)).toBeNull());
+  click(/Review style/);
+  fireEvent.click(await inlineDetail().findByText(fact.id));
+  const detached = await screen.findByText("Viewing linked card");
+  const pane = within(detached.closest<HTMLElement>(".mem-cards-list .mem-card-detached-detail")!);
+  expect(await pane.findByText(fact.content)).toBeTruthy();
+  fireEvent.click(pane.getByText("Close"));
+  expect(document.querySelector(".mem-card-detached-detail")).toBeNull();
+});
+
+it("invalidates previews on payload and option changes, including a pending dry run", async () => {
+  const { routes, writes } = mountPanel();
+  routes["POST import/dry-run"] = () => preview;
+  click("Import");
+  change("Paste payload", "Alpha");
+  for (const edit of [
+    () => change("Paste payload", "Delta"),
+    () => change("Format", "markdown"),
+    () => change("Default track", "fact"),
+    () => click("Core Rule"),
+    () => fireEvent.click(screen.getByLabelText(/Mark imported/)),
+  ]) {
+    click("Dry-run preview");
+    await screen.findByText("New cards");
+    edit();
+    expect(screen.queryByText("New cards")).toBeNull();
+  }
+  const pending = Promise.withResolvers<ImportDryRunResponse>();
+  routes["POST import/dry-run"] = () => pending.promise;
+  click("Dry-run preview");
+  expect(writes.mock.lastCall?.[2]).toMatchObject({
+    content: "Delta",
+    options: { includeCategories: ["core_rule"], alwaysOnCore: true },
+  });
+  change("Paste payload", "Beta");
+  await act(async () => {
+    pending.resolve(preview);
+    await pending.promise;
+  });
+  expect(screen.queryByText("New cards")).toBeNull();
+});
+
+it("distinguishes updates, unchanged records and protected skips in the import preview", async () => {
+  const { routes } = mountPanel();
+  routes["POST import/dry-run"] = (): ImportDryRunResponse => ({
+    ...preview,
+    validRows: 4,
+    totalRows: 4,
+    newCount: 1,
+    existingDuplicateCount: 3,
+    updateCount: 1,
+    protectedSkipCount: 1,
+    sample: (["create", "update", "unchanged", "protected_skip"] as const).map((action, i) => ({
+      ...rule,
+      importRecordKey: String(i),
+      action,
+      contentPreview: rule.content,
+      missingSourceSentAt: false,
+    })),
+  });
+  click("Import");
+  change("Paste payload", "Alpha");
+  click("Dry-run preview");
+  await screen.findByText("New cards");
+  expect(screen.queryByText("Duplicates")).toBeNull();
+  expectMetric("Will update", "1");
+  expect(screen.getByText("1 protected skipped · 1 unchanged")).toBeTruthy();
+  for (const label of ["New", "Update", "Unchanged", "Protected skip"])
+    expect(screen.getByText(label)).toBeTruthy();
+});
+
+it("keeps remote indexing explicit and shows the target and library scope", async () => {
+  const { routes, writes } = mountPanel(undefined, [], {
+    ...settings,
+    embedderMode: "openai-compatible",
+  });
+  routes["POST import/commit"] = () => ({
+    ...preview,
+    created: 2,
+    updated: 0,
+    protectedSkipped: 0,
+    unchanged: 1,
+  });
+  await screen.findByText(rule.title);
+  click("Import");
+  expect(screen.getByText(/Imports stay local.*Settings → Vector Index/)).toBeTruthy();
+  change("Paste payload", "Alpha");
+  click("Import cards");
+  await screen.findByText("Import Complete");
+  expect(writes.mock.lastCall?.[2]).toEqual({
+    content: "Alpha",
+    options: { format: "auto", defaultTrack: "behavior" },
+  });
+  click("Settings");
+  expect(
+    screen.getByText("Target: Remote endpoint (remote-e5 · https://example.com/v1)"),
+  ).toBeTruthy();
+  expect(screen.getByText("Backfill missing (0)")).toBeTruthy();
+  expect(screen.getByText("Rebuild all embeddings (2)")).toBeTruthy();
+});
+
+it("refreshes totals only on settlement and drops stale usage and context immediately on Clear", async () => {
+  const context = { tokens: 512, window: 1024 };
+  const idle = { ...lead, context, busy: false, state: "idle" as const };
+  const snapshot = (total: number) => ({
+    ...summary,
+    agents: [
+      {
+        ...summary.agents[0],
+        liveContext: context,
+        conversation: { ...summary.agents[0].conversation!, total },
+      },
+    ],
+  });
+  const { routes, setAgent } = mountPanel([idle], [], settings, snapshot(550));
+  await screen.findByText("550 total");
+  const getSummary = vi.fn(() => snapshot(1100));
+  routes["GET session-summary"] = getSummary;
+  setAgent({ ...idle, busy: true });
+  setAgent({ ...idle, busy: true, context: { ...context, tokens: 600 } });
+  expect(getSummary).not.toHaveBeenCalled();
+  setAgent(idle);
+  expect(getSummary).toHaveBeenCalledTimes(1);
+  await screen.findByText("1.1k total");
+  expect(screen.getByText("512 / 1.0k (50%)")).toBeTruthy();
+  const pending = Promise.withResolvers<void>();
+  const clear = vi.fn(() =>
+    pending.promise.then(() => ({
+      ...summary,
+      agents: [
+        {
+          ...summary.agents[0],
+          liveContext: context,
+          conversation: null,
+          accountingStatus: "missing",
+        },
+      ],
+    })),
+  );
+  routes["GET session-summary"] = clear;
+  setAgent({ ...idle, context: undefined });
+  expect(screen.queryByText(/512 \/|^550 total$|^1\.1k total$/)).toBeNull();
+  expect(clear).toHaveBeenCalledTimes(1);
+  pending.resolve();
+  fireEvent.click(screen.getByTitle("Expand session tokens"));
+  await screen.findByText(/No ledger entries/);
+  expect(screen.queryByText(/512 \//)).toBeNull();
+});
+
+it("clears an unsaved draft API key when a cross-client refresh switches remote endpoints", async () => {
+  const endpointA: MemorySettings = {
+    ...settings,
+    embedderMode: "openai-compatible",
+    openaiCompatible: {
+      ...settings.openaiCompatible,
+      baseUrl: "https://endpoint-a.example/v1",
+      model: "model-a",
+    },
+  };
+  const endpointB: MemorySettings = {
+    ...endpointA,
+    openaiCompatible: {
+      ...endpointA.openaiCompatible,
+      baseUrl: "https://endpoint-b.example/v1",
+      model: "model-b",
+    },
+  };
+  const { routes, writes, socket } = mountPanel(undefined, [], endpointA);
+  click("Settings");
+  await screen.findByDisplayValue("https://endpoint-a.example/v1");
+  change(/^API key/, "endpoint-a-secret");
+  expect(screen.getByLabelText<HTMLInputElement>(/^API key/).value).toBe("endpoint-a-secret");
+
+  const statusB: EmbedderRuntimeStatus = {
+    ...embedder,
+    mode: "openai-compatible",
+    activeModelId: "openai:model-b",
+  };
+  routes["GET settings"] = () => ({ settings: endpointB, embedder: statusB });
+  routes["PATCH settings"] = () => ({ settings: endpointB, embedder: statusB });
+  act(() =>
+    socket.receive({
+      type: "memory_event",
+      event: { kind: "embedder_status", status: statusB },
+    } satisfies ServerWsMessage),
+  );
+  await screen.findByDisplayValue("https://endpoint-b.example/v1");
+  expect(screen.getByLabelText<HTMLInputElement>(/^API key/).value).toBe("");
+  change("Character budget", "2600");
+  click("Save settings");
+  await screen.findByText("Settings saved.");
+  expect(writes.mock.lastCall?.[2]).not.toHaveProperty("openaiCompatible.apiKey");
+});
+
+it("refetches authoritative settings instead of letting a late save overwrite a newer live target", async () => {
+  const { routes, socket } = mountPanel();
+  click("Settings");
+  await screen.findByDisplayValue("local-e5");
+
+  const saveDeferred = Promise.withResolvers<{
+    settings: MemorySettings;
+    embedder: EmbedderRuntimeStatus;
+  }>();
+  routes["PATCH settings"] = () => saveDeferred.promise;
+
+  const remoteSettings: MemorySettings = {
+    ...settings,
+    embedderMode: "openai-compatible",
+    openaiCompatible: {
+      ...settings.openaiCompatible,
+      baseUrl: "https://remote-winner.example/v1",
+      model: "remote-winner",
+    },
+  };
+  const remoteStatus: EmbedderRuntimeStatus = {
+    ...embedder,
+    mode: "openai-compatible",
+    activeModelId: "openai:remote-winner",
+  };
+  const staleSaveSettings: MemorySettings = {
+    ...settings,
+    localOnnx: { ...settings.localOnnx, modelId: "local-stale" },
+  };
+  const staleSaveStatus: EmbedderRuntimeStatus = {
+    ...embedder,
+    mode: "local-onnx",
+    activeModelId: "local-stale",
+  };
+
+  change("Multilingual ONNX model", "local-stale");
+  click("Save settings");
+
+  // Another client switches to remote-winner while our PATCH is still in flight.
+  routes["GET settings"] = () => ({ settings: remoteSettings, embedder: remoteStatus });
+  act(() =>
+    socket.receive({
+      type: "memory_event",
+      event: { kind: "embedder_status", status: remoteStatus },
+    } satisfies ServerWsMessage),
+  );
+  await screen.findByText(
+    "Target: Remote endpoint (remote-winner · https://remote-winner.example/v1)",
+  );
+
+  // Now our stale local-stale PATCH resolves late; it must NOT overwrite remote-winner!
+  await act(async () => {
+    saveDeferred.resolve({ settings: staleSaveSettings, embedder: staleSaveStatus });
+    await saveDeferred.promise;
+  });
+  await screen.findByText(
+    "Target: Remote endpoint (remote-winner · https://remote-winner.example/v1)",
+  );
+  expect(screen.queryByText(/Target: Local ONNX/)).toBeNull();
+});
+
+it("refreshes stale detail when cancelling or saving an unchanged edit after an external update", async () => {
+  const { routes, socket } = mountPanel();
+  fireEvent.click(await screen.findByRole("button", { name: /Review style/ }));
+  const pane = inlineDetail();
+  await pane.findByText("On pull requests");
+  fireEvent.click(pane.getByRole("button", { name: "Edit" }));
+
+  // External client updates rule-1 to v3 while edit is open.
+  const updatedRule: MemoryCardDetail = {
+    ...rule,
+    version: 3,
+    content: "Updated externally to v3.",
+    promptPreview: "[behavior] Updated externally to v3.",
+    lineage: [],
+  };
+  routes["GET cards/rule-1"] = () => updatedRule;
+  act(() =>
+    socket.receive({
+      type: "memory_event",
+      event: { kind: "cards_changed", reason: "patch" },
+    } satisfies ServerWsMessage),
+  );
+  await pane.findByText(/updated elsewhere/i);
+
+  // Cancel must refresh detail to v3 instead of silently dropping the stale notice over v2.
+  fireEvent.click(pane.getByRole("button", { name: "Cancel" }));
+  await pane.findByText("Updated externally to v3.");
+  expect(pane.getByText("Version 3")).toBeTruthy();
+
+  // Also verify saving an unchanged draft after another external update refreshes to v4.
+  fireEvent.click(pane.getByRole("button", { name: "Edit" }));
+  const v4Rule: MemoryCardDetail = {
+    ...updatedRule,
+    version: 4,
+    content: "Updated externally to v4.",
+    promptPreview: "[behavior] Updated externally to v4.",
+  };
+  routes["GET cards/rule-1"] = () => v4Rule;
+  act(() =>
+    socket.receive({
+      type: "memory_event",
+      event: { kind: "cards_changed", reason: "patch" },
+    } satisfies ServerWsMessage),
+  );
+  await pane.findByText(/updated elsewhere/i);
+  fireEvent.click(pane.getByRole("button", { name: "Save" }));
+  await pane.findByText("Updated externally to v4.");
+  expect(pane.getByText("Version 4")).toBeTruthy();
+});

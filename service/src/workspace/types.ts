@@ -166,6 +166,8 @@ export interface Message extends Omit<WireMessage, "events" | "localCommand"> {
   asideQuote?: { fromAgent: string; content: string };
   // Queued-message bookkeeping: the fully built prompt to dispatch (kept on the message so queues survive restarts).
   queuedEnvelope?: PromptEnvelope;
+  // Capture original prose before queue persistence. Only confirmed delivery can submit it.
+  pendingSubmission?: Pick<UserSubmission, "text" | "timeZone" | "projectId">;
   dispatchAttempt?: DispatchAttempt;
   assignment?: Assignment;
   // Captured at confirmed delivery, before queuedFor is cleared. Admission
@@ -202,8 +204,9 @@ export interface RetiredAgentSession {
 
 export interface AgentState extends AgentInfo {
   session: SessionState;
-  /** Total successful clear operations, independent of the retired history cap. */
   codexHandoff?: true;
+  memoryBlockedIds?: string[];
+  /** Total successful clear operations, independent of the retired history cap. */
   clearCount?: number;
   /** Materialized retired sessions, newest first, capped at MAX_RETIRED_SESSIONS. */
   retiredSessions?: RetiredAgentSession[];
@@ -377,6 +380,7 @@ export interface AgentEntry {
   info: AgentInfo;
   session: HostSessionHandle;
   codexHandoff?: true;
+  memoryBlockedIds?: string[];
   clearCount: number;
   retiredSessions: RetiredAgentSession[];
   handler: (event: StreamEvent, meta?: SessionEventMeta) => void;
@@ -417,7 +421,17 @@ export interface ManualInputAdmission {
   committed(): void;
 }
 
+export interface UserSubmission {
+  workspaceId: string;
+  projectId?: string;
+  messageId: string;
+  timestamp: number;
+  timeZone: string;
+  text: string;
+}
+
 export interface DispatchCallbacks {
+  onUserSubmission?: (submission: UserSubmission) => void;
   geminiPools?: Pick<
     GeminiPoolRouter,
     "select" | "exhausted" | "unavailable" | "activated" | "catalogKnown"

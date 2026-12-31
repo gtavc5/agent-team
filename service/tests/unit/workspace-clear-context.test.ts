@@ -1,9 +1,8 @@
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { describe, expect, it, onTestFinished, vi } from "vitest";
+import { describe, expect, it, onTestFinished } from "vitest";
 import { inspectSessionFileEvidence } from "../../src/session/session-evidence";
 import { yaatLayout } from "../../src/storage/layout";
-import { readSessionContext, readSessionContextItem } from "../../src/usage/session-context";
 import { readWorkspaceMetadata, saveIndex, saveWorkspace } from "../../src/workspace/state";
 import { Workspace } from "../../src/workspace/workspace";
 import type { AgentState } from "../../src/workspace/types";
@@ -97,23 +96,13 @@ describe("Workspace clear context epochs", () => {
         },
       ],
     });
-    vi.stubEnv("CODEX_HOME", base);
-    onTestFinished(() => {
-      vi.unstubAllEnvs();
-    });
-    mkdirSync(dirname(join(base, rel)), { recursive: true });
-    const rollout = readFileSync(
-      join(__dirname, "../snap/codex/session-lifecycle.rollout.jsonl"),
-      "utf8",
-    ).replaceAll("00000000-0000-4000-8000-000000000001", PI_SID);
-    writeFileSync(join(base, rel), rollout);
     const saved = ws.getState();
     saveWorkspace(base, { ...saved, messages: undefined });
     saveIndex(base, [ws.id]);
-    const query = { workspaceId: ws.id, itemId: "system:base" };
-    expect(readSessionContextItem(base, query)).toBeNull();
-    const epochId = saved.agents[0].retiredSessions![0].id;
-    expect(readSessionContextItem(base, { ...query, epochId })?.content.length).toBeGreaterThan(0);
+    const persisted = [...readWorkspaceMetadata(base)][0];
+    expect(persisted.agents[0].retiredSessions).toMatchObject([
+      { backend: "codex", sessionId: PI_SID, codexRollout: rel, model: "gpt-6" },
+    ]);
   });
   it("freezes bindings and prompt occupancy before reset, filters double clears, and round-trips workspace.json", async () => {
     const base = testDirectory("workspace-clear-epoch-");
@@ -239,22 +228,12 @@ describe("Workspace clear context epochs", () => {
     expect(epoch).toMatchObject({ model: logicalModel, physicalModel });
     saveWorkspace(base, { ...ws.getState(), messages: undefined });
     saveIndex(base, [ws.id]);
-
-    expect(
-      readSessionContext(base, {
-        workspaceId: ws.id,
-        epochId: epoch.id,
-        limit: 60,
-        browserOnly: false,
-      }),
-    ).toMatchObject({ status: "ok", sourceKind: "pi", model: logicalModel });
-    expect(
-      readSessionContextItem(base, {
-        workspaceId: ws.id,
-        epochId: epoch.id,
-        itemId: "entry:u1",
-      }),
-    ).toMatchObject({ source: "pi-session", content: "ultra question" });
+    const persisted = [...readWorkspaceMetadata(base)][0];
+    expect(persisted.agents[0].retiredSessions![0]).toMatchObject({
+      model: logicalModel,
+      physicalModel,
+      sessionFile: file,
+    });
   });
 
   it("treats a frozen ACP binding as materialized without a Pi session file", () => {

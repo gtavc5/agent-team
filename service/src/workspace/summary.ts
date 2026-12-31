@@ -165,6 +165,7 @@ export function wireMessage(m: Message, opts?: WireMessageOptions): Message {
     m.workerInput === undefined &&
     m.assignment === undefined &&
     m.reportBatch === undefined &&
+    m.pendingSubmission === undefined &&
     m.queuedEnvelope === undefined &&
     m.dispatchAttempt === undefined &&
     m.asideQuote === undefined
@@ -179,6 +180,7 @@ function wireFields(m: Message, opts?: WireMessageOptions): Message {
     workerInput: _workerInput,
     assignment: _assignment,
     reportBatch: _reportBatch,
+    pendingSubmission: _submission,
     queuedEnvelope: _queued,
     dispatchAttempt: _attempt,
     asideQuote: _asideQuote,

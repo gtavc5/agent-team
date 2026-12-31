@@ -31,7 +31,7 @@ const models = {
 type Vendor = keyof typeof models;
 
 const CORE_VOCABULARY =
-  "YAAT, Pi, Lead, Worker, Aside, Agent, Oracle, YKIKO, Claude, Opus, Sonnet, Codex, Gemini, Gemini 3.5 Flash, Gemini 3.8 Flash, DeepSeek, Qwen, Kimi, Alma, Swarm, Helium, Carbon, Neon, Astra, WebShell, Tailscale, issue, PR, branch, commit, rebase, merge, worktree, preview, reload, popover, draft, Appearance, BoardPage, SelectionBar, SessionContext, Box";
+  "YAAT, Pi, Lead, Worker, Aside, Agent, Oracle, YKIKO, Claude, Opus, Sonnet, Codex, Gemini, Gemini 3.5 Flash, Gemini 3.8 Flash, DeepSeek, Qwen, Kimi, Alma, Swarm, Helium, Carbon, Neon, Astra, WebShell, Tailscale, issue, PR, branch, commit, rebase, merge, worktree, preview, reload, popover, draft, Appearance, BoardPage, SelectionBar, MemoryPanel, Box";
 
 const TERM_NOISE =
   /^(?:[0-9a-f]{7,}|(?:ws|msg)-\d+-\w+|.*-[0-9a-f]{4}-.*|snapshot-.*|.*\.(?:json|log)|[kmg]i?b|ms|px)$/i;

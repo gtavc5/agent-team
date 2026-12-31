@@ -12,6 +12,10 @@ import type { Project } from "./store";
 
 // What the manager needs from the server that owns the workspaces.
 export interface ProjectHost {
+  memoryFor?(
+    workspace: Workspace,
+    agentId: string,
+  ): Pick<import("../session/panel-tools").PanelToolset, "tools" | "memory"> | undefined;
   indexedWorkspaces?(): Iterable<import("../workspace/types").WorkspaceState>;
   dispatchAllowed?(): boolean;
   agentScheduleEnabled?(): boolean;

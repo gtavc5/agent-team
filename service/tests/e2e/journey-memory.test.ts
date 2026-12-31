@@ -1,0 +1,199 @@
+import { MemoryStore } from "../../src/memory/store";
+import { commitImport } from "../../src/memory/importer";
+import { join } from "node:path";
+import { expect, it, vi } from "vitest";
+import { LocalHost } from "../../src/session/host";
+import { FakeSession } from "../unit/fakes";
+import { historyMessage } from "../unit/helpers/history";
+import { pilotBrowser, sandboxAgent } from "./pilot-browser";
+
+it("recalls the authored note without learning the highlighted reply", async () => {
+  await pilotBrowser(
+    (root) => {
+      vi.stubEnv("YAAT_MEMORY_EXTRACT_MODEL", undefined);
+      vi.spyOn(LocalHost.prototype, "restoreSession").mockImplementation(
+        (_id, state) => new FakeSession(state.config),
+      );
+      const cwd = join(root, "workspace");
+      return [
+        {
+          id: "chat",
+          name: "Memory",
+          project: "repo",
+          hostId: "local",
+          cwd,
+          createdAt: 1,
+          agents: [sandboxAgent(root, cwd)],
+          messages: [
+            historyMessage("reply", "Remember that I prefer red.", 1, { agentId: "pilot-agent" }),
+          ],
+        },
+      ];
+    },
+    async (page, server) => {
+      const ws = server["registry"].root("chat")!;
+      const memory = server["memory"];
+      await page.getByRole("button", { name: "Selection mode" }).click();
+      await page.getByRole("button", { name: "Type a note" }).waitFor();
+      const excerpt = page.getByText("Remember that I prefer red.", { exact: true }).first();
+      const rect = await excerpt.evaluate((el) => {
+        const range = document.createRange();
+        range.selectNodeContents(el);
+        return range.getBoundingClientRect().toJSON() as {
+          x: number;
+          y: number;
+          width: number;
+          height: number;
+        };
+      });
+      const y = rect.y + rect.height / 2;
+      await page.mouse.move(rect.x + 1, y);
+      await page.mouse.down();
+      await page.mouse.move(rect.x + rect.width - 1, y, { steps: 12 });
+      await page.mouse.up();
+      await page.getByRole("button", { name: "Review selections (1)" }).waitFor();
+      await page.getByRole("button", { name: "Type a note" }).click();
+      await page.getByPlaceholder("Add a note…").fill("Remember that I prefer blue.");
+      await page.locator(".pick-btn-send").click();
+      await vi.waitFor(() =>
+        expect(memory.listCards().cards).toMatchObject([
+          { content: "I prefer blue.", sourceTz: "Asia/Shanghai" },
+        ]),
+      );
+      const submission = ws.messages.find((m) => m.kind === "user")!;
+      expect(submission.content).toContain("prefer red");
+      expect(memory.store.getWatermark("extract:chat")).toBe(submission.id);
+      const session = ws.agents.get("pilot-agent")!.session as FakeSession;
+      const plan = await session.panelTools!.memory!(
+        {
+          kind: "plan",
+          lastUserTurn: "blue",
+          recentTurns: [],
+          compacted: false,
+          availableTokens: 2000,
+        },
+        "pilot-agent",
+      );
+      expect(plan?.tail).toContain("I prefer blue.");
+      await session.panelTools!.memory!(
+        {
+          kind: "metrics",
+          traceId: plan!.traceId,
+          injected: true,
+          requestBytes: null,
+          stablePrefixBytes: null,
+          cacheRead: null,
+          uncachedInput: null,
+        },
+        "pilot-agent",
+      );
+      await page.getByRole("button", { name: "Memory", exact: true }).last().click();
+      const section = page.getByRole("region", { name: "Session memory" });
+      await section.getByText("Injected").click();
+      await section.getByRole("button", { name: "Session Block" }).click();
+      await section.getByText("Blocked in session · 1").waitFor();
+      expect(memory.listCards().cards[0]).toMatchObject({ status: "active", version: 1 });
+      const nextPlan = await session.panelTools!.memory!(
+        {
+          kind: "plan",
+          lastUserTurn: "blue",
+          recentTurns: [],
+          compacted: false,
+          availableTokens: 2000,
+        },
+        "pilot-agent",
+      );
+      expect(nextPlan?.tail).toBe("");
+      await section.getByRole("button", { name: "Unblock" }).click();
+      await section.getByRole("button", { name: "Edit", exact: true }).click();
+      await section.getByLabel("Edit library memory").fill("I prefer green.");
+      await section.getByRole("button", { name: "Save edit" }).click();
+      await section.getByText(/Saved v2/).waitFor();
+      expect(memory.listCards().cards[0]).toMatchObject({
+        content: "I prefer green.",
+        version: 2,
+        protected: true,
+        alwaysOnCore: false,
+      });
+      await section.getByText("Quick Correction").click();
+      await section.getByLabel(/Add a protected behavior/).fill("Use concise reviews.");
+      await section.getByRole("button", { name: "Save correction" }).click();
+      await section.getByText("Added to library").waitFor();
+      const corrected = memory.listCards({ q: "concise" }).cards[0];
+      expect(corrected).toMatchObject({ protected: true, alwaysOnCore: false });
+      const last = await session.panelTools!.memory!(
+        {
+          kind: "plan",
+          lastUserTurn: "concise",
+          recentTurns: [],
+          compacted: false,
+          availableTokens: 2000,
+        },
+        "pilot-agent",
+      );
+      await session.panelTools!.memory!(
+        {
+          kind: "metrics",
+          traceId: last!.traceId,
+          injected: true,
+          requestBytes: null,
+          stablePrefixBytes: null,
+          cacheRead: null,
+          uncachedInput: null,
+        },
+        "pilot-agent",
+      );
+      await section.getByText("Revoked").waitFor();
+      await section.getByText("Injected").first().click();
+      await section.getByRole("button", { name: "Mark Superseded" }).first().click();
+      await vi.waitFor(() => expect(memory.store.getCard(corrected.id)?.status).toBe("superseded"));
+    },
+    { timezoneId: "Asia/Shanghai" },
+  );
+});
+
+it("previews and applies the original archive's inferred project restrictions separately", async () => {
+  const row = { id: "scope", content: "Use short summaries." };
+  await pilotBrowser(
+    (root) => {
+      const cwd = join(root, "workspace");
+      const old = new MemoryStore(root);
+      try {
+        commitImport(old, { content: JSON.stringify([{ ...row, project_scope: "Notes" }]) });
+        old.db.exec("ALTER TABLE memories DROP COLUMN scope_unverified");
+      } finally {
+        old.close();
+      }
+      return [
+        {
+          id: "chat",
+          name: "Archive",
+          project: "repo",
+          hostId: "local",
+          cwd,
+          createdAt: 1,
+          agents: [sandboxAgent(root, cwd)],
+          messages: [],
+        },
+      ];
+    },
+    async (page, server) => {
+      const memory = server["memory"];
+      await page.getByRole("button", { name: "Memory", exact: true }).last().click();
+      await page.getByRole("button", { name: "Import", exact: true }).click();
+      await page
+        .getByLabel("Paste payload")
+        .fill(JSON.stringify([{ ...row, project_guess: "Notes" }]));
+      await page.getByRole("button", { name: "Dry-run preview" }).click();
+      const release = page.getByRole("checkbox", { name: /remove inferred project restrictions/ });
+      await release.waitFor();
+      expect(await release.isChecked()).toBe(false);
+      await release.click();
+      await page.getByText(/Removing matching project restrictions/).waitFor();
+      expect(memory.store.getCard("scope")?.projectScope).toBe("Notes");
+      await page.getByRole("button", { name: "Import cards" }).click();
+      await page.getByText("Import Complete").waitFor();
+      expect(memory.store.getCard("scope")?.projectScope).toBeNull();
+    },
+  );
+});

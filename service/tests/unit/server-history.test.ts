@@ -155,6 +155,148 @@ async function sendQuote({ send, next }: Running, overrides: Partial<MessageQuot
   return (await next("new_message")).message as Message;
 }
 
+it("gates memory on the current Pi provider across same-session switches", async () => {
+  const chat = ws("ws-a", []);
+  const model = "antigravity-acp/gemini-3-pro";
+  const agent = chat.state.agents[0];
+  agent.model = model;
+  Object.assign(agent.session.config, { backend: "pi", model });
+  await using running = await start(seed([chat]));
+  const session = running.session();
+  expect(session.getState().config.backend).toBe("pi");
+  session.setModel("openai-codex/gpt-6-astra", undefined, false);
+  const tool = session.projectTool("memory_search");
+  expect(tool).toBeDefined();
+  expect(await tool.handler({ query: "blue" })).toBe("No matching memories.");
+  session.setModel(model, undefined, false);
+  await expect(tool.handler({ query: "blue" })).rejects.toThrow("unavailable");
+});
+
+it("keeps a block local to the same workspace agent across server restore", async () => {
+  const fixture = seed([ws("ws-a", []), ws("ws-b", [])]);
+  {
+    await using running = await start(fixture);
+    const memory = running.server["memory"];
+    memory.createCard({
+      id: "core",
+      alwaysOnCore: true,
+      track: "behavior",
+      content: "Keep changes small.",
+    });
+    memory.recall.block("ws-a", "a-1", "core");
+  }
+  await using running = await start(fixture);
+  const memory = running.server["memory"];
+  expect(memory.recall.trace("ws-a", "a-1")).toMatchObject({ blockedIds: ["core"], core: [] });
+  expect(memory.recall.trace("ws-b", "a-1")).toMatchObject({
+    blockedIds: [],
+    core: [{ id: "core", version: 1 }],
+  });
+});
+
+it("keeps cancelled drafts out of extraction and the Pi memory plan", async () => {
+  vi.stubEnv("YAAT_MEMORY_EXTRACT_MODEL", undefined);
+  const chat = ws("ws-a", []);
+  const model = "openai-codex/gpt-6-astra";
+  chat.state.agents[0].model = model;
+  Object.assign(chat.state.agents[0].session.config, { backend: "pi", model });
+  await using running = await start(seed([chat]));
+  const memory = running.server["memory"];
+  const session = running.session();
+  const submit = async (content: string) => {
+    const after = running.frames.length;
+    running.send({
+      type: "send_message",
+      workspaceId: "ws-a",
+      content,
+      authoredStart: 0,
+      sourceTz: "UTC",
+    });
+    const frame = await running.wait(
+      (f) => f.type === "new_message" && (f.message as Message).content === content,
+      after,
+    );
+    return frame.message as Message;
+  };
+  session.isRunning = true;
+  const draft = await submit("Remember that my preferred color is red.");
+  expect(draft.status).toBe("queued");
+  expect(draft).not.toHaveProperty("pendingSubmission");
+  running.send({
+    type: "cancel_queued",
+    workspaceId: "ws-a",
+    messageId: draft.id,
+    requestId: "cancel",
+  });
+  expect(await running.next("cancel_queued_result")).toMatchObject({ cancelled: true });
+  expect.soft(memory.store.getWatermark("extract:ws-a")).toBeNull();
+  session.isRunning = false;
+  const blue = await submit("Remember that my preferred color is blue.");
+  await vi.waitFor(() => expect(memory.store.getWatermark("extract:ws-a")).toBe(blue.id));
+  expect(session.sent).toEqual([blue.content]);
+  expect
+    .soft(memory.listCards().cards.map((c) => c.content))
+    .toEqual(["my preferred color is blue."]);
+  const plan = await session.panelTools!.memory!(
+    {
+      kind: "plan",
+      lastUserTurn: "my preferred color",
+      recentTurns: [],
+      compacted: false,
+      availableTokens: 2048,
+    },
+    "a-1",
+  );
+  expect(plan?.tail).toContain("blue");
+  expect(plan?.tail).not.toContain("red.");
+});
+
+it("extracts only delivered composer prose and advances a per-session cursor on abstention", async () => {
+  vi.stubEnv("YAAT_MEMORY_EXTRACT_MODEL", undefined);
+  await using running = await start(seed([ws("ws-a", [])]));
+  const memory = running.server["memory"];
+  const prefix = "> Remember that I prefer red.\n\n";
+  const submit = async (text: string) => {
+    running.session().isRunning = false;
+    const after = running.frames.length;
+    running.send({
+      type: "send_message",
+      workspaceId: "ws-a",
+      content: prefix + text,
+      authoredStart: prefix.length,
+      sourceTz: "Asia/Shanghai",
+      quote: { messageId, agentId: "a-1", content: "Remember that I prefer blue." },
+    });
+    const frame = await running.wait(
+      (f) =>
+        f.type === "new_message" &&
+        (f.message as Message).kind === "user" &&
+        (f.message as Message).content === prefix + text,
+      after,
+    );
+    const msg = frame.message as Message;
+    await vi.waitFor(() => expect(memory.store.getWatermark("extract:ws-a")).toBe(msg.id));
+    return msg;
+  };
+  const first = await submit("@A 请记住：以后用中文回答");
+  const [card] = memory.listCards().cards;
+  expect(memory.getCardDetail(card.id)).toMatchObject({
+    content: "以后用中文回答",
+    origin: "extracted",
+    protected: false,
+    alwaysOnCore: false,
+    sourceSentAt: new Date(first.timestamp).toISOString(),
+    sourceTz: "Asia/Shanghai",
+    lineage: [{ sourceId: `ws-a/${first.id}` }],
+  });
+  memory.patchCard(card.id, { protected: true });
+  await submit("请记住：以后用中文回答");
+  await submit("> Remember that I prefer green.");
+  await submit("Review this.");
+  expect(memory.listCards().cards).toMatchObject([{ id: card.id, protected: true }]);
+  expect(memory.store.getWatermark("extract:ws-b")).toBeNull();
+});
+
 it("keeps archived cross-session provenance and display author across queued dispatch and reload", async () => {
   const quoted = msg(messageId, sourceReply, 1000);
   const source = ws("ws-b", [quoted], 5);
