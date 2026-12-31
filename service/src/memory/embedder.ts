@@ -45,6 +45,7 @@ function modelIdentity(stored: StoredMemorySettings): string | null {
 export interface MemoryEmbedderOptions {
   /** Override bundled worker path (useful for external YAAT_BUILD_OUT_DIR verification). */
   workerPath?: string;
+  getStoredDimensions?: (modelId: string) => number | null;
   onStatusChange?: (status: EmbedderRuntimeStatus) => void;
 }
 
@@ -65,6 +66,7 @@ function l2Normalize(vec: Float32Array): Float32Array {
 
 export class MemoryEmbedder implements QueryEmbedder {
   private readonly workerFile: string;
+  private readonly getStoredDimensions?: MemoryEmbedderOptions["getStoredDimensions"];
   private readonly onStatusChange?: (status: EmbedderRuntimeStatus) => void;
   private worker: Worker | null = null;
   private workerQueue: Promise<void> | null = null;
@@ -90,6 +92,7 @@ export class MemoryEmbedder implements QueryEmbedder {
     options?: MemoryEmbedderOptions,
   ) {
     this.workerFile = options?.workerPath ?? path.join(__dirname, "memory-embed-worker.js");
+    this.getStoredDimensions = options?.getStoredDimensions;
     this.onStatusChange = options?.onStatusChange;
   }
 
@@ -516,17 +519,21 @@ export class MemoryEmbedder implements QueryEmbedder {
         data.sort((a, b) => Number(a.index) - Number(b.index));
         if (data.some((item, index) => item.index !== index)) throw new Error(failure);
       }
-      const dimensions =
+      const knownDimensions =
         stored.openaiCompatible.dimensions ??
         (this.loadedModelId === activeModelId ? this.loadedDimensions : null) ??
-        data[0].embedding?.length;
+        this.getStoredDimensions?.(activeModelId);
+      const dimensions = knownDimensions ?? data[0].embedding?.length;
       if (!dimensions) throw new Error(failure);
       const vectors = data.map(({ embedding }) => {
-        if (
-          !Array.isArray(embedding) ||
-          embedding.length !== dimensions ||
-          !embedding.every((n) => Number.isFinite(n) && Number.isFinite(Math.fround(n)))
-        )
+        if (!Array.isArray(embedding)) throw new Error(failure);
+        if (embedding.length !== dimensions) {
+          if (knownDimensions && stored.openaiCompatible.dimensions === null)
+            failure =
+              "default embedding width changed; set dimensions explicitly and rebuild the index";
+          throw new Error(failure);
+        }
+        if (!embedding.every((n) => Number.isFinite(n) && Number.isFinite(Math.fround(n))))
           throw new Error(failure);
         const vector = Float32Array.from(embedding);
         if (!vector.some((n) => n !== 0)) throw new Error(failure);

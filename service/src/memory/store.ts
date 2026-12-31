@@ -1143,6 +1143,14 @@ export class MemoryStore {
     }));
   }
 
+  getStoredDimensions(modelId: string): number | null {
+    // Archived cards can be restored with their original vectors.
+    const row = this.db
+      .prepare("SELECT dimensions FROM memory_embeddings WHERE model_id = ? LIMIT 1")
+      .get(modelId);
+    return row ? Number(row.dimensions) : null;
+  }
+
   upsertEmbeddingsBatch(
     rows: ReadonlyArray<{
       memoryId: string;

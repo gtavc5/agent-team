@@ -36,7 +36,7 @@ import { SessionRecall, type RecallOptions } from "./recall";
 import { SleepManager, type SleepSynthesizer } from "./sleep";
 import { MemoryStore, type ListCardsQuery } from "./store";
 
-export type MemoryServiceOptions = MemoryEmbedderOptions &
+export type MemoryServiceOptions = Omit<MemoryEmbedderOptions, "getStoredDimensions"> &
   RecallOptions & {
     config?: AppConfig["memory"];
     sleepSynthesizer?: SleepSynthesizer;
@@ -97,6 +97,7 @@ export class MemoryService {
     this.capture = this.extractor.capture;
     this.embedder = new MemoryEmbedder(baseDir, {
       workerPath: options?.workerPath,
+      getStoredDimensions: (modelId) => this.store.getStoredDimensions(modelId),
       onStatusChange: (status) => {
         options?.onStatusChange?.(status);
         this.emit({ kind: "embedder_status", status });

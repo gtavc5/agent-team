@@ -855,6 +855,48 @@ it("never echoes invalid credentials or overwrites unreadable or malformed setti
   expect(fs.statSync(file).isDirectory()).toBe(true);
 });
 
+it("rejects a changed default embedding width after restart without hiding indexed cards", async () => {
+  const dir = testDirectory("memory-width-restart-");
+  let data = [{ embedding: [1, 0] }];
+  const server = http.createServer((req, res) => {
+    req.resume();
+    res.end(JSON.stringify({ data }));
+  });
+  const port = await listenOnLoopback(server);
+  onTestFinished(() => closeLoopback(server));
+  const initial = new MemoryService(dir);
+  try {
+    await initial.updateSettings({
+      embedderMode: "openai-compatible",
+      openaiCompatible: { baseUrl: `http://127.0.0.1:${port}/v1`, model: "test", dimensions: null },
+    });
+    initial.createCard({ id: "A", track: "fact", content: "A" });
+    initial.startEmbeddingJob("backfill");
+    await initial.waitForActiveEmbedJob();
+    expect(initial.getStats().embeddedForActiveModel).toBe(1);
+  } finally {
+    await initial.close();
+  }
+
+  const svc = new MemoryService(dir);
+  onTestFinished(() => svc.close());
+  svc.createCard({ id: "B", track: "fact", content: "B" });
+  data = [{ embedding: [1] }];
+  const job = svc.startEmbeddingJob("backfill")!;
+  await svc.waitForActiveEmbedJob();
+  const { activeModelId, embeddedForActiveModel, pendingEmbeddings } = svc.getStats();
+  const slab = svc.store.getVectorSlab(activeModelId!);
+  expect({ embeddedForActiveModel, pendingEmbeddings, ids: slab?.ids }).toEqual({
+    embeddedForActiveModel: 1,
+    pendingEmbeddings: 1,
+    ids: ["A"],
+  });
+  const result = svc.getJob(job.id)!;
+  expect(result.status).toBe("failed");
+  expect(result.error).toMatch(/set dimensions/i);
+  expect(slab?.dimensions).toBe(2);
+});
+
 it("preserves coverage across rejected rebuilds and only replaces validated vectors for a new width", async () => {
   const events: MemoryWsEvent[] = [];
   const svc = new MemoryService(testDirectory("memory-width-"), { onEvent: (e) => events.push(e) });
