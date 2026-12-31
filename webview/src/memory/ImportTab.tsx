@@ -1,3 +1,4 @@
+import { ChannelBSection } from "./ChannelBSection";
 import { useRef, useState } from "react";
 import type {
   EmbedderRuntimeStatus,
@@ -8,8 +9,11 @@ import type {
   MemoryJobSummary,
   MemoryTrack,
 } from "../../../shared/memory";
+import { Icon } from "../ui/Icon";
+import "./LibraryTools.css";
 import { cancelMemoryJob, commitMemoryImport, dryRunMemoryImport } from "./api";
 import {
+  Disclosure,
   ErrorBanner,
   Metric,
   PanelButton,
@@ -34,6 +38,7 @@ export interface ImportTabProps {
 
 export function ImportTab({ settings, embedder, activeJob, onCommitted }: ImportTabProps) {
   const fileRef = useRef<HTMLInputElement>(null);
+  const [dragging, setDragging] = useState(false);
   const [content, setContent] = useState("");
   const [fileName, setFileName] = useState<string | null>(null);
   const [format, setFormat] = useState<ImportFormat>("auto");
@@ -80,10 +85,7 @@ export function ImportTab({ settings, embedder, activeJob, onCommitted }: Import
       if (seq !== previewSeqRef.current) return;
       setContent(text);
       setFileName(file.name);
-      if (file.name.endsWith(".jsonl")) setFormat("jsonl");
-      else if (file.name.endsWith(".json")) setFormat("json");
-      else if (file.name.endsWith(".md")) setFormat("markdown");
-      else setFormat("auto");
+      setFormat("auto");
     } catch {
       if (seq === previewSeqRef.current) setError("Could not read selected file.");
     }
@@ -107,12 +109,12 @@ export function ImportTab({ settings, embedder, activeJob, onCommitted }: Import
   };
 
   const runCommit = async () => {
-    if (!content.trim()) return;
+    if (!preview || busy) return;
     const seq = previewSeqRef.current;
     setBusy("commit");
     setError(null);
     try {
-      const res = await commitMemoryImport(buildRequest(preview?.reconcile));
+      const res = await commitMemoryImport(buildRequest(preview.reconcile));
       if (seq === previewSeqRef.current) {
         setPreview(null);
         setCommitted(res);
@@ -133,117 +135,128 @@ export function ImportTab({ settings, embedder, activeJob, onCommitted }: Import
     activeJob.status === "running";
 
   return (
-    <div className="mem-tab-stack">
+    <div className="mem-tab-stack mem-tool">
       <section className="mem-surface">
-        <SectionHeader title="Source" subtitle="JSONL, JSON or Markdown" />
-        <div className="mem-file-row">
-          <input
-            ref={fileRef}
-            type="file"
-            accept=".jsonl,.json,.md,.txt"
-            hidden
-            onChange={(e) => void handleFilePick(e.target.files?.[0])}
-          />
-          <PanelButton onClick={() => fileRef.current?.click()}>Choose file…</PanelButton>
-          {fileName && <span className="mem-muted">{fileName}</span>}
-          {content && (
-            <PanelButton
-              className="btn-quiet"
-              onClick={() => {
-                setContent("");
+        <input
+          ref={fileRef}
+          type="file"
+          accept=".jsonl,.json,.md,.txt"
+          hidden
+          onChange={(e) => {
+            void handleFilePick(e.target.files?.[0]);
+            e.target.value = "";
+          }}
+        />
+        <button
+          type="button"
+          className="mem-drop"
+          aria-label="Choose file…"
+          data-dragging={dragging}
+          onDragOver={(e) => {
+            e.preventDefault();
+            setDragging(true);
+          }}
+          onDragLeave={() => setDragging(false)}
+          onDrop={(e) => {
+            e.preventDefault();
+            setDragging(false);
+            void handleFilePick(e.dataTransfer.files[0]);
+          }}
+          onClick={() => fileRef.current?.click()}
+        >
+          <Icon name="upload" />
+          <strong>{fileName ?? (content ? "Pasted text" : "Drop a file here")}</strong>
+          <span>JSONL, JSON or Markdown</span>
+          <span className="panel-btn">Choose file…</span>
+        </button>
+
+        <Disclosure
+          icon="sliders"
+          label={
+            <>
+              <span>Paste or options</span>
+              {preview?.projectGuessCount ? (
+                <span className="mem-pill">
+                  {preview.reconcile ? "Repair enabled" : "Review project guesses"}
+                </span>
+              ) : null}
+            </>
+          }
+        >
+          <label className="mem-field">
+            <span className="mem-field-label">Paste payload</span>
+            <textarea
+              className="mem-textarea mem-code-input"
+              rows={6}
+              value={content}
+              onChange={(e) => {
+                setContent(e.target.value);
+                invalidatePreview();
                 setFileName(null);
-                invalidatePreview();
               }}
-            >
-              Clear
-            </PanelButton>
-          )}
-        </div>
-
-        <label className="mem-field">
-          <span className="mem-field-label">Paste payload</span>
-          <textarea
-            className="mem-textarea mem-code-input"
-            rows={6}
-            value={content}
-            onChange={(e) => {
-              setContent(e.target.value);
-              invalidatePreview();
-              setFileName(null);
-            }}
-            placeholder="Paste your memories here…"
-          />
-        </label>
-      </section>
-
-      <section className="mem-surface">
-        <SectionHeader title="Import options" />
-        <div className="mem-form-row">
-          <label className="mem-field">
-            <span className="mem-field-label">Format</span>
-            <select
-              className="mem-select"
-              value={format}
-              onChange={(e) => {
-                invalidatePreview();
-                setFormat(e.target.value as ImportFormat);
-              }}
-            >
-              <option value="auto">Auto-detect</option>
-              <option value="jsonl">JSONL (one record per line)</option>
-              <option value="json">JSON (array or export bundle)</option>
-              <option value="markdown">Markdown sections</option>
-            </select>
+              placeholder="Paste your memories here…"
+            />
           </label>
-          <label className="mem-field">
-            <span className="mem-field-label">Default track</span>
-            <select
-              className="mem-select"
-              value={defaultTrack}
-              onChange={(e) => {
-                invalidatePreview();
-                setDefaultTrack(e.target.value as MemoryTrack);
-              }}
-            >
-              <option value="behavior">Behavior</option>
-              <option value="fact">Fact</option>
-            </select>
-          </label>
-        </div>
-
-        <div className="mem-field">
-          <span className="mem-field-label">Categories (leave empty to include all)</span>
-          <div className="mem-filter-strip" role="group" aria-label="Import categories">
-            {memoryCategories.map((category) => {
-              const selected = categories.includes(category);
-              return (
-                <button
-                  key={category}
-                  type="button"
-                  className="mem-chip"
-                  aria-pressed={selected}
-                  onClick={() => {
-                    invalidatePreview();
-                    setCategories(
-                      selected
-                        ? categories.filter((item) => item !== category)
-                        : [...categories, category],
-                    );
-                  }}
-                >
-                  {humanCategoryLabel(category)}
-                </button>
-              );
-            })}
+          <div className="mem-form-row">
+            <label className="mem-field">
+              <span className="mem-field-label">Format</span>
+              <select
+                className="mem-select"
+                value={format}
+                onChange={(e) => {
+                  invalidatePreview();
+                  setFormat(e.target.value as ImportFormat);
+                }}
+              >
+                <option value="auto">Auto-detect</option>
+                <option value="jsonl">JSONL (one record per line)</option>
+                <option value="json">JSON (array or export bundle)</option>
+                <option value="markdown">Markdown sections</option>
+              </select>
+            </label>
+            <label className="mem-field">
+              <span className="mem-field-label">Default track</span>
+              <select
+                className="mem-select"
+                value={defaultTrack}
+                onChange={(e) => {
+                  invalidatePreview();
+                  setDefaultTrack(e.target.value as MemoryTrack);
+                }}
+              >
+                <option value="behavior">Behavior</option>
+                <option value="fact">Fact</option>
+              </select>
+            </label>
           </div>
-        </div>
 
-        {(settings?.embedderMode ?? embedder?.mode) === "openai-compatible" && (
-          <p className="mem-footnote">
-            Imports stay local. Start remote indexing in Settings → Vector Index.
-          </p>
-        )}
-        <div className="mem-import-actions">
+          <div className="mem-field">
+            <span className="mem-field-label">Categories (leave empty to include all)</span>
+            <div className="mem-filter-strip" role="group" aria-label="Import categories">
+              {memoryCategories.map((category) => {
+                const selected = categories.includes(category);
+                return (
+                  <button
+                    key={category}
+                    type="button"
+                    className="mem-chip"
+                    aria-pressed={selected}
+                    onClick={() => {
+                      invalidatePreview();
+                      setCategories(
+                        selected
+                          ? categories.filter((item) => item !== category)
+                          : [...categories, category],
+                      );
+                    }}
+                  >
+                    {humanCategoryLabel(category)}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
           <label className="mem-check">
             <input
               type="checkbox"
@@ -255,22 +268,51 @@ export function ImportTab({ settings, embedder, activeJob, onCommitted }: Import
             />
             <span>Mark imported cards as Always-on Core</span>
           </label>
-          <div className="mem-detail-actions">
-            <PanelButton
+          {preview?.projectGuessCount ? (
+            <label className="mem-check">
+              <input
+                type="checkbox"
+                checked={preview.reconcile}
+                disabled={busy !== null}
+                onChange={(event) => void runDryRun(event.target.checked)}
+              />
+              <span>
+                Use the original archive to remove inferred project restrictions (
+                {preview.projectGuessCount.toLocaleString()})
+              </span>
+            </label>
+          ) : null}
+        </Disclosure>
+        {(settings?.embedderMode ?? embedder?.mode) === "openai-compatible" && (
+          <p className="mem-footnote">
+            Imports stay local. Start remote indexing in Settings → Vector Index.
+          </p>
+        )}
+
+        <div className="mem-detail-actions">
+          {!preview && content.trim() && (
+            <button
+              className="btn-primary mem-btn-sm"
+              type="button"
               disabled={!content.trim() || busy !== null}
               onClick={() => void runDryRun()}
             >
+              <Icon name="eye" />
               {busy === "dry-run" ? "Previewing…" : "Dry-run preview"}
-            </PanelButton>
-            <button
-              type="button"
-              className="btn-primary mem-btn-sm"
-              disabled={!content.trim() || busy !== null}
-              onClick={() => void runCommit()}
-            >
-              {busy === "commit" ? "Importing…" : "Import cards"}
             </button>
-          </div>
+          )}
+          {(fileName || content) && (
+            <PanelButton
+              icon="close"
+              onClick={() => {
+                setContent("");
+                setFileName(null);
+                invalidatePreview();
+              }}
+            >
+              Clear
+            </PanelButton>
+          )}
         </div>
       </section>
 
@@ -283,7 +325,9 @@ export function ImportTab({ settings, embedder, activeJob, onCommitted }: Import
               Indexing embeddings ({activeJob.processed.toLocaleString()} /{" "}
               {activeJob.total.toLocaleString()})
             </span>
-            <PanelButton onClick={() => void cancelMemoryJob(activeJob.id)}>Cancel</PanelButton>
+            <PanelButton icon="close" onClick={() => void cancelMemoryJob(activeJob.id)}>
+              Cancel
+            </PanelButton>
           </div>
           <div className="mem-progress-track">
             <span
@@ -299,6 +343,7 @@ export function ImportTab({ settings, embedder, activeJob, onCommitted }: Import
       {report && (
         <section className="mem-surface">
           <SectionHeader
+            icon={committed ? "check" : "eye"}
             title={committed ? "Import Complete" : "Dry-Run Preview (no changes written)"}
             trailing={<span className="mem-pill">{report.detectedFormat.toUpperCase()}</span>}
           />
@@ -334,20 +379,6 @@ export function ImportTab({ settings, embedder, activeJob, onCommitted }: Import
             </ul>
           )}
 
-          {preview?.projectGuessCount ? (
-            <label className="mem-check">
-              <input
-                type="checkbox"
-                checked={preview.reconcile}
-                disabled={busy !== null}
-                onChange={(event) => void runDryRun(event.target.checked)}
-              />
-              <span>
-                Use the original archive to remove inferred project restrictions (
-                {preview.projectGuessCount.toLocaleString()})
-              </span>
-            </label>
-          ) : null}
           {report.invalidRows.length > 0 && (
             <div className="mem-detail-block">
               <span className="mem-field-label">Invalid rows ({report.invalidRows.length})</span>
@@ -378,8 +409,22 @@ export function ImportTab({ settings, embedder, activeJob, onCommitted }: Import
               </div>
             </div>
           )}
+          {preview && (
+            <div className="mem-detail-actions">
+              <button
+                type="button"
+                className="btn-primary mem-btn-sm"
+                disabled={busy !== null || !preview.validRows}
+                onClick={() => void runCommit()}
+              >
+                <Icon name="check" />
+                {busy === "commit" ? "Importing…" : "Import cards"}
+              </button>
+            </div>
+          )}
         </section>
       )}
+      <ChannelBSection onCompleted={onCommitted} />
     </div>
   );
 }

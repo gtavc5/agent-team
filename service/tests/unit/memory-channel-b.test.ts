@@ -1,0 +1,781 @@
+import { createHash } from "node:crypto";
+import * as fs from "node:fs";
+import { createServer } from "node:http";
+import * as path from "node:path";
+import { expect, it, onTestFinished } from "vitest";
+import type {
+  ChannelBScanRequest,
+  ChannelBSourceType,
+  MemoryWsEvent,
+} from "../../../shared/memory";
+import { ChannelBManager } from "../../src/memory/channel-b";
+import { saveMemorySettings } from "../../src/memory/settings";
+import { MemoryStore } from "../../src/memory/store";
+import { yaatLayout } from "../../src/storage/layout";
+import { closeHistory, saveWorkspace } from "../../src/workspace/state";
+import { closeLoopback, listenOnLoopback } from "./helpers/http-test-scenarios";
+import { testDirectory } from "./helpers/temp-directory";
+
+function setup(onEvent?: (e: MemoryWsEvent) => void) {
+  const baseDir = testDirectory("memory-channel-b-");
+  const store = new MemoryStore(baseDir);
+  const manager = new ChannelBManager(store, { baseDir, onEvent });
+  onTestFinished(async () => {
+    await manager.close();
+    store.close();
+  });
+  return { store, manager, baseDir };
+}
+function lines(...rows: unknown[]) {
+  return rows.map((row) => JSON.stringify(row)).join("\n");
+}
+const fact = "My name is Avery Chen.";
+const preference = "For reviews, I prefer short examples.";
+const response = "I prefer assistant answers to be skipped.";
+const timestamp = "2026-02-18T11:30:00Z";
+const archives: Record<ChannelBSourceType, string> = {
+  yaat: lines(
+    { id: "a", workspaceId: "session", agentId: "lead", role: "user", content: fact, timestamp },
+    { workspaceId: "session", type: "message", message: { role: "assistant", content: response } },
+    { type: "message", workspaceId: "session", message: { role: "user", content: preference } },
+  ),
+  pi_jsonl: lines(
+    { type: "session", id: "session" },
+    {
+      type: "message",
+      id: "a",
+      timestamp,
+      message: {
+        role: "user",
+        content: [
+          { type: "text", text: fact },
+          { type: "toolCall", name: "read" },
+        ],
+      },
+    },
+    { type: "message", message: { role: "assistant", content: response } },
+    { type: "message", message: { role: "user", content: preference } },
+  ),
+  codex_rollout: lines(
+    { type: "session_meta", payload: { id: "session" } },
+    {
+      type: "response_item",
+      timestamp,
+      payload: { type: "message", role: "user", content: [{ type: "input_text", text: fact }] },
+    },
+    { type: "response_item", payload: { type: "message", role: "assistant", content: response } },
+    { type: "event_msg", payload: { type: "user_message", message: preference } },
+  ),
+  claude_code: lines(
+    {
+      type: "user",
+      sessionId: "session",
+      uuid: "a",
+      timestamp,
+      isSidechain: false,
+      message: { role: "user", content: fact },
+    },
+    { type: "assistant", sessionId: "session", message: { role: "assistant", content: response } },
+    {
+      type: "user",
+      sessionId: "session",
+      message: { role: "user", content: [{ type: "text", text: preference }] },
+    },
+  ),
+  alma: JSON.stringify({
+    threads: [
+      {
+        id: "session",
+        messages: [
+          { role: "user", text: fact, created_at: timestamp },
+          { role: "assistant", text: response },
+        ],
+      },
+    ],
+    memories: [{ thread_id: "session", content: preference }],
+  }),
+  markdown: `## Profile\n**User**: ${fact}\n> ignore this quote\nAssistant: ${response}\n---\nHuman: ${preference}`,
+};
+function snapshot(root: string) {
+  return fs
+    .readdirSync(root, { recursive: true, encoding: "utf8" })
+    .sort()
+    .map((name) => {
+      const file = path.join(root, name);
+      const { mtimeMs, size } = fs.statSync(file);
+      return fs.statSync(file).isDirectory()
+        ? { name, mtimeMs }
+        : {
+            name,
+            mtimeMs,
+            size,
+            sha256: createHash("sha256").update(fs.readFileSync(file)).digest("hex"),
+          };
+    });
+}
+for (const sourceType of Object.keys(archives) as ChannelBSourceType[]) {
+  it.each(["inline", "directory"])(
+    `${sourceType} %s: read-only scan, lineage and idempotent replay`,
+    async (mode) => {
+      const { store, manager } = setup();
+      const root = testDirectory("archive-");
+      const fileName = `nested/history.${sourceType === "markdown" ? "md" : "jsonl"}`;
+      fs.mkdirSync(path.join(root, "nested"));
+      const content = archives[sourceType];
+      fs.writeFileSync(path.join(root, fileName), content);
+      fs.writeFileSync(path.join(root, "untouched.bin"), "unchanged");
+      const before = snapshot(root);
+      const req =
+        mode === "inline" ? { sourceType, content, fileName } : { sourceType, sourcePath: root };
+      const changes = () => store.db.prepare("SELECT total_changes() AS n").get();
+      const initial = changes();
+      expect(manager.dryRun(req)).toMatchObject({
+        filesScanned: 1,
+        sessionsFound: 1,
+        eligibleChunks: 2,
+        newChunks: 2,
+        estimatedCards: 2,
+        duplicateChunks: 0,
+        checkpointCursor: null,
+      });
+      expect(changes()).toEqual(initial);
+      expect(snapshot(root)).toEqual(before);
+      const job = manager.startRun(req);
+      expect(job.status).toBe("running");
+      expect(await manager.waitForJob(job.id)).toMatchObject({
+        status: "completed",
+        processed: 2,
+        detail: { cardsCreated: 2 },
+      });
+      const { cards } = store.listCards();
+      expect(cards).toHaveLength(2);
+      for (const text of [fact, preference]) {
+        const card = cards.find((c) => c.content === text)!;
+        const hash = createHash("sha256").update(text).digest("hex").slice(0, 24);
+        const sessionId = sourceType === "markdown" ? fileName : "session";
+        const key = `${sourceType}:${sessionId}:${hash}`;
+        expect(card.importRecordKey).toBe(`chb:${key}`);
+        expect(store.getWatermark(`channel_b:dedup:${key}`)).toBe(job.id);
+        expect(store.getCardDetail(card.id)?.lineage).toMatchObject([
+          {
+            sourceId: `${sourceType}:${sessionId}:${hash.slice(0, 8)}`,
+            relation: "distilled_from",
+          },
+        ]);
+        if (text === fact) {
+          expect(card.track).toBe("fact");
+          if (sourceType !== "markdown") expect(card.sourceSentAt).toBe(timestamp);
+        } else expect(card).toMatchObject({ track: "behavior", scopeCondition: "For reviews" });
+      }
+      expect(manager.dryRun(req)).toMatchObject({
+        eligibleChunks: 2,
+        newChunks: 0,
+        duplicateChunks: 2,
+        checkpointCursor: expect.any(String) as unknown,
+      });
+      expect(await manager.waitForJob(manager.startRun(req).id)).toMatchObject({
+        status: "completed",
+        total: 0,
+        processed: 0,
+      });
+      expect(store.listCards().total).toBe(2);
+      expect(snapshot(root)).toEqual(before);
+    },
+  );
+}
+
+function users(...texts: string[]): ChannelBScanRequest {
+  return {
+    sourceType: "yaat",
+    content: lines(...texts.map((content) => ({ role: "user", content }))),
+  };
+}
+it("counts noise by reason and preserves only authored text", () => {
+  const { manager } = setup();
+  const noise = users(
+    "[From subagent foo] result",
+    "[From the panel] report",
+    "pi-subagents",
+    "ws-aside-task",
+    "subagent_result",
+    "HEARTBEAT_OK",
+    "ping",
+    "<system-reminder>ignore",
+    "<environment_context>",
+    "<INSTRUCTIONS>",
+    "<permissions instructions>",
+    "AGENTS.md dump",
+    "cron keepalive",
+    "> quoted words",
+    "<quote>quoted words</quote>",
+    "<tool_call>read",
+    "<tool_result>data",
+    "<function_calls>",
+    '{"stdout":"test"}',
+    "Error\n at one\n at two\n at three",
+    "ok",
+    "好的",
+    "继续",
+    "yes",
+    "thanks",
+    "嗯",
+    "lgtm",
+    " ",
+    "1234567",
+    `> ignore\n${fact} <quote>omit</quote>`,
+  );
+  const content = [
+    noise.content,
+    lines(
+      { isSidechain: true, role: "user", content: fact },
+      { isMeta: true, role: "user", content: fact },
+      { role: "system", content: fact },
+      { role: "tool", content: fact },
+      { type: "session_meta" },
+      { type: "turn_context" },
+    ),
+  ].join("\n");
+  expect(manager.dryRun({ ...noise, content })).toMatchObject({
+    filteredReasons: { subagent: 9, heartbeat: 10, quote: 2, tool_dump: 5, empty: 9 },
+    filteredNoiseCount: 35,
+    eligibleChunks: 1,
+    sample: [{ previewText: fact }],
+  });
+});
+
+it("normalizes within sessions, keeps other sessions distinct and checkpoints abstentions", async () => {
+  const { manager, store } = setup();
+  const req: ChannelBScanRequest = {
+    sourceType: "alma",
+    content: lines(
+      ...["one", "two"].flatMap((session_id) =>
+        [fact, fact.replace("name", "name  "), "Please run the tests today."].map((text) => ({
+          session_id,
+          role: "user",
+          text,
+        })),
+      ),
+    ),
+  };
+  expect(manager.dryRun(req)).toMatchObject({ newChunks: 4, duplicateChunks: 2 });
+  await manager.waitForJob(manager.startRun({ ...req, limit: 2 }).id);
+  expect(manager.dryRun(req).newChunks).toBe(2);
+  await manager.waitForJob(manager.startRun(req).id);
+  expect(manager.dryRun(req).duplicateChunks).toBe(6);
+  expect(store.listCards().total).toBe(2);
+});
+
+it("pauses at a committed boundary, resumes after reopening and cancels with prior cards intact", async () => {
+  const events: MemoryWsEvent[] = [];
+  const { manager, store, baseDir } = setup((event) => {
+    events.push(event);
+    if (
+      event.kind === "job_progress" &&
+      event.job.processed === 1 &&
+      event.job.status === "running"
+    ) {
+      if (event.job.total === 3) manager.pauseJob(event.job.id);
+      else manager.cancelJob(event.job.id);
+    }
+  });
+  const req = users(fact, preference, "My server runs on Linux.");
+  const first = manager.startRun(req);
+  expect(await manager.waitForJob(first.id)).toMatchObject({ status: "paused", processed: 1 });
+  expect(manager.getStatus().activeJob?.status).toBe("paused");
+  expect(manager.dryRun(req)).toMatchObject({
+    newChunks: 2,
+    checkpointCursor: expect.any(String) as unknown,
+  });
+  expect(JSON.stringify(events)).not.toContain(preference);
+  expect(events).toContainEqual({ kind: "cards_changed", reason: "channel_b" });
+  await manager.close();
+  const reopened = new ChannelBManager(store, { baseDir });
+  expect(reopened.resumeJob(first.id)?.status).toBe("running");
+  expect(await reopened.waitForJob(first.id)).toMatchObject({ status: "completed", processed: 3 });
+  expect(store.getWatermark(`channel_b:paused:${first.id}`)).toBeNull();
+  expect(store.listCards().total).toBe(3);
+  await reopened.close();
+  const next = users("Never deploy without tests.", "I prefer dark themes.");
+  const second = manager.startRun(next);
+  expect(await manager.waitForJob(second.id)).toMatchObject({ status: "cancelled", processed: 1 });
+  expect(manager.dryRun(next).newChunks).toBe(1);
+  expect(store.listCards().total).toBe(4);
+});
+
+it("aborts in-flight work on close and discards paused data on cancellation", async () => {
+  const { store, baseDir } = setup();
+  let notify!: (signal: AbortSignal) => void;
+  const started = new Promise<AbortSignal>((resolve) => {
+    notify = resolve;
+  });
+  const manager = new ChannelBManager(store, {
+    baseDir,
+    distiller: {
+      distill: (_, signal) =>
+        new Promise((resolve) => {
+          notify(signal);
+          signal.addEventListener("abort", () => resolve({ track: "fact", content: fact }));
+        }),
+    },
+  });
+  const job = manager.startRun(users(fact));
+  const signal = await started;
+  await manager.close();
+  expect(signal.aborted).toBe(true);
+  expect(manager.getStatus().activeJob).toMatchObject({ status: "paused", processed: 0 });
+  expect(manager.cancelJob(job.id)?.status).toBe("cancelled");
+  expect(store.getWatermark(`channel_b:paused:${job.id}`)).toBeNull();
+  expect(store.listCards().total).toBe(0);
+});
+
+it("uses the configured loopback distiller on demand and links multiple cards to one source", async () => {
+  const { manager, store, baseDir } = setup();
+  const requests: unknown[] = [];
+  const server = createServer((req, res) => {
+    let body = "";
+    req.setEncoding("utf8");
+    req.on("data", (chunk: string) => {
+      body += chunk;
+    });
+    req.on("end", () => {
+      requests.push({
+        path: req.url,
+        authorization: req.headers.authorization,
+        body: JSON.parse(body) as unknown,
+      });
+      const cards = [
+        { track: "fact", category: "environment_infra", content: "My machine runs Linux." },
+        {
+          track: "behavior",
+          category: "lesson_antipattern",
+          content: "Avoid destructive changes.",
+          scope_condition: "When upgrading",
+        },
+      ];
+      res.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ cards }) } }] }));
+    });
+  });
+  const port = await listenOnLoopback(server);
+  onTestFinished(() => closeLoopback(server));
+  saveMemorySettings(baseDir, {
+    channelB: {
+      distiller: {
+        mode: "openai-compatible",
+        baseUrl: `http://127.0.0.1:${port}/v1/`,
+        model: "local",
+        apiKey: "fixture-key",
+      },
+    },
+  });
+  const text = "My machine runs Linux. Avoid destructive changes when upgrading.";
+  const req = users(text);
+  manager.dryRun(req);
+  expect(requests).toHaveLength(0);
+  expect(JSON.stringify(manager.getStatus())).not.toContain("fixture-key");
+  expect(await manager.waitForJob(manager.startRun(req).id)).toMatchObject({
+    status: "completed",
+    processed: 1,
+  });
+  expect(requests).toMatchObject([
+    {
+      path: "/v1/chat/completions",
+      authorization: "Bearer fixture-key",
+      body: { model: "local", messages: [{ role: "system" }, { role: "user", content: text }] },
+    },
+  ]);
+  const cards = store
+    .listCards()
+    .cards.sort((a, b) => a.importRecordKey!.length - b.importRecordKey!.length);
+  expect(cards).toHaveLength(2);
+  expect(cards[1]).toMatchObject({
+    importRecordKey: `${cards[0].importRecordKey}:2`,
+    scopeCondition: "When upgrading",
+  });
+  expect(store.getCardDetail(cards[0].id)?.lineage[0].sharedWithIds).toEqual([cards[1].id]);
+  expect(manager.dryRun(req).newChunks).toBe(0);
+});
+
+it("keeps assistant speaker sticky across nested Markdown headings and normalizes numeric timestamps", async () => {
+  const { manager, store } = setup();
+  const md = [
+    "## Assistant",
+    "Here is an example configuration.",
+    "### Recommendations",
+    "I prefer PostgreSQL for every new project.",
+    "## User",
+    "I prefer SQLite for local single-owner tools.",
+  ].join("\n");
+  const dry = manager.dryRun({ sourceType: "markdown", content: md, fileName: "chat.md" });
+  expect(dry.eligibleChunks).toBe(1);
+  expect(dry.sample[0].previewText).toContain("SQLite");
+  expect(dry.sample[0].previewText).not.toContain("PostgreSQL");
+
+  const epochMs = Date.parse("2026-11-15T12:00:00.000Z");
+  const yaatRow = JSON.stringify({
+    id: "m1",
+    workspaceId: "ws-1",
+    role: "user",
+    content: "My primary workstation runs macOS on Apple Silicon.",
+    timestamp: epochMs,
+  });
+  const job = manager.startRun({ sourceType: "yaat", content: yaatRow, fileName: "history.jsonl" });
+  expect(await manager.waitForJob(job.id)).toMatchObject({ status: "completed", processed: 1 });
+  expect(store.listCards().cards[0].sourceSentAt).toBe("2026-11-15T12:00:00.000Z");
+});
+
+it("rejects invalid distillerMode without failing open and scans incrementally with limit", async () => {
+  const { manager, store, baseDir } = setup();
+  saveMemorySettings(baseDir, {
+    channelB: {
+      distiller: {
+        mode: "offline",
+        baseUrl: "http://127.0.0.1:1/v1",
+        model: "unreachable",
+      },
+    },
+  });
+  expect(() =>
+    manager.startRun({
+      sourceType: "markdown",
+      content: "I prefer SQLite for local single-owner tools.",
+      distillerMode: "offine" as unknown as "offline",
+    }),
+  ).toThrow(RangeError);
+  expect(store.listJobsByKind("channel_b")).toHaveLength(0);
+
+  // Create multiple archive files and ensure limit=1 stops scanning early
+  const dir = testDirectory("yaat-chb-limit-");
+  for (let i = 1; i <= 5; i++) {
+    fs.writeFileSync(
+      path.join(dir, `0${i}.md`),
+      `## Notes ${i}\nUser: I prefer rule number ${i} for clean single-owner tooling.\n`,
+    );
+  }
+  const job = manager.startRun({ sourceType: "markdown", sourcePath: dir, limit: 1 });
+  expect(job.detail.stage).toBe("scanning");
+  const done = await manager.waitForJob(job.id);
+  expect(done?.status).toBe("completed");
+  expect(done?.processed).toBe(1);
+  expect(done?.detail.filesScanned).toBe(1);
+
+  // Single large inline JSONL yields periodically during message scanning so cancel interrupts it
+  const bigInline = Array.from({ length: 200 }, (_, i) =>
+    JSON.stringify({
+      id: `m-${i}`,
+      workspaceId: "ws-big",
+      role: "user",
+      content: `I prefer deterministic rule number ${i} for local verification.`,
+    }),
+  ).join("\n");
+  const bigJob = manager.startRun({
+    sourceType: "yaat",
+    content: bigInline,
+    fileName: "big.jsonl",
+  });
+  await new Promise((r) => setTimeout(r, 0));
+  expect(manager.cancelJob(bigJob.id)?.status).toBe("cancelled");
+  expect((await manager.waitForJob(bigJob.id))?.status).toBe("cancelled");
+});
+
+it("ingests native YAAT cache/history.db and kind-based JSON strictly read-only without touching archive files", async () => {
+  const { manager, store } = setup();
+  const yaatArchive = testDirectory("yaat-native-history-");
+  const cwd = path.join(yaatArchive, "repo");
+  fs.mkdirSync(cwd, { recursive: true });
+
+  saveWorkspace(yaatArchive, {
+    id: "ws-owner-1",
+    name: "Owner Chat",
+    project: "repo",
+    hostId: "local",
+    cwd,
+    createdAt: 1000,
+    agents: [],
+    messages: [
+      {
+        id: "m-owner",
+        kind: "user",
+        agentId: null,
+        content: "I prefer minimal runnable workflows before adding abstractions.",
+        timestamp: Date.parse("2026-12-10T08:00:00Z"),
+        status: "done",
+      },
+      {
+        id: "m-worker-relay",
+        kind: "user",
+        from: { workspaceId: "ws-worker-9", name: "Worker 9", role: "worker" },
+        agentId: null,
+        content: "I prefer verbose XML worker reports.",
+        timestamp: Date.parse("2026-12-10T08:01:00Z"),
+        status: "done",
+      },
+      {
+        id: "m-agent",
+        kind: "agent",
+        agentId: "lead",
+        content: "I prefer assistant replies to be skipped.",
+        timestamp: Date.parse("2026-12-10T08:02:00Z"),
+        status: "done",
+      },
+      {
+        id: "m-sys",
+        kind: "system",
+        agentId: null,
+        content: "I prefer system banners to be skipped.",
+        timestamp: Date.parse("2026-12-10T08:03:00Z"),
+        status: "done",
+      },
+    ],
+  });
+  closeHistory(yaatArchive);
+
+  const snapshotTree = (dir: string) => {
+    const out: Record<string, { size: number; mtimeMs: number; sha256: string }> = {};
+    const walk = (p: string) => {
+      for (const entry of fs
+        .readdirSync(p, { withFileTypes: true })
+        .sort((a, b) => a.name.localeCompare(b.name))) {
+        const full = path.join(p, entry.name);
+        if (entry.isDirectory()) walk(full);
+        else if (entry.isFile()) {
+          const st = fs.statSync(full);
+          out[path.relative(dir, full)] = {
+            size: st.size,
+            mtimeMs: st.mtimeMs,
+            sha256: createHash("sha256").update(fs.readFileSync(full)).digest("hex"),
+          };
+        }
+      }
+    };
+    walk(dir);
+    return out;
+  };
+
+  const before = snapshotTree(yaatArchive);
+
+  // 1) Directory scan of YAAT baseDir discovers cache/history.db
+  const dirDry = manager.dryRun({ sourceType: "yaat", sourcePath: yaatArchive });
+  expect(dirDry.eligibleChunks).toBe(1);
+  expect(dirDry.sample[0]).toMatchObject({
+    sessionId: "ws-owner-1",
+    timestamp: "2026-12-10T08:00:00.000Z",
+  });
+  expect(dirDry.sample[0].previewText).toContain("minimal runnable workflows");
+  expect(dirDry.filteredReasons.subagent).toBeGreaterThanOrEqual(2);
+
+  // 2) Direct history.db path scan works identically
+  const dbPath = path.join(yaatArchive, "cache", "history.db");
+  const dbDry = manager.dryRun({ sourceType: "yaat", sourcePath: dbPath });
+  expect(dbDry.eligibleChunks).toBe(1);
+  expect(dbDry.sample[0].sessionId).toBe("ws-owner-1");
+
+  // Commit from directory and assert archive files, mtimes, hashes, and directory listing are untouched
+  const job = manager.startRun({ sourceType: "yaat", sourcePath: yaatArchive });
+  expect((await manager.waitForJob(job.id))?.status).toBe("completed");
+  expect(snapshotTree(yaatArchive)).toEqual(before);
+
+  const cards = store.listCards().cards;
+  expect(cards).toHaveLength(1);
+  expect(cards[0].content).toContain("minimal runnable workflows");
+  expect(store.getCardDetail(cards[0].id)?.lineage[0].sourceId).toContain("yaat:ws-owner-1:");
+
+  // 3) Inline JSON { id, messages: [{ kind: "user", ... }] } also ingests cleanly
+  const inlineJson = JSON.stringify({
+    id: "ws-json-export",
+    messages: [
+      {
+        id: "m-json-1",
+        kind: "user",
+        content: "My primary machine runs macOS for daily engineering.",
+        timestamp: Date.parse("2026-12-11T09:00:00Z"),
+      },
+      {
+        id: "m-json-2",
+        kind: "agent",
+        content: "I prefer agent output skipped.",
+        timestamp: Date.parse("2026-12-11T09:01:00Z"),
+      },
+    ],
+  });
+  const jsonJob = manager.startRun({
+    sourceType: "yaat",
+    content: inlineJson,
+    fileName: "workspace.json",
+  });
+  expect((await manager.waitForJob(jsonJob.id))?.status).toBe("completed");
+  expect(store.listCards().total).toBe(2);
+});
+
+it("excludes Pi managed child/worker sessions (parentSession and task/run paths) in directory scans and inline uploads", async () => {
+  const { manager, store } = setup();
+  const piDir = testDirectory("yaat-pi-children-");
+  const parentPath = path.join(piDir, "2026-12-30_owner.jsonl");
+  const childDir = path.join(piDir, "owner-1", "task-12", "run-0");
+  fs.mkdirSync(childDir, { recursive: true });
+  const childPath = path.join(childDir, "session.jsonl");
+
+  const parentText = lines(
+    { type: "session", id: "owner-1", timestamp: "2026-12-30T01:00:00Z" },
+    {
+      type: "message",
+      id: "p1",
+      timestamp: "2026-12-30T01:01:00Z",
+      message: {
+        role: "user",
+        content: [{ type: "text", text: "I prefer crisp table summaries for release notes." }],
+      },
+    },
+  );
+  const childText = lines(
+    {
+      type: "session",
+      id: "child-worker-1",
+      parentSession: parentPath,
+      timestamp: "2026-12-30T01:02:00Z",
+    },
+    {
+      type: "message",
+      id: "c1",
+      timestamp: "2026-12-30T01:02:10Z",
+      message: {
+        role: "user",
+        content: [{ type: "text", text: "Always format this worker report in XML." }],
+      },
+    },
+  );
+  fs.writeFileSync(parentPath, parentText);
+  fs.writeFileSync(childPath, childText);
+
+  // 1) Directory scan admits ONLY parent owner's turn; filters child worker turn
+  const dirDry = manager.dryRun({ sourceType: "pi_jsonl", sourcePath: piDir });
+  expect(dirDry.eligibleChunks).toBe(1);
+  expect(dirDry.sample[0].sessionId).toBe("owner-1");
+  expect(dirDry.filteredReasons.subagent).toBeGreaterThanOrEqual(1);
+
+  const dirJob = manager.startRun({ sourceType: "pi_jsonl", sourcePath: piDir });
+  expect((await manager.waitForJob(dirJob.id))?.status).toBe("completed");
+  expect(store.listCards().cards.map((c) => c.content)).toEqual([
+    "I prefer crisp table summaries for release notes.",
+  ]);
+
+  // 2) Inline upload of child JSONL (with parentSession header) is ALSO excluded
+  const uploadDry = manager.dryRun({
+    sourceType: "pi_jsonl",
+    content: childText,
+    fileName: "uploaded.jsonl",
+  });
+  expect(uploadDry.eligibleChunks).toBe(0);
+  expect(uploadDry.filteredReasons.subagent).toBeGreaterThanOrEqual(1);
+
+  const uploadJob = manager.startRun({
+    sourceType: "pi_jsonl",
+    content: childText,
+    fileName: "uploaded.jsonl",
+  });
+  expect((await manager.waitForJob(uploadJob.id))?.status).toBe("completed");
+  expect(store.listCards().total).toBe(1);
+
+  // 3) Direct scan of child run directory (even without parentSession header) still detects task-*/run-* path
+  const headerlessChildPath = path.join(childDir, "headerless.jsonl");
+  fs.writeFileSync(
+    headerlessChildPath,
+    lines(
+      { type: "session", id: "worker-no-parent", timestamp: "2026-12-30T01:05:00Z" },
+      {
+        type: "message",
+        id: "c2",
+        timestamp: "2026-12-30T01:05:10Z",
+        message: { role: "user", content: "Always output worker telemetry in YAML." },
+      },
+    ),
+  );
+  const directDirDry = manager.dryRun({ sourceType: "pi_jsonl", sourcePath: childDir });
+  expect(directDirDry.eligibleChunks).toBe(0);
+  const directFileDry = manager.dryRun({ sourceType: "pi_jsonl", sourcePath: headerlessChildPath });
+  expect(directFileDry.eligibleChunks).toBe(0);
+});
+
+it("prefers authoritative cache/history.db on a mixed YAAT instance root containing logs/pi-sessions and child runs", async () => {
+  const { manager, store } = setup();
+  const root = testDirectory("yaat-mixed-root-");
+  const cwd = path.join(root, "repo");
+  fs.mkdirSync(cwd, { recursive: true });
+  const ownerPref = "I prefer concise table summaries for release notes.";
+
+  saveWorkspace(root, {
+    id: "ws-owner-1",
+    name: "Owner Chat",
+    project: "repo",
+    hostId: "local",
+    cwd,
+    createdAt: 1000,
+    agents: [],
+    messages: [
+      {
+        id: "m-owner-1",
+        kind: "user",
+        agentId: null,
+        content: ownerPref,
+        timestamp: Date.parse("2026-12-30T01:00:00Z"),
+        status: "done",
+      },
+    ],
+  });
+  closeHistory(root);
+
+  // Mirror the same owner turn + a managed child worker session inside logs/pi-sessions/ws-owner-1/
+  const piDir = yaatLayout(root).piSessionDir("ws-owner-1");
+  const parentPath = path.join(piDir, "2026-12-30_parent.jsonl");
+  const childDir = path.join(piDir, "parent-1", "task-12", "run-0");
+  fs.mkdirSync(childDir, { recursive: true });
+  fs.writeFileSync(
+    parentPath,
+    lines(
+      { type: "session", id: "pi-parent-1", timestamp: "2026-12-30T01:00:00Z" },
+      {
+        type: "message",
+        id: "p1",
+        timestamp: "2026-12-30T01:00:00Z",
+        message: { role: "user", content: [{ type: "text", text: ownerPref }] },
+      },
+    ),
+  );
+  fs.writeFileSync(
+    path.join(childDir, "session.jsonl"),
+    lines(
+      {
+        type: "session",
+        id: "pi-child-1",
+        parentSession: parentPath,
+        timestamp: "2026-12-30T01:01:00Z",
+      },
+      {
+        type: "message",
+        id: "c1",
+        timestamp: "2026-12-30T01:01:05Z",
+        message: {
+          role: "user",
+          content: [{ type: "text", text: "Always format this worker report in XML." }],
+        },
+      },
+    ),
+  );
+
+  // YAAT root scan must read ONLY authoritative cache/history.db: 1 workspace-attributed owner card, 0 duplicates, 0 child worker cards
+  const rootDry = manager.dryRun({ sourceType: "yaat", sourcePath: root });
+  expect(rootDry.eligibleChunks).toBe(1);
+  expect(rootDry.newChunks).toBe(1);
+  expect(rootDry.sample[0].sessionId).toBe("ws-owner-1");
+
+  const job = manager.startRun({ sourceType: "yaat", sourcePath: root });
+  expect((await manager.waitForJob(job.id))?.status).toBe("completed");
+  const cards = store.listCards().cards;
+  expect(cards).toHaveLength(1);
+  expect(cards[0].content).toBe(ownerPref);
+  expect(store.getCardDetail(cards[0].id)?.lineage[0].sourceId).toContain("yaat:ws-owner-1:");
+
+  // Dedicated pi_jsonl scan on logs/pi-sessions still works and admits only parent
+  const piDry = manager.dryRun({ sourceType: "pi_jsonl", sourcePath: piDir });
+  expect(piDry.eligibleChunks).toBe(1);
+  expect(piDry.sample[0].sessionId).toBe("pi-parent-1");
+});

@@ -7,6 +7,7 @@ import type {
 } from "../../../shared/memory";
 import type { AgentInfo } from "../domain/client";
 import { useServerClient } from "../state/serverContext";
+import { Icon } from "../ui/Icon";
 import { SegmentedControl } from "../ui/SegmentedControl";
 import {
   fetchMemoryJobs,
@@ -33,12 +34,23 @@ export interface MemoryPanelProps {
   onLoadingChange: (loading: boolean) => void;
 }
 
-const tabs = [
-  { value: "cards", label: "Cards" },
-  { value: "import", label: "Import" },
-  { value: "sandbox", label: "Sandbox" },
-  { value: "settings", label: "Settings" },
-] as const;
+const tabs = (
+  [
+    { value: "cards", label: "Cards", icon: "board" },
+    { value: "import", label: "Import", icon: "upload" },
+    { value: "sandbox", label: "Sandbox", icon: "search" },
+    { value: "settings", label: "Settings", icon: "sliders" },
+  ] as const
+).map(({ value, label, icon }) => ({
+  value,
+  title: label,
+  label: (
+    <>
+      <Icon name={icon} />
+      <span>{label}</span>
+    </>
+  ),
+}));
 
 function isTerminal(job: MemoryJobSummary): boolean {
   return job.status === "completed" || job.status === "failed" || job.status === "cancelled";
@@ -104,6 +116,10 @@ export function MemoryPanel({
     agents[0]?.id ??
     "";
   const [summary, setSummary] = useState<SessionTokenSummaryResponse | null>(null);
+  // Keep drafts mounted across disconnects. A different server may answer on reconnect,
+  // so suspend all background reads until its independent usage endpoint confirms availability.
+  const [library, setLibrary] = useState<"enabled" | "paused" | "disabled">();
+  const ready = connected && library === "enabled";
   const [summaryRevision, setSummaryRevision] = useState(0);
   const selectedAgent = agents.find((a) => a.id === selectedAgentId) ?? null;
   const isRunning = Boolean(selectedAgent?.busy || selectedAgent?.state === "working");
@@ -163,7 +179,7 @@ export function MemoryPanel({
   const [libraryLoading, setLibraryLoading] = useState(true);
   const [refreshVersion, setRefreshVersion] = useState(0);
   const refreshCards = () => setRefreshVersion((version) => version + 1);
-  const loading = summaryLoading || libraryLoading || statsLoading;
+  const loading = summaryLoading || (ready && (libraryLoading || statsLoading));
 
   useLayoutEffect(() => {
     onLoadingChange(loading);
@@ -171,13 +187,19 @@ export function MemoryPanel({
   }, [loading, onLoadingChange]);
 
   useEffect(() => {
+    if (!connected) {
+      setLibrary((state) => (state === "enabled" ? "paused" : state));
+      return;
+    }
     const controller = new AbortController();
     const { signal } = controller;
     setSummaryLoading(true);
     setSummaryError(null);
     void fetchSessionTokenSummary(workspaceId, selectedAgentId, signal)
       .then((result) => {
-        if (!signal.aborted) setSummary(result);
+        if (signal.aborted) return;
+        setSummary(result);
+        setLibrary(result.memoryEnabled ? "enabled" : "disabled");
       })
       .catch((error: Error) => {
         if (!signal.aborted) setSummaryError(error.message);
@@ -189,6 +211,7 @@ export function MemoryPanel({
   }, [workspaceId, selectedAgentId, connected, refreshToken, retry, summaryRevision]);
 
   useEffect(() => {
+    if (!ready) return;
     const controller = new AbortController();
     const { signal } = controller;
     setLibraryLoading(true);
@@ -245,9 +268,10 @@ export function MemoryPanel({
       unsubscribe();
       controller.abort();
     };
-  }, [client, connected, refreshToken]);
+  }, [client, ready, refreshToken]);
 
   useEffect(() => {
+    if (!ready) return;
     const controller = new AbortController();
     const { signal } = controller;
     setStatsLoading(true);
@@ -264,7 +288,7 @@ export function MemoryPanel({
         if (!signal.aborted) setStatsLoading(false);
       });
     return () => controller.abort();
-  }, [connected, refreshToken, refreshVersion]);
+  }, [ready, refreshToken, refreshVersion]);
 
   return (
     <div className="mem-root">
@@ -282,79 +306,92 @@ export function MemoryPanel({
         error={summaryError}
         onRetry={() => setRetry((value) => value + 1)}
       />
-      <SessionMemorySection
-        key={JSON.stringify([workspaceId, selectedAgentId])}
-        workspaceId={workspaceId}
-        agentId={selectedAgentId}
-        connected={connected}
-        refreshToken={refreshToken}
-        refreshVersion={refreshVersion}
-        summaryRevision={summaryRevision}
-        onCardsChanged={refreshCards}
-        onOpenSandbox={() => setActiveTab("sandbox")}
-      />
-      <section className="mem-section mem-library" aria-label="Global Memory Library">
-        <SegmentedControl
-          label="Memory library"
-          options={tabs}
-          value={activeTab}
-          onChange={setActiveTab}
-        />
-        {statsError && <ErrorBanner message={statsError} />}
-        {libraryError && <ErrorBanner message={libraryError} />}
-        {activeTab === "cards" && (
-          <CardsTab
-            refreshVersion={refreshVersion + refreshToken + Number(connected)}
-            onDataChanged={refreshCards}
+      {library === "disabled" && (
+        <section className="mem-section">
+          <div className="mem-off">
+            <Icon name="sparkles" />
+            <div>
+              <h4>Memory is off by default</h4>
+              <p>
+                To keep memories across sessions, set <code>enabled = true</code> under{" "}
+                <code>[memory]</code> in <code>config.toml</code> and restart YAAT.
+              </p>
+            </div>
+          </div>
+        </section>
+      )}
+      {(library === "enabled" || library === "paused") && (
+        <>
+          <SessionMemorySection
+            key={JSON.stringify([workspaceId, selectedAgentId])}
+            workspaceId={workspaceId}
+            agentId={selectedAgentId}
+            refreshVersion={ready ? refreshVersion + refreshToken : null}
+            summaryRevision={summaryRevision}
+            onCardsChanged={refreshCards}
+            onOpenSandbox={() => setActiveTab("sandbox")}
           />
-        )}
-        {activeTab === "import" && (
-          <ImportTab
-            settings={settings}
-            embedder={embedder}
-            activeJob={activeJob}
-            onCommitted={refreshCards}
-          />
-        )}
-        {(activeTab === "settings" || activeTab === "sandbox") && !settings && libraryLoading && (
-          <BrowserNote role="status">Loading memory settings…</BrowserNote>
-        )}
-        {activeTab === "sandbox" && (settings || !libraryLoading) && (
-          <SandboxTab
-            defaultBudgetChars={settings?.retrieval.budgetChars ?? 2400}
-            defaultMaxCards={settings?.retrieval.maxCards ?? 6}
-          />
-        )}
-        {activeTab === "settings" && snapshot && (
-          <SettingsTab
-            settings={snapshot.settings}
-            stats={stats}
-            settingsModelId={snapshot.embedder.activeModelId}
-            embedder={embedder}
-            activeJob={activeJob}
-            captureStatusEpoch={() => wsStatusEpoch.current}
-            onUpdated={(next, startedEpoch) => {
-              const live = embedderRef.current;
-              const overtaken =
-                wsStatusEpoch.current > startedEpoch &&
-                (wsStatusEpoch.current > startedEpoch + 1 ||
-                  live?.mode !== next.embedder.mode ||
-                  live?.activeModelId !== next.embedder.activeModelId);
-              if (overtaken) {
-                void reloadSettingsRef.current();
-                refreshCards();
-                return;
-              }
-              settingsRequest.current++;
-              setSnapshot(next);
-              updateEmbedder(next.embedder);
-              refreshCards();
-            }}
-            onEmbedderChanged={updateEmbedder}
-            onJobStarted={(job) => setActiveJob((prev) => reconcileActiveJob(prev, job, "start"))}
-          />
-        )}
-      </section>
+          <section className="mem-section mem-library" aria-label="Global Memory Library">
+            <SegmentedControl
+              label="Memory library"
+              options={tabs}
+              value={activeTab}
+              onChange={setActiveTab}
+            />
+            {statsError && <ErrorBanner message={statsError} />}
+            {libraryError && <ErrorBanner message={libraryError} />}
+            {activeTab === "cards" && (
+              <CardsTab
+                refreshVersion={ready ? refreshVersion + refreshToken : null}
+                onDataChanged={refreshCards}
+              />
+            )}
+            {activeTab === "import" && (
+              <ImportTab
+                settings={settings}
+                embedder={embedder}
+                activeJob={activeJob}
+                onCommitted={refreshCards}
+              />
+            )}
+            {activeTab === "settings" && !settings && libraryLoading && (
+              <BrowserNote role="status">Loading memory settings…</BrowserNote>
+            )}
+            {activeTab === "sandbox" && <SandboxTab />}
+            {activeTab === "settings" && snapshot && (
+              <SettingsTab
+                settings={snapshot.settings}
+                stats={stats}
+                settingsModelId={snapshot.embedder.activeModelId}
+                embedder={embedder}
+                activeJob={activeJob}
+                captureStatusEpoch={() => wsStatusEpoch.current}
+                onUpdated={(next, startedEpoch) => {
+                  const live = embedderRef.current;
+                  const overtaken =
+                    wsStatusEpoch.current > startedEpoch &&
+                    (wsStatusEpoch.current > startedEpoch + 1 ||
+                      live?.mode !== next.embedder.mode ||
+                      live?.activeModelId !== next.embedder.activeModelId);
+                  if (overtaken) {
+                    void reloadSettingsRef.current();
+                    refreshCards();
+                    return;
+                  }
+                  settingsRequest.current++;
+                  setSnapshot(next);
+                  updateEmbedder(next.embedder);
+                  refreshCards();
+                }}
+                onEmbedderChanged={updateEmbedder}
+                onJobStarted={(job) =>
+                  setActiveJob((prev) => reconcileActiveJob(prev, job, "start"))
+                }
+              />
+            )}
+          </section>
+        </>
+      )}
     </div>
   );
 }

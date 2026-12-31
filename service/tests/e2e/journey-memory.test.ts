@@ -1,3 +1,4 @@
+import { appendFileSync } from "node:fs";
 import { MemoryStore } from "../../src/memory/store";
 import { commitImport } from "../../src/memory/importer";
 import { join } from "node:path";
@@ -10,6 +11,7 @@ import { pilotBrowser, sandboxAgent } from "./pilot-browser";
 it("recalls the authored note without learning the highlighted reply", async () => {
   await pilotBrowser(
     (root) => {
+      appendFileSync(join(root, "config.toml"), "\n[memory]\nenabled = true\n");
       vi.stubEnv("YAAT_MEMORY_EXTRACT_MODEL", undefined);
       vi.spyOn(LocalHost.prototype, "restoreSession").mockImplementation(
         (_id, state) => new FakeSession(state.config),
@@ -32,7 +34,7 @@ it("recalls the authored note without learning the highlighted reply", async () 
     },
     async (page, server) => {
       const ws = server["registry"].root("chat")!;
-      const memory = server["memory"];
+      const memory = server["memory"]!;
       await page.getByRole("button", { name: "Selection mode" }).click();
       await page.getByRole("button", { name: "Type a note" }).waitFor();
       const excerpt = page.getByText("Remember that I prefer red.", { exact: true }).first();
@@ -89,9 +91,12 @@ it("recalls the authored note without learning the highlighted reply", async () 
       );
       await page.getByRole("button", { name: "Memory", exact: true }).last().click();
       const section = page.getByRole("region", { name: "Session memory" });
+      await section.getByRole("button", { name: "Session Memory" }).click();
+      await section.getByRole("button", { name: /Injected/ }).waitFor({ state: "hidden" });
+      await section.getByRole("button", { name: "Session Memory" }).click();
       await section.getByText("Injected").click();
       await section.getByRole("button", { name: "Session Block" }).click();
-      await section.getByText("Blocked in session · 1").waitFor();
+      await section.getByRole("button", { name: "Blocked in session 1" }).waitFor();
       expect(memory.listCards().cards[0]).toMatchObject({ status: "active", version: 1 });
       const nextPlan = await session.panelTools!.memory!(
         {
@@ -115,6 +120,7 @@ it("recalls the authored note without learning the highlighted reply", async () 
         protected: true,
         alwaysOnCore: false,
       });
+      expect(await section.getByRole("textbox").count()).toBe(0);
       await section.getByText("Quick Correction").click();
       await section.getByLabel(/Add a protected behavior/).fill("Use concise reviews.");
       await section.getByRole("button", { name: "Save correction" }).click();
@@ -156,6 +162,7 @@ it("previews and applies the original archive's inferred project restrictions se
   const row = { id: "scope", content: "Use short summaries." };
   await pilotBrowser(
     (root) => {
+      appendFileSync(join(root, "config.toml"), "\n[memory]\nenabled = true\n");
       const cwd = join(root, "workspace");
       const old = new MemoryStore(root);
       try {
@@ -178,12 +185,28 @@ it("previews and applies the original archive's inferred project restrictions se
       ];
     },
     async (page, server) => {
-      const memory = server["memory"];
+      const memory = server["memory"]!;
       await page.getByRole("button", { name: "Memory", exact: true }).last().click();
       await page.getByRole("button", { name: "Import", exact: true }).click();
+      const chooser = page.waitForEvent("filechooser");
+      await page.getByLabel("Choose file…").click();
+      await (
+        await chooser
+      ).setFiles({
+        name: "notes.json",
+        mimeType: "application/json",
+        buffer: Buffer.from(
+          JSON.stringify([{ id: "local", track: "fact", content: "Blue desk." }]),
+        ),
+      });
+      await page.getByRole("button", { name: "Dry-run preview" }).click();
+      await page.getByRole("button", { name: "Import cards" }).waitFor();
+      expect(memory.store.getCard("local")).toBeNull();
+      await page.getByRole("button", { name: "Paste or options" }).click();
       await page
         .getByLabel("Paste payload")
         .fill(JSON.stringify([{ ...row, project_guess: "Notes" }]));
+      expect(await page.getByRole("button", { name: "Import cards" }).count()).toBe(0);
       await page.getByRole("button", { name: "Dry-run preview" }).click();
       const release = page.getByRole("checkbox", { name: /remove inferred project restrictions/ });
       await release.waitFor();
@@ -194,6 +217,15 @@ it("previews and applies the original archive's inferred project restrictions se
       await page.getByRole("button", { name: "Import cards" }).click();
       await page.getByText("Import Complete").waitFor();
       expect(memory.store.getCard("scope")?.projectScope).toBeNull();
+      expect(memory.store.getCard("local")).toBeNull();
+      await page.getByRole("button", { name: "Cards", exact: true }).click();
+      const card = page.locator(".mem-card-wrap").filter({ hasText: row.content });
+      await card.hover();
+      await card.getByRole("button", { name: "Core card" }).click();
+      await card.getByRole("button", { name: "Core card", pressed: true }).waitFor();
+      await card.getByRole("button", { name: "Protect card" }).click();
+      await card.getByRole("button", { name: "Protect card", pressed: true }).waitFor();
+      expect(memory.store.getCard("scope")).toMatchObject({ alwaysOnCore: true, protected: true });
     },
   );
 });

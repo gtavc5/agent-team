@@ -35,7 +35,6 @@ import { MessageBoundary, MessageItem } from "../chat/messages";
 import { SubagentTraceContext } from "../chat/subagentTrace";
 import { TranscriptChoiceScope, type TranscriptChoices } from "../chat/transcriptChoices";
 import { ChatComposer } from "../composer/ChatComposer";
-import { ScheduleDialog } from "../composer/ScheduleDialog";
 import { formatScheduleTime } from "../composer/scheduleTime";
 import { mainDraftTarget, type QuotedComposerMessage } from "../composer/draftStore";
 import { useComposerDraftController } from "../composer/useComposerDraft";
@@ -63,6 +62,9 @@ const LazyVerificationPanel = lazy(() =>
 );
 const LazyRawTextPanel = lazy(() =>
   import("../panels/RawTextPanel").then((m) => ({ default: m.RawTextPanel })),
+);
+const LazyScheduleDialog = lazy(() =>
+  import("../composer/ScheduleDialog").then((m) => ({ default: m.ScheduleDialog })),
 );
 import {
   shallowEqual,
@@ -1756,31 +1758,33 @@ export const WorkspaceView = memo(function WorkspaceView({
       {activeWs && <Rail className="side-rail" items={railItems} />}
 
       {scheduleDialog && activeWs?.id === scheduleDialog.workspaceId && scheduleAvailable && (
-        <ScheduleDialog
-          agents={activeWs.agents}
-          defaultAgentId={scheduleDialog.agentId}
-          initialText={scheduleDialog.initialText}
-          connected={connected}
-          onClose={() =>
-            setScheduleDialog((current) => (current === scheduleDialog ? null : current))
-          }
-          onCreate={async (text, runAt, agentId) => {
-            const result = await client.createSchedule(activeWs.id, text, runAt, agentId);
-            if (result.kind === "created") {
-              if (scheduleDialog.sourceDraft !== undefined) {
-                draftStore.clearTextIfMatches(
-                  scheduleDialog.workspaceId,
-                  scheduleDialog.sourceDraft,
-                );
-              }
-              setNotice({
-                tone: "success",
-                title: `Message scheduled for ${formatScheduleTime(result.runAt)}.`,
-              });
+        <Suspense fallback={null}>
+          <LazyScheduleDialog
+            agents={activeWs.agents}
+            defaultAgentId={scheduleDialog.agentId}
+            initialText={scheduleDialog.initialText}
+            connected={connected}
+            onClose={() =>
+              setScheduleDialog((current) => (current === scheduleDialog ? null : current))
             }
-            return result;
-          }}
-        />
+            onCreate={async (text, runAt, agentId) => {
+              const result = await client.createSchedule(activeWs.id, text, runAt, agentId);
+              if (result.kind === "created") {
+                if (scheduleDialog.sourceDraft !== undefined) {
+                  draftStore.clearTextIfMatches(
+                    scheduleDialog.workspaceId,
+                    scheduleDialog.sourceDraft,
+                  );
+                }
+                setNotice({
+                  tone: "success",
+                  title: `Message scheduled for ${formatScheduleTime(result.runAt)}.`,
+                });
+              }
+              return result;
+            }}
+          />
+        </Suspense>
       )}
     </>
   );

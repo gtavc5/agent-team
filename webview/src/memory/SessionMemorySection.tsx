@@ -8,21 +8,22 @@ import {
   patchMemoryCard,
   setSessionBlock,
 } from "./api";
-import { cardHeadline, ErrorBanner, PanelButton, SectionHeader } from "./primitives";
+import { Icon } from "../ui/Icon";
+import { Disclosure, cardHeadline, ErrorBanner, PanelButton } from "./primitives";
 import "./SessionMemorySection.css";
 
 interface SessionMemorySectionProps {
   workspaceId: string;
   agentId: string;
-  connected: boolean;
-  refreshToken: number;
-  refreshVersion: number;
+  refreshVersion: number | null;
   summaryRevision: number;
   onCardsChanged: () => void;
   onOpenSandbox: () => void;
 }
 
 const actionLabels = { injected: "Injected", skipped: "Skipped", revoked: "Revoked" };
+
+const actionIcons = { injected: "check", skipped: "next", revoked: "undo" } as const;
 
 function CardActions({
   entry,
@@ -56,12 +57,29 @@ function CardActions({
   }
 
   return (
-    <details className="mem-trace-entry">
-      <summary>
-        {"action" in entry && <strong>{actionLabels[entry.action]} </strong>}
-        {cardHeadline(entry)} <span className="mem-muted">v{entry.version}</span>
-        {"reason" in entry && <span className="mem-muted"> · {entry.reason}</span>}
-      </summary>
+    <Disclosure
+      className="mem-trace-entry"
+      icon={"action" in entry ? actionIcons[entry.action] : "pin"}
+      label={
+        <>
+          <span className="mem-entry-title">
+            {"action" in entry && (
+              <span className="mem-pill" data-action={entry.action}>
+                {actionLabels[entry.action]}
+              </span>
+            )}
+            {cardHeadline(entry)}
+            <span className="mem-muted tnum">v{entry.version}</span>
+            {"protected" in entry && entry.protected && (
+              <span title="Protected">
+                <Icon name="shield" />
+              </span>
+            )}
+          </span>
+          {"reason" in entry && <span className="mem-muted">{entry.reason}</span>}
+        </>
+      }
+    >
       <div className="mem-trace-body">
         {editing ? (
           <>
@@ -77,6 +95,7 @@ function CardActions({
             </label>
             <div className="mem-detail-actions">
               <PanelButton
+                icon="check"
                 disabled={busy || !draft.trim() || editing.content === draft.trim()}
                 onClick={() =>
                   void perform(async () => {
@@ -86,7 +105,7 @@ function CardActions({
                       expectedVersion: editing.version,
                     });
                     setEditing(null);
-                    setNotice(`Saved v${updated.version} · Protected`);
+                    setNotice(`Saved v${updated.version} and protected`);
                     onCardsChanged();
                   })
                 }
@@ -94,6 +113,7 @@ function CardActions({
                 Save edit
               </PanelButton>
               <PanelButton
+                icon="close"
                 disabled={busy}
                 onClick={() => {
                   setEditing(null);
@@ -109,6 +129,7 @@ function CardActions({
             <p>{entry.content}</p>
             <div className="mem-detail-actions">
               <PanelButton
+                icon="pen"
                 disabled={busy}
                 onClick={() =>
                   void perform(async () => {
@@ -121,6 +142,29 @@ function CardActions({
                 Edit
               </PanelButton>
               <PanelButton
+                icon="shield"
+                disabled={busy || ("protected" in entry && entry.protected)}
+                title="Protect this version from automatic changes"
+                onClick={() =>
+                  void perform(async () => {
+                    const current = "protected" in entry ? entry : await fetchMemoryCardDetail(id);
+                    if (current.protected && current.version === entry.version) {
+                      setNotice("Already protected");
+                      return;
+                    }
+                    const updated = await patchMemoryCard(id, {
+                      protected: true,
+                      expectedVersion: entry.version,
+                    });
+                    setNotice(`Protected v${updated.version}`);
+                    onCardsChanged();
+                  })
+                }
+              >
+                {"protected" in entry && entry.protected ? "Protected" : "Protect"}
+              </PanelButton>
+              <PanelButton
+                icon="archive"
                 disabled={busy}
                 title="Supersede this version in the global library"
                 onClick={() =>
@@ -137,6 +181,7 @@ function CardActions({
                 Mark Superseded
               </PanelButton>
               <PanelButton
+                icon={blocked ? "undo" : "rejected"}
                 disabled={busy}
                 onClick={() => void perform(() => onBlock(id, !blocked))}
               >
@@ -152,7 +197,7 @@ function CardActions({
           </span>
         )}
       </div>
-    </details>
+    </Disclosure>
   );
 }
 
@@ -169,7 +214,10 @@ function BlockedCard({
   return (
     <div className="mem-detail-actions">
       <span>{title}</span>
-      <PanelButton onClick={() => void onBlock(id, false).catch((err) => setError(String(err)))}>
+      <PanelButton
+        icon="undo"
+        onClick={() => void onBlock(id, false).catch((err) => setError(String(err)))}
+      >
         Unblock
       </PanelButton>
       {error && <ErrorBanner message={error} />}
@@ -197,8 +245,7 @@ function QuickCorrection({ onCardsChanged }: { onCardsChanged: () => void }) {
     }
   }
   return (
-    <details className="mem-trace-correction">
-      <summary>Quick Correction</summary>
+    <Disclosure className="mem-trace-correction" label="Quick Correction" icon="pen">
       <div className="mem-trace-body">
         <label>
           Add a protected behavior card to the global library
@@ -213,7 +260,7 @@ function QuickCorrection({ onCardsChanged }: { onCardsChanged: () => void }) {
           />
         </label>
         <div className="mem-detail-actions">
-          <PanelButton disabled={busy || !draft.trim()} onClick={() => void save()}>
+          <PanelButton icon="check" disabled={busy || !draft.trim()} onClick={() => void save()}>
             Save correction
           </PanelButton>
           {saved && (
@@ -224,7 +271,7 @@ function QuickCorrection({ onCardsChanged }: { onCardsChanged: () => void }) {
         </div>
         {error && <ErrorBanner message={error} />}
       </div>
-    </details>
+    </Disclosure>
   );
 }
 
@@ -235,14 +282,13 @@ function metric(value: number | null) {
 export function SessionMemorySection({
   workspaceId,
   agentId,
-  connected,
-  refreshToken,
   refreshVersion,
   summaryRevision,
   onCardsChanged,
   onOpenSandbox,
 }: SessionMemorySectionProps) {
   const client = useServerClient();
+  const [expanded, setExpanded] = useState(true);
   const [trace, setTrace] = useState<SessionMemoryTrace | null>(null);
   const [error, setError] = useState("");
   const [revision, setRevision] = useState(0);
@@ -260,7 +306,7 @@ export function SessionMemorySection({
     [client, workspaceId, agentId],
   );
   useEffect(() => {
-    if (!agentId) return;
+    if (!agentId || refreshVersion === null) return;
     const controller = new AbortController();
     const { signal } = controller;
     setError("");
@@ -272,7 +318,7 @@ export function SessionMemorySection({
         if (!signal.aborted) setError(String(err));
       });
     return () => controller.abort();
-  }, [workspaceId, agentId, connected, refreshToken, refreshVersion, summaryRevision, revision]);
+  }, [workspaceId, agentId, refreshVersion, summaryRevision, revision]);
 
   async function onBlock(id: string, blocked: boolean) {
     await setSessionBlock(workspaceId, agentId, id, blocked);
@@ -293,62 +339,122 @@ export function SessionMemorySection({
 
   return (
     <section className="mem-section mem-session-trace" aria-label="Session memory">
-      <SectionHeader
-        title="Session Memory"
-        trailing={
-          <PanelButton onClick={onOpenSandbox} className="btn-quiet">
-            Try Sandbox
-          </PanelButton>
-        }
-      />
-      {error && <ErrorBanner message={error} actionLabel="Retry" onAction={reload} />}
-      {!agentId ? (
-        <p className="mem-muted">No agent selected.</p>
-      ) : !trace ? (
-        !error && <p className="mem-muted">Loading session memory…</p>
-      ) : (
-        <>
-          {trace.unsupported ? (
-            <p className="mem-muted">Recall is unavailable for this agent.</p>
+      <div className="mem-sec-head">
+        <button
+          type="button"
+          className="mem-fold"
+          aria-expanded={expanded}
+          onClick={() => setExpanded(!expanded)}
+        >
+          <Icon name="sparkles" />
+          <span className="mem-sec-title">Session Memory</span>
+          <Icon className="mem-caret" name="chevron" />
+        </button>
+        <PanelButton icon="search" onClick={onOpenSandbox} className="btn-inline btn-quiet">
+          Try Sandbox
+        </PanelButton>
+      </div>
+      <div className="mem-fold-body" inert={!expanded} aria-hidden={!expanded}>
+        <div>
+          {error && <ErrorBanner message={error} actionLabel="Retry" onAction={reload} />}
+          {!agentId ? (
+            <p className="mem-muted">No agent selected.</p>
+          ) : !trace ? (
+            !error && <p className="mem-muted">Loading session memory…</p>
           ) : (
-            <details>
-              <summary>Active Core · {trace.core.length}</summary>
-              {trace.core.map(renderEntry)}
-            </details>
-          )}
-          {trace.blockedIds.length > 0 && (
-            <details>
-              <summary>Blocked in session · {trace.blockedIds.length}</summary>
-              {trace.blockedIds.map((id) => (
-                <BlockedCard key={id} id={id} title={trace.blockedTitles[id]} onBlock={onBlock} />
-              ))}
-            </details>
-          )}
-          {trace.turns.length === 0 && <p className="mem-muted">No turns recorded yet.</p>}
-          {trace.turns.map((turn, index) => (
-            <details key={turn.id} open={index === 0} className="mem-trace-turn">
-              <summary>
-                {index === 0 ? "Latest turn" : "Turn"} · {new Date(turn.createdAt).toLocaleString()}
-              </summary>
-              <div className="mem-trace-metrics mem-muted tnum">
-                <span>Stable prefix {metric(turn.stablePrefixBytes)} B</span>
-                <span>Cache read {metric(turn.cacheRead)} tokens</span>
-                <span>New input {metric(turn.input)} tokens</span>
-              </div>
-              {turn.vectorFallback && (
-                <p className="mem-muted">
-                  {turn.vectorFallback === "timeout"
-                    ? "Semantic search timed out."
-                    : "Semantic search unavailable."}{" "}
-                  Used text search.
-                </p>
+            <>
+              {trace.unsupported ? (
+                <p className="mem-muted">Recall is unavailable for this agent.</p>
+              ) : (
+                <Disclosure
+                  icon="pin"
+                  label={
+                    <>
+                      Active Core <span className="mem-pill tnum">{trace.core.length}</span>
+                    </>
+                  }
+                >
+                  {trace.core.length ? (
+                    trace.core.map(renderEntry)
+                  ) : (
+                    <p className="mem-muted">Pin a card to include it in every turn.</p>
+                  )}
+                </Disclosure>
               )}
-              {turn.entries.map(renderEntry)}
-            </details>
-          ))}
-        </>
-      )}
-      <QuickCorrection onCardsChanged={onCardsChanged} />
+              {trace.blockedIds.length > 0 && (
+                <Disclosure
+                  icon="rejected"
+                  label={
+                    <>
+                      Blocked in session{" "}
+                      <span className="mem-pill tnum">{trace.blockedIds.length}</span>
+                    </>
+                  }
+                >
+                  {trace.blockedIds.map((id) => (
+                    <BlockedCard
+                      key={id}
+                      id={id}
+                      title={trace.blockedTitles[id]}
+                      onBlock={onBlock}
+                    />
+                  ))}
+                </Disclosure>
+              )}
+              {trace.turns.length === 0 && <p className="mem-muted">No turns recorded yet.</p>}
+              {trace.turns.map((turn, index) => (
+                <Disclosure
+                  key={turn.id}
+                  defaultOpen={index === 0}
+                  className="mem-trace-turn"
+                  icon="clock"
+                  label={
+                    <span className="mem-entry-title">
+                      {index === 0 ? "Latest turn" : "Turn"}
+                      <time className="mem-muted tnum">
+                        {new Date(turn.createdAt).toLocaleString(undefined, {
+                          dateStyle: "short",
+                          timeStyle: "short",
+                        })}
+                      </time>
+                      {turn.vectorFallback && (
+                        <span className="mem-pill mem-pill-warn">
+                          <Icon name="alert" /> Text fallback
+                        </span>
+                      )}
+                    </span>
+                  }
+                >
+                  <div className="mem-trace-metrics mem-muted tnum">
+                    <span>
+                      <Icon name="pin" />
+                      Stable prefix {metric(turn.stablePrefixBytes)} B
+                    </span>
+                    <span>
+                      <Icon name="refresh" />
+                      Cache read {metric(turn.cacheRead)} tokens
+                    </span>
+                    <span>
+                      <Icon name="input" />
+                      New input {metric(turn.input)} tokens
+                    </span>
+                  </div>
+                  {turn.vectorFallback && (
+                    <p className="mem-muted">
+                      {turn.vectorFallback === "timeout"
+                        ? "Semantic search timed out."
+                        : "Semantic search unavailable."}{" "}
+                      Used text search.
+                    </p>
+                  )}
+                  {turn.entries.map(renderEntry)}
+                </Disclosure>
+              ))}
+            </>
+          )}
+          <QuickCorrection onCardsChanged={onCardsChanged} />
+        </div>
+      </div>
     </section>
   );
 }

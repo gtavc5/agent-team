@@ -41,7 +41,11 @@ export interface UpsertImportedCardInput {
   content: string;
   scopeCondition: string;
   durability: string;
+  status?: MemoryStatus;
+  supersededBy?: string | null;
   alwaysOnCore: boolean;
+  protected?: boolean;
+  version?: number;
   origin: MemoryOrigin;
   asOf: string | null;
   asOfRange: string | null;
@@ -51,6 +55,7 @@ export interface UpsertImportedCardInput {
   projectScope: string | null;
   projectGuess?: string | null;
   sourceIds: string[];
+  lineageEdges?: Array<{ sourceId: string; relation: string }>;
 }
 
 export interface VectorSlab {
@@ -216,6 +221,8 @@ export class MemoryConflictError extends Error {
   }
 }
 
+export class MemoryStateConflictError extends Error {}
+
 export class MemoryStore {
   readonly db: DatabaseSync;
   readonly dbPath: string;
@@ -354,6 +361,14 @@ export class MemoryStore {
     this.db.close();
   }
 
+  syncCardFts(id: string, title: string, content: string, scopeCondition: string): void {
+    this.syncFtsRow(id, title, content, scopeCondition);
+  }
+
+  invalidateVectorCache(): void {
+    this.embeddingGeneration++;
+  }
+
   private syncFtsRow(id: string, title: string, content: string, scopeCondition: string): void {
     this.db.prepare("DELETE FROM memories_fts WHERE memory_id = ?").run(id);
     const searchText = cardIndexText({ title, content, scopeCondition });
@@ -425,6 +440,85 @@ export class MemoryStore {
       .all(...prefixArgs, ...filterArgs, limit, offset) as unknown as MemoryRow[];
 
     return { cards: rows.map(rowToCard), total };
+  }
+
+  listAllCards(
+    filter: { status?: "all" | MemoryStatus; track?: "all" | MemoryTrack } = {},
+    activeModelId: string | null = null,
+  ): MemoryCard[] {
+    const where: string[] = [];
+    const filterArgs: string[] = [];
+    if (filter.track && filter.track !== "all") {
+      where.push("m.track = ?");
+      filterArgs.push(filter.track);
+    }
+    if (filter.status && filter.status !== "all") {
+      where.push("m.status = ?");
+      filterArgs.push(filter.status);
+    }
+    const whereClause = where.length ? `WHERE ${where.join(" AND ")}` : "";
+    const { sql, prefixArgs } = this.selectCardSql(activeModelId);
+    const rows = this.db
+      .prepare(`${sql} ${whereClause} ORDER BY m.created_at ASC, m.id ASC`)
+      .all(...prefixArgs, ...filterArgs) as unknown as MemoryRow[];
+    return rows.map(rowToCard);
+  }
+
+  /** Export cards with lineage as Channel-A-compatible JSONL for lossless round-trips. */
+  exportCardsJsonl(
+    filter: { status?: "all" | MemoryStatus; track?: "all" | MemoryTrack } = {},
+  ): string {
+    const cards = this.listAllCards(filter, null);
+    if (cards.length === 0) return "";
+    const lineageRows = this.db
+      .prepare(
+        "SELECT memory_id, source_id, relation FROM memory_lineage ORDER BY memory_id ASC, source_id ASC, relation ASC",
+      )
+      .all() as Array<{ memory_id: string; source_id: string; relation: string }>;
+    const lineageMap = new Map<string, Array<{ source_id: string; relation: string }>>();
+    for (const row of lineageRows) {
+      const mid = String(row.memory_id);
+      const entry = { source_id: String(row.source_id), relation: String(row.relation) };
+      const list = lineageMap.get(mid);
+      if (list) list.push(entry);
+      else lineageMap.set(mid, [entry]);
+    }
+    return (
+      cards
+        .map((c) => {
+          const edges = lineageMap.get(c.id) ?? [];
+          return JSON.stringify({
+            id: c.id,
+            track: c.track,
+            category: c.category,
+            title: c.title,
+            content: c.content,
+            scope_condition: c.scopeCondition,
+            durability: c.durability,
+            status: c.status,
+            superseded_by: c.supersededBy,
+            always_on_core: c.alwaysOnCore,
+            protected: c.protected,
+            version: c.version,
+            import_record_key: c.importRecordKey,
+            origin: c.origin,
+            as_of: c.asOf,
+            as_of_range: c.asOfRange,
+            source_sent_at: c.sourceSentAt,
+            source_tz: c.sourceTz,
+            confidence: c.confidence,
+            project_scope: c.projectScope,
+            source_ids: [...new Set(edges.map((e) => e.source_id))],
+            lineage_edges: edges,
+          });
+        })
+        .join("\n") + "\n"
+    );
+  }
+
+  /** Restore an archived or superseded card back to active status and clear superseded_by. */
+  restoreCard(id: string, activeModelId: string | null = null): MemoryCard | null {
+    return this.patchCard(id, { status: "active", supersededBy: null }, activeModelId);
   }
 
   getCard(id: string, activeModelId: string | null = null): MemoryCard | null {
@@ -748,7 +842,7 @@ export class MemoryStore {
         status, superseded_by, always_on_core, protected, version,
         import_record_key, origin, as_of, as_of_range, source_sent_at, source_tz,
         confidence, project_scope, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'active', NULL, ?, 0, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     // Scope is not indexed text. Preserve embeddings and the date used
     // for fact recency when correcting only a mistaken scope.
@@ -771,7 +865,7 @@ export class MemoryStore {
     );
     const deleteEmb = this.db.prepare("DELETE FROM memory_embeddings WHERE memory_id = ?");
     const insertLineage = this.db.prepare(
-      "INSERT OR IGNORE INTO memory_lineage(memory_id, source_id, relation, created_at) VALUES(?, ?, 'derived_from', ?)",
+      "INSERT OR IGNORE INTO memory_lineage(memory_id, source_id, relation, created_at) VALUES(?, ?, ?, ?)",
     );
 
     this.db.exec("BEGIN IMMEDIATE");
@@ -790,6 +884,13 @@ export class MemoryStore {
         const targetId = existing?.id ?? rec.id;
         const action = importedCardAction(existing, rec, options.overwriteProtected === true);
         if (!existing) {
+          const initialStatus = rec.status ?? "active";
+          const initialSupersededBy = rec.supersededBy ?? null;
+          const initialProtected = rec.protected ? 1 : 0;
+          const initialVersion =
+            typeof rec.version === "number" && Number.isInteger(rec.version) && rec.version >= 1
+              ? rec.version
+              : 1;
           insertMem.run(
             rec.id,
             rec.track,
@@ -798,7 +899,11 @@ export class MemoryStore {
             rec.content,
             rec.scopeCondition,
             rec.durability,
+            initialStatus,
+            initialSupersededBy,
             rec.alwaysOnCore ? 1 : 0,
+            initialProtected,
+            initialVersion,
             rec.importRecordKey,
             rec.origin,
             rec.asOf,
@@ -819,7 +924,7 @@ export class MemoryStore {
             }),
           );
           created++;
-          affectedIds.push(targetId);
+          if (initialStatus === "active") affectedIds.push(targetId);
         } else if (action === "protected_skip") {
           protectedSkipped++;
         } else if (action === "matching_guess" && options.reconcileProjectGuesses === true) {
@@ -867,10 +972,15 @@ export class MemoryStore {
         if (existing?.scope_unverified && rec.projectScope && action !== "protected_skip")
           confirmScope.run(targetId);
 
-        for (const sourceId of rec.sourceIds) {
-          const clean = sourceId.trim();
+        const edges =
+          rec.lineageEdges && rec.lineageEdges.length > 0
+            ? rec.lineageEdges
+            : rec.sourceIds.map((sourceId) => ({ sourceId, relation: "derived_from" }));
+        for (const edge of edges) {
+          const clean = edge.sourceId.trim();
+          const relation = edge.relation.trim() || "derived_from";
           if (!clean) continue;
-          const res = insertLineage.run(targetId, clean, now);
+          const res = insertLineage.run(targetId, clean, relation, now);
           if (Number(res.changes) > 0) lineageEdgesRecorded++;
         }
       }
@@ -1193,6 +1303,13 @@ export class MemoryStore {
     return rows.map(rowToJob);
   }
 
+  listJobsByKind(kind: MemoryJobKind, limit = 20): MemoryJobSummary[] {
+    const rows = this.db
+      .prepare("SELECT * FROM memory_jobs WHERE kind = ? ORDER BY started_at DESC LIMIT ?")
+      .all(kind, Math.max(1, Math.min(100, limit))) as unknown as JobRow[];
+    return rows.map(rowToJob);
+  }
+
   getWatermark(scopeKey: string): string | null {
     const row = this.db
       .prepare("SELECT cursor FROM memory_watermarks WHERE scope_key = ?")
@@ -1207,5 +1324,28 @@ export class MemoryStore {
          ON CONFLICT(scope_key) DO UPDATE SET cursor = excluded.cursor, updated_at = excluded.updated_at`,
       )
       .run(scopeKey, cursor, Date.now());
+  }
+
+  deleteWatermark(scopeKey: string): void {
+    this.db.prepare("DELETE FROM memory_watermarks WHERE scope_key = ?").run(scopeKey);
+  }
+
+  listWatermarksByPrefix(
+    prefix: string,
+  ): Array<{ scopeKey: string; cursor: string; updatedAt: number }> {
+    const rows = this.db
+      .prepare(
+        "SELECT scope_key, cursor, updated_at FROM memory_watermarks WHERE scope_key LIKE ? ESCAPE '\\' ORDER BY updated_at DESC",
+      )
+      .all(`${prefix.replace(/[\\%_]/g, "\\$&")}%`) as Array<{
+      scope_key: string;
+      cursor: string;
+      updated_at: number;
+    }>;
+    return rows.map((r) => ({
+      scopeKey: String(r.scope_key),
+      cursor: String(r.cursor),
+      updatedAt: Number(r.updated_at),
+    }));
   }
 }

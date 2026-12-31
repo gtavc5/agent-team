@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import type {
   MemoryCard,
+  MemoryRetrievalSettings,
   MemoryCardCreate,
   MemoryWsEvent,
   MemoryTraceEntry,
@@ -11,13 +12,12 @@ import type {
 import type { PanelToolset, PiMemoryPlan, PiMemoryRequest } from "../session/panel-tools";
 import { replayTextTokens } from "../session/pi-token-estimate";
 import { renderCardForPrompt } from "./render";
-import { loadStoredMemorySettings } from "./settings";
 import { searchMemories } from "./retrieval";
 import type { MemoryStore } from "./store";
 import type { QueryEmbedder } from "./retrieval";
 
 interface RecallHost {
-  baseDir: string;
+  readonly retrieval: MemoryRetrievalSettings;
   store: MemoryStore;
   embedder: QueryEmbedder;
   createCard(input: MemoryCardCreate): MemoryCard;
@@ -178,7 +178,7 @@ export class SessionRecall {
           shape: { query: z.string().trim().min(1), include_archive: z.boolean().optional() },
           handler: async ({ query, include_archive }) => {
             const state = current();
-            const settings = loadStoredMemorySettings(service.baseDir).retrieval;
+            const settings = service.retrieval;
             const results: string[] = [];
             for (const archived of include_archive === true ? [false, true] : [false]) {
               const { hits } = await searchMemories(
@@ -262,7 +262,7 @@ export class SessionRecall {
     state: SessionState,
     projectId?: string,
   ): Promise<PiMemoryPlan> {
-    const settings = loadStoredMemorySettings(this.service.baseDir).retrieval;
+    const settings = this.service.retrieval;
     const result = { traceId: turn.id, prefix: "", tail: "" };
     const skipped = (card: MemoryCard, reason: string) => {
       if (turn.entries.filter((e) => e.action === "skipped").length < settings.maxCards)

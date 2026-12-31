@@ -3,7 +3,6 @@ import { cardContentHash } from "../../src/memory/render";
 import { closeLoopback, listenOnLoopback } from "./helpers/http-test-scenarios";
 import { stream } from "@earendil-works/pi-ai/api/openai-responses";
 import { compactionSession, offlineRuntime } from "./helpers/pi-compaction";
-import { PanelBridge } from "../../src/session/panel-bridge";
 import { MemoryService } from "../../src/memory/service";
 import { once } from "node:events";
 import { lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
@@ -374,6 +373,7 @@ it("picks up a host login once in a running managed Pi session", async () => {
   const token = bridge.registerSession({ getToolset: () => null });
   vi.stubEnv("YAAT_PANEL_PORT", String((await bridge.listen()).port));
   vi.stubEnv("YAAT_PANEL_TOKEN", token);
+  vi.stubEnv("YAAT_PANEL_OWNER", undefined);
   vi.stubEnv("PI_SUBAGENT_CHILD", undefined);
   vi.stubEnv("YAAT_PI_SUBAGENTS_ROOT", undefined);
   vi.stubEnv("PI_CODING_AGENT_DIR", agentDir);

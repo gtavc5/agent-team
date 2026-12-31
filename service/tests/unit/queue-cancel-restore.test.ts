@@ -1,7 +1,7 @@
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import type { BoundarySteer } from "../../src/session/handle";
 import { makeUserMessage } from "../../src/workspace/dispatcher";
-import { Workspace } from "../../src/workspace/workspace";
+import { Workspace, type WorkspaceCallbacks } from "../../src/workspace/workspace";
 import { mkdirSync, renameSync, rmdirSync } from "node:fs";
 import { testDirectory } from "./helpers/temp-directory";
 import { yaatLayout } from "../../src/storage/layout";
@@ -9,7 +9,7 @@ import { saveWorkspace, saveIndex, loadAll, closeHistory } from "../../src/works
 import type { WorkspaceState } from "../../src/workspace/types";
 import { summarizeMessages, wireMessage } from "../../src/workspace/summary";
 import { FakeHost, FakeSession } from "./fakes";
-import { createWorkspace, workspaceCallbacks } from "./helpers/workspace-fixture";
+import { createWorkspace } from "./helpers/workspace-fixture";
 
 async function boundaryQueue(explicitOnly = false, projectFirst = false) {
   const host = new FakeHost();

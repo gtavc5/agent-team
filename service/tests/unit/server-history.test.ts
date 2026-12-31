@@ -17,6 +17,7 @@ import { DatabaseSync } from "node:sqlite";
 import type { Message, MessageQuote, WorkspaceState } from "../../src/workspace/types";
 import { historyKey } from "../../src/session/acp/capabilities";
 import { historyReferences, readHistoryPart } from "../../src/project/history-references";
+import { yaatLayout } from "../../src/storage/layout";
 import { ProjectStore } from "../../src/project/store";
 
 import type { StreamEvent } from "../../src/session/types";
@@ -158,13 +159,146 @@ async function sendQuote({ send, next }: Running, overrides: Partial<MessageQuot
   return (await next("new_message")).message as Message;
 }
 
+function seedMemory(workspaces: ReturnType<typeof ws>[]) {
+  const fixture = seed(workspaces);
+  fs.appendFileSync(yaatLayout(fixture.base).configFile, "\n[memory]\nenabled = true\n");
+  return fixture;
+}
+
+it("keeps token summaries available without opening memory or capturing queued input by default", async () => {
+  useFakeSessions();
+  const chat = ws("ws-a", firstTurn);
+  const model = "openai-codex/gpt-6-astra";
+  chat.state.agents[0].model = model;
+  Object.assign(chat.state.agents[0].session.config, { backend: "pi", model });
+  const empty = ws("empty", []);
+  empty.state.agents = [];
+  const fixture = seed([chat, empty]);
+  const layout = yaatLayout(fixture.base);
+  await using running = await start(fixture);
+  const url = `http://127.0.0.1:${running.port}/api/memory/`;
+  for (const [route, method] of [
+    ["stats", "GET"],
+    ["embedder/download", "POST"],
+    ["sessions/ws-a/trace", "GET"],
+  ]) {
+    const res = await fetch(url + route, { method });
+    expect(res.status).toBe(503);
+    expect(await res.json()).toEqual({ error: "Memory is disabled in config", disabled: true });
+  }
+  const summary = async (id: string): Promise<unknown> => {
+    const response = await fetch(url + "session-summary?workspaceId=" + id);
+    expect(response.status).toBe(200);
+    return response.json();
+  };
+  expect(await summary("ws-a")).toMatchObject({
+    memoryEnabled: false,
+    selectedAgentId: "a-1",
+    agents: [{ agentId: "a-1", liveContext: occupancy }],
+  });
+  expect(await summary("empty")).toMatchObject({
+    memoryEnabled: false,
+    selectedAgentId: null,
+    agents: [],
+  });
+  const session = running.session();
+  expect(session.panelTools).toBeDefined();
+  expect(session.panelTools?.memory).toBeUndefined();
+  expect(session.panelTools?.tools.filter((tool) => tool.name.startsWith("memory_")) ?? []).toEqual(
+    [],
+  );
+  const delivered = "Remember that I prefer short reviews.";
+  running.send({
+    type: "send_message",
+    workspaceId: "ws-a",
+    content: delivered,
+    authoredStart: 0,
+    sourceTz: "UTC",
+  });
+  await running.next("new_message");
+  await vi.waitFor(() => expect(session.sent).toEqual([delivered]));
+  const content = "Remember that I prefer blue.";
+  running.send({
+    type: "send_message",
+    workspaceId: "ws-a",
+    content,
+    authoredStart: 0,
+    sourceTz: "UTC",
+  });
+  await running.wait((f) => f.type === "new_message" && (f.message as Message).content === content);
+  const draft = running.live().messages.find((message) => message.content === content);
+  expect(draft).toMatchObject({ content, status: "queued" });
+  expect(draft).not.toHaveProperty("pendingSubmission");
+  expect(fs.existsSync(layout.memoryFile)).toBe(false);
+  expect(fs.existsSync(layout.memorySettingsFile)).toBe(false);
+});
+
+it("ignores unavailable memory storage when explicitly disabled", async () => {
+  const fixture = seed([ws("ws-a", [])]);
+  const layout = yaatLayout(fixture.base);
+  fs.appendFileSync(layout.configFile, "\n[memory]\nenabled = false\n");
+  fs.mkdirSync(layout.memoryFile, { recursive: true });
+  fs.mkdirSync(layout.memorySettingsFile);
+  await using running = await start(fixture);
+  expect(running.live().id).toBe("ws-a");
+});
+
+it("applies TOML retrieval defaults on restart without copying them into saved settings", async () => {
+  const fixture = seedMemory([ws("ws-a", [])]);
+  const layout = yaatLayout(fixture.base);
+  {
+    await using running = await start(fixture);
+    await running.server["memory"]!.updateSettings({
+      embedderMode: "fts-only",
+      retrieval: { maxCards: 4 },
+    });
+  }
+  fs.appendFileSync(
+    layout.configFile,
+    "max_cards=2\nbudget_chars=500\nmin_score=0\nmmr_lambda=0.6\nfact_recency_half_life_days=30\n",
+  );
+  {
+    await using running = await start(fixture);
+    const url = `http://127.0.0.1:${running.port}/api/memory/`;
+    expect(await (await fetch(url + "session-summary?workspaceId=ws-a")).json()).toMatchObject({
+      memoryEnabled: true,
+    });
+    const memory = running.server["memory"]!;
+    const updated = await memory.updateSettings({ retrieval: { layout: "prefix" } });
+    expect(updated.settings.retrieval).toMatchObject({
+      maxCards: 2,
+      budgetChars: 500,
+      minScoreHybrid: 0,
+      minScoreFts: 0,
+      mmrLambda: 0.6,
+      factRecencyHalfLifeDays: 30,
+      layout: "prefix",
+    });
+    expect(JSON.parse(fs.readFileSync(layout.memorySettingsFile, "utf8"))).toMatchObject({
+      retrieval: { maxCards: 4 },
+    });
+    const asOf = new Date(Date.now() - 30 * 86400000).toISOString().slice(0, 10);
+    memory.createCard({ track: "fact", content: "Blue wallpaper", asOf });
+    const search = await memory.searchSandbox({ lastUserTurn: "wallpaper" });
+    expect(search.meta).toMatchObject({ maxCards: 2, budgetChars: 500 });
+    // The date has day precision, so the card is 30 to 31 days old.
+    expect(search.hits[0].recencyBoost).toBeLessThanOrEqual(0.03);
+    expect(search.hits[0].recencyBoost).toBeGreaterThan(0.029);
+    await memory.updateSettings({ retrieval: { maxCards: 1 } });
+    expect(memory.getSettings().settings.retrieval.maxCards).toBe(1);
+  }
+  await using running = await start(fixture);
+  expect(running.server["memory"]!.getSettings().settings.retrieval.maxCards).toBe(2);
+});
+
 it("gates memory on the current Pi provider across same-session switches", async () => {
+  useFakeSessions();
   const chat = ws("ws-a", []);
   const model = "antigravity-acp/gemini-3-pro";
   const agent = chat.state.agents[0];
   agent.model = model;
   Object.assign(agent.session.config, { backend: "pi", model });
-  await using running = await start(seed([chat]));
+  await using running = await start(seedMemory([chat]));
   const session = running.session();
   expect(session.getState().config.backend).toBe("pi");
   session.setModel("openai-codex/gpt-6-astra", undefined, false);
@@ -176,10 +310,10 @@ it("gates memory on the current Pi provider across same-session switches", async
 });
 
 it("keeps a block local to the same workspace agent across server restore", async () => {
-  const fixture = seed([ws("ws-a", []), ws("ws-b", [])]);
+  const fixture = seedMemory([ws("ws-a", []), ws("ws-b", [])]);
   {
     await using running = await start(fixture);
-    const memory = running.server["memory"];
+    const memory = running.server["memory"]!;
     memory.createCard({
       id: "core",
       alwaysOnCore: true,
@@ -189,7 +323,7 @@ it("keeps a block local to the same workspace agent across server restore", asyn
     memory.recall.block("ws-a", "a-1", "core");
   }
   await using running = await start(fixture);
-  const memory = running.server["memory"];
+  const memory = running.server["memory"]!;
   expect(memory.recall.trace("ws-a", "a-1")).toMatchObject({ blockedIds: ["core"], core: [] });
   expect(memory.recall.trace("ws-b", "a-1")).toMatchObject({
     blockedIds: [],
@@ -198,13 +332,14 @@ it("keeps a block local to the same workspace agent across server restore", asyn
 });
 
 it("keeps cancelled drafts out of extraction and the Pi memory plan", async () => {
+  useFakeSessions();
   vi.stubEnv("YAAT_MEMORY_EXTRACT_MODEL", undefined);
   const chat = ws("ws-a", []);
   const model = "openai-codex/gpt-6-astra";
   chat.state.agents[0].model = model;
   Object.assign(chat.state.agents[0].session.config, { backend: "pi", model });
-  await using running = await start(seed([chat]));
-  const memory = running.server["memory"];
+  await using running = await start(seedMemory([chat]));
+  const memory = running.server["memory"]!;
   const session = running.session();
   const submit = async (content: string) => {
     const after = running.frames.length;
@@ -255,9 +390,10 @@ it("keeps cancelled drafts out of extraction and the Pi memory plan", async () =
 });
 
 it("extracts only delivered composer prose and advances a per-session cursor on abstention", async () => {
+  useFakeSessions();
   vi.stubEnv("YAAT_MEMORY_EXTRACT_MODEL", undefined);
-  await using running = await start(seed([ws("ws-a", [])]));
-  const memory = running.server["memory"];
+  await using running = await start(seedMemory([ws("ws-a", [])]));
+  const memory = running.server["memory"]!;
   const prefix = "> Remember that I prefer red.\n\n";
   const submit = async (text: string) => {
     running.session().isRunning = false;

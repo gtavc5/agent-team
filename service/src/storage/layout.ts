@@ -275,7 +275,7 @@ export function restrictPiHome(dir: string): void {
   }
 }
 
-export function initializePrivateStorage(layout: YaatLayout): void {
+export function initializePrivateStorage(layout: YaatLayout, memoryEnabled = false): void {
   const { root, projectsDir, stateDir, cacheDir, logsDir, runDir } = layout;
   ensurePrivateDir(root);
   restrictPrivateFile(layout.configFile);
@@ -288,13 +288,13 @@ export function initializePrivateStorage(layout: YaatLayout): void {
     layout.usageFile,
     layout.lifecycleFile,
     layout.telemetryFile,
-    layout.memoryFile,
+    ...(memoryEnabled ? [layout.memoryFile] : []),
   ])
     restrictDatabaseFiles(file, root);
   for (const file of [
     layout.workspaceIndexFile,
     layout.schedulesFile,
-    layout.memorySettingsFile,
+    ...(memoryEnabled ? [layout.memorySettingsFile] : []),
     layout.proxyMetricsFile,
     layout.proxyMetricsRotatedFile,
     path.join(logsDir, "server.out.log"),

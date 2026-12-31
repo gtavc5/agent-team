@@ -1,4 +1,5 @@
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
+import { Icon, type IconName } from "../ui/Icon";
 
 export function formatTokenCount(tokens: number): string {
   if (!Number.isFinite(tokens)) return "0";
@@ -38,16 +39,51 @@ export function cardHeadline(card: { title: string; content: string }): string {
   return clause.length > 48 ? `${clause.slice(0, 48).trimEnd()}…` : clause;
 }
 
+export function Disclosure({
+  label,
+  icon,
+  children,
+  className,
+  defaultOpen = false,
+}: {
+  label: ReactNode;
+  icon: IconName;
+  children: ReactNode;
+  className?: string;
+  defaultOpen?: boolean;
+}) {
+  const [open, setOpen] = useState(defaultOpen);
+  return (
+    <div className={className}>
+      <button
+        type="button"
+        className="mem-fold"
+        aria-expanded={open}
+        onClick={() => setOpen(!open)}
+      >
+        <Icon name={icon} />
+        <span>{label}</span>
+        <Icon className="mem-caret" name="chevron" />
+      </button>
+      <div className="mem-fold-body" inert={!open} aria-hidden={!open}>
+        <div>{children}</div>
+      </div>
+    </div>
+  );
+}
+
 export interface SectionHeaderProps {
+  icon?: IconName;
   title: string;
   subtitle?: ReactNode;
   trailing?: ReactNode;
 }
 
-export function SectionHeader({ title, subtitle, trailing }: SectionHeaderProps) {
+export function SectionHeader({ icon, title, subtitle, trailing }: SectionHeaderProps) {
   return (
     <div className="mem-sec-head">
       <div className="mem-sec-title-group">
+        {icon && <Icon name={icon} />}
         <span className="mem-sec-title">{title}</span>
         {subtitle && <span className="mem-sec-sub tnum">{subtitle}</span>}
       </div>
@@ -57,6 +93,7 @@ export function SectionHeader({ title, subtitle, trailing }: SectionHeaderProps)
 }
 
 export interface PanelButtonProps {
+  icon?: IconName;
   children: ReactNode;
   onClick: () => void;
   disabled?: boolean;
@@ -66,6 +103,7 @@ export interface PanelButtonProps {
 }
 
 export function PanelButton({
+  icon,
   children,
   onClick,
   disabled,
@@ -82,6 +120,7 @@ export function PanelButton({
       disabled={disabled}
       onClick={onClick}
     >
+      {icon && <Icon name={icon} />}
       {children}
     </button>
   );
@@ -112,8 +151,13 @@ export function ErrorBanner({
 }) {
   return (
     <div className="mem-error-banner" role="alert">
+      <Icon name="alert" />
       <span className="mem-error-text">{message}</span>
-      {actionLabel && onAction && <PanelButton onClick={onAction}>{actionLabel}</PanelButton>}
+      {actionLabel && onAction && (
+        <PanelButton icon="refresh" onClick={onAction}>
+          {actionLabel}
+        </PanelButton>
+      )}
     </div>
   );
 }

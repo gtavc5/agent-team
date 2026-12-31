@@ -7,7 +7,6 @@
   overscroll-behavior: contain;
   padding-bottom: var(--space-4);
   color: var(--text-primary);
-  font-family: system-ui, sans-serif;
   font-size: var(--fs-text);
   line-height: 1.5;
   overflow-wrap: anywhere;
@@ -27,6 +26,15 @@
     max-width: min(100%, 40em);
   }
   & .segmented > button {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: var(--space-1);
+    min-height: var(--hit-row);
+    & .icon {
+      width: 14px;
+      height: 14px;
+    }
     flex: 1 1 auto;
     padding-inline: var(--space-1);
     white-space: normal;
@@ -59,8 +67,7 @@
   padding-inline: var(--space-4);
 }
 .mem-token-summary,
-.mem-window,
-.mem-sec-session {
+.mem-window {
   display: flex;
   flex-direction: row;
   align-items: center;
@@ -71,7 +78,12 @@
   text-align: start;
   color: var(--text-secondary);
   font-size: var(--fs-text);
-  & > span:not(.clip, .mem-window) {
+  flex-wrap: wrap;
+  row-gap: var(--space-1);
+  & > :where(span:not(.clip, .mem-window)) {
+    display: flex;
+    align-items: center;
+    gap: var(--space-1);
     white-space: nowrap;
     flex: none;
   }
@@ -93,19 +105,8 @@
 .mem-sec-tokens {
   padding-top: var(--space-1);
 }
-.mem-tokens-body {
-  padding-bottom: var(--space-2);
-}
-.mem-sec-session {
-  min-height: var(--hit-row);
-  font-size: var(--fs-meta);
-  padding-bottom: var(--space-1);
-}
-.mem-core-count {
-  font-weight: 500;
-}
-.mem-sec-session .btn-quiet {
-  margin-inline-start: auto;
+.mem-tokens-body > :last-child {
+  margin-bottom: var(--space-2);
 }
 .mem-library {
   border-top: 1px solid var(--glass-divider);
@@ -117,7 +118,7 @@
   gap: var(--space-3);
 }
 .mem-surface {
-  background: var(--bg-tertiary);
+  background: var(--glass-well);
   border: 1px solid var(--glass-divider);
   border-radius: var(--radius-overlay);
   padding: var(--space-4);
@@ -130,8 +131,6 @@
 .mem-window-row,
 .mem-create-footer,
 .mem-detail-head,
-.mem-file-row,
-.mem-import-actions,
 .mem-job-head,
 .mem-pager,
 .mem-index-row,
@@ -158,7 +157,6 @@
 .mem-window-row,
 .mem-create-footer,
 .mem-detail-head,
-.mem-import-actions,
 .mem-job-head,
 .mem-pager,
 .mem-embedder-status-row,
@@ -167,7 +165,7 @@
 }
 .mem-sec-title-group {
   flex: 1;
-  align-items: baseline;
+  align-items: center;
 }
 .mem-sec-title,
 .mem-card-title,
@@ -223,8 +221,7 @@
 .mem-score-bar > span {
   background: var(--accent);
 }
-.mem-form-row,
-.mem-sandbox-controls {
+.mem-form-row {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: var(--space-2);
@@ -247,6 +244,18 @@
 }
 .mem-meter {
   height: 3px;
+  & > span {
+    transition: width var(--motion-std) var(--ease-out);
+  }
+}
+.mem-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  & .icon {
+    width: 1.1em;
+    height: 1.1em;
+  }
 }
 .mem-pill,
 .mem-term-tag {
@@ -310,22 +319,14 @@
   align-items: center;
   align-self: start;
 }
+.mem-disclosure .icon {
+  transition: transform var(--motion-fast) var(--ease-out);
+}
 .mem-disclosure[aria-expanded="true"] {
   font-weight: 600;
-}
-.mem-search-box {
-  position: relative;
-  flex: 1;
-  display: flex;
-  align-items: center;
-}
-.mem-search-icon {
-  position: absolute;
-  left: var(--space-2);
-  top: 50%;
-  transform: translateY(-50%);
-  color: var(--text-muted);
-  pointer-events: none;
+  & .icon {
+    transform: rotate(90deg);
+  }
 }
 .mem-input,
 .mem-select,
@@ -340,20 +341,6 @@
   border-radius: var(--radius-sm);
   padding: var(--space-1) var(--space-2);
 }
-.mem-search-box {
-  padding-inline-start: 30px;
-  gap: var(--space-1);
-  &:focus-within {
-    outline: 2px solid var(--accent);
-  }
-}
-.mem-search-input {
-  flex: 1;
-  border: 0;
-  outline: 0;
-  padding: 0;
-  background: transparent;
-}
 .mem-textarea {
   resize: vertical;
 }
@@ -362,6 +349,10 @@
   font-family: var(--font-mono);
 }
 .mem-btn-sm {
+  display: inline-flex;
+  justify-content: center;
+  align-items: center;
+  gap: var(--space-1);
   min-height: var(--hit-control);
   padding: var(--space-1) var(--space-2);
   font-size: var(--fs-text);
@@ -375,9 +366,6 @@
   background: var(--glass-well);
   font-size: var(--fs-meta);
 }
-.mem-count-label {
-  white-space: nowrap;
-}
 .mem-hit-score {
   margin-inline-start: auto;
 }
@@ -385,34 +373,6 @@
 .mem-hit-card,
 .mem-pager {
   padding-block: var(--space-2);
-}
-.mem-cards-toolbar {
-  flex-wrap: nowrap;
-}
-.mem-card-filter {
-  width: auto;
-  field-sizing: content;
-}
-.mem-new-btn {
-  min-height: var(--hit-control);
-}
-.mem-cards-list {
-  display: grid;
-  gap: var(--space-3);
-}
-.mem-card-wrap {
-  position: relative;
-  padding: 0;
-  gap: 0;
-}
-.mem-card-row {
-  flex: 1;
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-1);
-  text-align: start;
-  border-radius: inherit;
-  padding: var(--space-3) var(--space-4);
 }
 .mem-card-title {
   font-size: calc(var(--fs-name) + 1px);
@@ -429,51 +389,11 @@
   color: var(--text-secondary);
   -webkit-line-clamp: 3;
 }
-.mem-card-row[aria-expanded="false"] > :first-child {
-  padding-inline-end: calc(2 * var(--hit-row));
-  color: var(--text-strong);
-}
-.mem-card-row-meta {
-  margin-top: auto;
-  padding-top: var(--space-2);
-  gap: var(--space-1);
-}
-.mem-meta-tag {
-  background: var(--glass-well);
-  border-radius: var(--radius-sm);
-  padding: 1px 6px;
-}
-.mem-card-date {
-  margin-inline-start: auto;
-}
-.mem-card-actions {
-  position: absolute;
-  display: flex;
-  right: var(--space-1);
-  top: var(--space-1);
-  & .icon-btn {
-    background: transparent;
-    border-color: transparent;
-    color: var(--text-muted);
-    width: var(--hit-row);
-    height: var(--hit-row);
-  }
-}
 .mem-card-row-top {
   display: flex;
   gap: var(--space-2);
   align-items: center;
   flex-wrap: wrap;
-}
-.mem-card-wrap.selected {
-  border-color: var(--border-strong);
-}
-.mem-cards-inspector {
-  display: none;
-}
-.mem-card-wrap .mem-card-inline-detail {
-  border-top: 1px solid var(--glass-divider);
-  padding: var(--space-3);
 }
 .mem-index-target {
   overflow-wrap: anywhere;
@@ -485,26 +405,8 @@
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
-.mem-lineage-list {
-  list-style: none;
-  padding: 0;
-}
-.mem-lineage-row {
-  padding-block: var(--space-1);
-}
-.mem-settings-footer {
-  align-self: end;
-}
 @media (hover: hover) {
-  .mem-card-wrap:not(:hover, :focus-within) .mem-card-actions {
-    opacity: 0;
-    pointer-events: none;
-  }
-  .mem-card-wrap:hover {
-    border-color: var(--border-strong);
-  }
-  .mem-chip:hover,
-  .mem-card-actions .icon-btn:hover {
+  .mem-chip:hover {
     background: var(--bg-hover);
   }
   .mem-root .btn-quiet:hover {
@@ -518,12 +420,6 @@
   }
 }
 @container (min-width: 760px) {
-  .mem-cards-split:not(.has-selection) .mem-cards-list {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    & > :not(.mem-card-wrap) {
-      grid-column: 1 / -1;
-    }
-  }
   .mem-library:has(.mem-tab-cards) {
     display: grid;
     grid-template-columns: minmax(320px, 2fr) 3fr;
@@ -536,61 +432,106 @@
   .mem-tab-cards {
     display: contents;
   }
-  .mem-cards-toolbar {
-    grid-row: 1;
-    grid-column: 2;
-  }
-  .mem-sandbox-controls {
-    grid-template-columns: minmax(140px, 1.1fr) minmax(110px, 0.9fr) minmax(90px, 0.8fr) auto;
-  }
-  .mem-run-btn {
-    min-width: 92px;
-    padding-inline: var(--space-4);
-  }
   .mem-form-row {
     grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
-  }
-  .mem-cards-split.has-selection {
-    display: grid;
-    grid-template-columns: minmax(280px, 1fr) minmax(340px, 1.25fr);
-    gap: var(--space-4);
-    align-items: start;
-  }
-  .mem-card-inline-detail {
-    display: none;
-  }
-  .mem-cards-inspector {
-    display: flex;
-    flex-direction: column;
-    position: sticky;
-    top: var(--space-3);
-    max-height: calc(100dvh - 140px);
-    overflow-y: auto;
   }
 }
 @container (max-width: 365px) {
   .mem-section {
     padding-inline: var(--space-2);
   }
-  .mem-token-summary,
-  .mem-sec-session {
+  .mem-token-summary {
     gap: var(--space-2);
     font-size: var(--fs-meta);
   }
-  .mem-cache-summary,
+  .mem-token-summary > .mem-cache-summary,
   .mem-count-label {
     display: none;
   }
 }
-@container (max-width: 310px) {
-  .mem-search-icon,
-  .mem-new-btn span {
-    display: none;
+.mem-off {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-3);
+  margin-top: var(--space-2);
+  padding: var(--space-4);
+  border: 1px solid var(--glass-divider);
+  border-radius: var(--radius-overlay);
+  background: var(--glass-well);
+  color: var(--text-secondary);
+  & .icon {
+    margin-top: 2px;
+    color: var(--accent-text);
   }
-  .mem-search-box {
-    padding-inline-start: var(--space-2);
+  & h4 {
+    color: var(--text-strong);
+    font-size: var(--fs-name);
+    margin-bottom: var(--space-1);
   }
-  .mem-new-btn {
-    min-width: var(--hit-control);
+  & code {
+    color: var(--text-strong);
+  }
+}
+.mem-fold {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  width: 100%;
+  min-height: var(--hit-row);
+  border-radius: var(--radius);
+  text-align: start;
+  color: var(--text-secondary);
+  & > .icon {
+    width: 14px;
+    height: 14px;
+  }
+  & .mem-caret {
+    margin-inline-start: auto;
+    transition: transform var(--motion-fast) var(--ease-out);
+  }
+  &[aria-expanded="true"] {
+    color: var(--text-strong);
+    & .mem-caret {
+      transform: rotate(90deg);
+    }
+  }
+  @media (hover: hover) {
+    &:hover {
+      background: var(--bg-hover);
+    }
+  }
+}
+.mem-fold-body {
+  display: grid;
+  grid-template-rows: 1fr;
+  transition:
+    grid-template-rows var(--motion-panel) var(--ease-out),
+    opacity var(--motion-panel) var(--ease-out);
+  & > div {
+    min-height: 0;
+    overflow: clip;
+    overflow-clip-margin: 2px;
+  }
+  &[inert] {
+    grid-template-rows: 0fr;
+    opacity: 0;
+    transition-duration: var(--motion-exit);
+    transition-timing-function: var(--ease-exit);
+  }
+}
+.mem-model-label {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+.mem-error-text {
+  flex: 1;
+}
+@container (width < 360px) {
+  .mem-library > .segmented > button {
+    flex-direction: column;
+    gap: 1px;
+    font-size: var(--fs-tag);
+    padding-inline: 1px;
   }
 }

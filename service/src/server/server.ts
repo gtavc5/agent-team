@@ -90,7 +90,7 @@ export class Server {
   private readonly registry = new WorkspaceRegistry();
   private config: AppConfig;
   private readonly telemetry: TelemetryStore;
-  private readonly memory: MemoryService;
+  private readonly memory?: MemoryService;
   private baseDir: string;
   private statusTimer: ReturnType<typeof setInterval> | null = null;
   private branchTimer: ReturnType<typeof setInterval> | null = null;
@@ -148,18 +148,20 @@ export class Server {
     }
     this.listenHost = host;
     this.browserBridge = new BrowserBridgeController(this.config.browser, repoDir);
-    initializePrivateStorage(layout);
+    initializePrivateStorage(layout, this.config.memory.enabled);
     recoverAttach(baseDir);
     this.baseDir = baseDir;
     this.uploadsDir = layout.uploadsDir;
     ensurePrivateDir(this.uploadsDir, layout.root);
     ensurePrivateDir(layout.runDir, layout.root);
     this.telemetry = new TelemetryStore(baseDir, this.config.telemetry);
-    this.memory = new MemoryService(baseDir, {
-      sessionState: (workspaceId, agentId) => this.registry.any(workspaceId)?.agents.get(agentId),
-      persistSession: (workspaceId) => this.residency.schedule(workspaceId),
-      onEvent: (event) => this.wsHub.broadcastUI({ type: "memory_event", event }),
-    });
+    if (this.config.memory.enabled)
+      this.memory = new MemoryService(baseDir, {
+        config: this.config.memory,
+        sessionState: (workspaceId, agentId) => this.registry.any(workspaceId)?.agents.get(agentId),
+        persistSession: (workspaceId) => this.residency.schedule(workspaceId),
+        onEvent: (event) => this.wsHub.broadcastUI({ type: "memory_event", event }),
+      });
     applyRuntimeEnvironment(this.config.server.proxy);
     process.env.YAAT_ACP_PERMISSIONS = this.config.pi.acp?.permissions ?? "yolo";
     if (this.config.pi.acp?.exclude_builtin_skills !== undefined) {
@@ -271,7 +273,7 @@ export class Server {
         }),
     );
     this.workspaceHub = new WorkspaceHub({
-      onUserSubmission: (source) => this.memory.capture(source),
+      onUserSubmission: this.memory?.capture,
       baseDir,
       uploadsDir: this.uploadsDir,
       registry: this.registry,
@@ -319,19 +321,20 @@ export class Server {
         !providerCapabilities(config?.model?.split("/")[0]).stateful
       );
     };
-    this.projects = new ProjectManager(baseDir, {
-      ...this.workspaceHub.projectHost(),
-      memoryFor: (workspace, agentId) =>
+    const projectHost = this.workspaceHub.projectHost();
+    const memory = this.memory;
+    if (memory)
+      projectHost.memoryFor = (workspace, agentId) =>
         memoryOwner(workspace, agentId)
-          ? this.memory.recall.tools(
+          ? memory.recall.tools(
               workspace.id,
               agentId,
               workspace.projectLink?.projectId,
               () =>
                 supportsRecall(workspace, agentId) && !workspace.isArchived && this.dispatchAllowed,
             )
-          : undefined,
-    });
+          : undefined;
+    this.projects = new ProjectManager(baseDir, projectHost);
     this.asideHub = new AsideHub({
       hydrateAsideQuote: (quote, target) => this.workspaceHub.hydrateAsideQuote(quote, target),
       baseDir,
@@ -745,6 +748,7 @@ export class Server {
       try {
         const next = loadConfig(this.baseDir);
         // Service-level environment is fixed for the lifetime of this process.
+        next.memory = this.config.memory;
         next.browser = this.config.browser;
         next.preview = this.config.preview;
         next.server.proxy = this.config.server.proxy;
@@ -961,7 +965,7 @@ export class Server {
     this.catalog.close();
     this.projects.recovery.close();
     this.telemetry.close();
-    await this.memory.close();
+    await this.memory?.close();
     this.quotaService.stop();
     const retiring = this.deploy?.close();
     if (retiring) await retiring;

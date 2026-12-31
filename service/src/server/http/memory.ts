@@ -1,5 +1,7 @@
 import type * as http from "node:http";
 import type {
+  ChannelBScanRequest,
+  ChannelBSourceType,
   EmbedderMode,
   ImportRequest,
   MemoryCardCreate,
@@ -8,8 +10,10 @@ import type {
   MemoryStatus,
   MemoryTrack,
   RetrievalSandboxRequest,
+  SleepConflictAction,
+  SleepRunRequest,
 } from "../../../../shared/memory";
-import { MemoryConflictError } from "../../memory/store";
+import { MemoryConflictError, MemoryStateConflictError } from "../../memory/store";
 import type { MemoryService } from "../../memory/service";
 import {
   readSessionTokenSummary,
@@ -22,7 +26,7 @@ const MAX_JSON_BODY_BYTES = 1024 * 1024;
 
 export interface MemoryRouteDeps {
   baseDir: string;
-  memory: MemoryService;
+  memory?: MemoryService;
   workspaceSummaryOf?: (workspaceId: string) =>
     | (Omit<LiveWorkspaceSummarySource, "agents"> & {
         projectScope?: string;
@@ -31,6 +35,42 @@ export interface MemoryRouteDeps {
         >;
       })
     | null;
+}
+
+const CHANNEL_B_SOURCES: ReadonlySet<string> = new Set<ChannelBSourceType>([
+  "yaat",
+  "pi_jsonl",
+  "codex_rollout",
+  "claude_code",
+  "alma",
+  "markdown",
+]);
+
+function isChannelBSourceType(raw: unknown): raw is ChannelBSourceType {
+  return typeof raw === "string" && CHANNEL_B_SOURCES.has(raw);
+}
+
+function isValidDistillerMode(raw: unknown): raw is undefined | "offline" | "openai-compatible" {
+  return raw === undefined || raw === "offline" || raw === "openai-compatible";
+}
+
+function isSleepConflictAction(raw: unknown): raw is SleepConflictAction {
+  return raw === "accept" || raw === "reject" || raw === "keep_both";
+}
+
+async function readOptionalJson(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  maxBytes: number,
+): Promise<{ ok: true; value: unknown } | { ok: false }> {
+  const ct = req.headers["content-type"]?.toLowerCase() ?? "";
+  const cl = Number(req.headers["content-length"] ?? "0");
+  if (!ct.includes("application/json") && cl === 0) {
+    return { ok: true, value: undefined };
+  }
+  const parsed = await readJson(req, res, maxBytes);
+  if (!parsed) return { ok: false };
+  return { ok: true, value: parsed.value };
 }
 
 function parseTrack(raw: string | null): "all" | MemoryTrack {
@@ -83,7 +123,12 @@ export async function handleMemoryHttp(
         json(res, 404, { error: "No such workspace" });
         return true;
       }
-      json(res, 200, summary);
+      json(res, 200, { ...summary, memoryEnabled: !!deps.memory });
+      return true;
+    }
+
+    if (!deps.memory) {
+      json(res, 503, { error: "Memory is disabled in config", disabled: true });
       return true;
     }
 
@@ -220,6 +265,209 @@ export async function handleMemoryHttp(
         return true;
       }
       json(res, 405, { error: "Method not allowed" });
+      return true;
+    }
+
+    // Restore archived or superseded card
+    const restoreMatch = /^\/api\/memory\/cards\/([^/]+)\/restore$/.exec(pathname);
+    if (restoreMatch) {
+      if (method !== "POST") {
+        json(res, 405, { error: "Expected POST" });
+        return true;
+      }
+      const id = decodeURIComponent(restoreMatch[1]);
+      const restored = deps.memory.restoreCard(id);
+      if (!restored) {
+        json(res, 404, { error: "Memory card not found" });
+        return true;
+      }
+      json(res, 200, restored);
+      return true;
+    }
+
+    // JSONL Export (round-trippable with Channel A import)
+    if (pathname === "/api/memory/export") {
+      if (method !== "GET") {
+        json(res, 405, { error: "Expected GET" });
+        return true;
+      }
+      const format = (searchParams.get("format") ?? "jsonl").toLowerCase();
+      if (format !== "jsonl") {
+        json(res, 400, { error: `Unsupported export format "${format}" (expected jsonl)` });
+        return true;
+      }
+      const rawStatus = searchParams.get("status");
+      const status: "all" | MemoryStatus =
+        rawStatus === "all" ||
+        rawStatus === "active" ||
+        rawStatus === "archived" ||
+        rawStatus === "superseded"
+          ? rawStatus
+          : "active";
+      const track = parseTrack(searchParams.get("track"));
+      const body = deps.memory.exportCardsJsonl({ status, track });
+      const dateTag = new Date().toISOString().slice(0, 10);
+      res.writeHead(200, {
+        "Content-Type": "application/x-ndjson; charset=utf-8",
+        "Content-Disposition": `attachment; filename="yaat-memories-${dateTag}.jsonl"`,
+        "Cache-Control": "no-store",
+      });
+      res.end(body);
+      return true;
+    }
+
+    // M3: Two-Track Sleep Consolidation
+    if (pathname === "/api/memory/sleep/status") {
+      if (method !== "GET") {
+        json(res, 405, { error: "Expected GET" });
+        return true;
+      }
+      json(res, 200, deps.memory.sleep.getStatus());
+      return true;
+    }
+
+    if (pathname === "/api/memory/sleep/dry-run") {
+      if (method !== "POST") {
+        json(res, 405, { error: "Expected POST" });
+        return true;
+      }
+      const parsed = await readOptionalJson(req, res, MAX_JSON_BODY_BYTES);
+      if (!parsed.ok) return true;
+      const body = (parsed.value as SleepRunRequest | undefined) ?? {};
+      const summary = await deps.memory.sleep.dryRun(body);
+      json(res, 200, summary);
+      return true;
+    }
+
+    if (pathname === "/api/memory/sleep/run") {
+      if (method !== "POST") {
+        json(res, 405, { error: "Expected POST" });
+        return true;
+      }
+      const parsed = await readOptionalJson(req, res, MAX_JSON_BODY_BYTES);
+      if (!parsed.ok) return true;
+      const body = (parsed.value as SleepRunRequest | undefined) ?? {};
+      const job = deps.memory.sleep.startRun(body);
+      json(res, 202, { job });
+      return true;
+    }
+
+    const sleepUndoMatch = /^\/api\/memory\/sleep\/runs\/([^/]+)\/undo$/.exec(pathname);
+    if (sleepUndoMatch) {
+      if (method !== "POST") {
+        json(res, 405, { error: "Expected POST" });
+        return true;
+      }
+      const jobId = decodeURIComponent(sleepUndoMatch[1]);
+      const summary = deps.memory.sleep.undoRun(jobId);
+      json(res, 200, { summary });
+      return true;
+    }
+
+    const conflictResolveMatch = /^\/api\/memory\/sleep\/conflicts\/([^/]+)\/resolve$/.exec(
+      pathname,
+    );
+    if (conflictResolveMatch) {
+      if (method !== "POST") {
+        json(res, 405, { error: "Expected POST" });
+        return true;
+      }
+      const parsed = await readJson(req, res, MAX_JSON_BODY_BYTES);
+      if (!parsed) return true;
+      const body = parsed.value as { action?: unknown };
+      if (!isSleepConflictAction(body?.action)) {
+        json(res, 400, { error: "Expected action: accept | reject | keep_both" });
+        return true;
+      }
+      const proposalId = decodeURIComponent(conflictResolveMatch[1]);
+      const proposal = deps.memory.sleep.resolveConflict(proposalId, body.action);
+      json(res, 200, { proposal });
+      return true;
+    }
+
+    const conflictUndoMatch = /^\/api\/memory\/sleep\/conflicts\/([^/]+)\/undo$/.exec(pathname);
+    if (conflictUndoMatch) {
+      if (method !== "POST") {
+        json(res, 405, { error: "Expected POST" });
+        return true;
+      }
+      const proposalId = decodeURIComponent(conflictUndoMatch[1]);
+      const proposal = deps.memory.sleep.undoConflictResolution(proposalId);
+      json(res, 200, { proposal });
+      return true;
+    }
+
+    // M3: Channel B Raw Transcript Bulk Distillation
+    if (pathname === "/api/memory/channel-b/status") {
+      if (method !== "GET") {
+        json(res, 405, { error: "Expected GET" });
+        return true;
+      }
+      json(res, 200, deps.memory.channelB.getStatus());
+      return true;
+    }
+
+    if (pathname === "/api/memory/channel-b/dry-run") {
+      if (method !== "POST") {
+        json(res, 405, { error: "Expected POST" });
+        return true;
+      }
+      const parsed = await readJson(req, res, MAX_IMPORT_BODY_BYTES);
+      if (!parsed) return true;
+      const body = parsed.value as ChannelBScanRequest;
+      if (!body || !isChannelBSourceType(body.sourceType)) {
+        json(res, 400, { error: "Valid sourceType is required" });
+        return true;
+      }
+      if (!isValidDistillerMode(body.distillerMode)) {
+        json(res, 400, { error: "distillerMode must be offline or openai-compatible" });
+        return true;
+      }
+      const preview = deps.memory.channelB.dryRun(body);
+      json(res, 200, preview);
+      return true;
+    }
+
+    if (pathname === "/api/memory/channel-b/run") {
+      if (method !== "POST") {
+        json(res, 405, { error: "Expected POST" });
+        return true;
+      }
+      const parsed = await readJson(req, res, MAX_IMPORT_BODY_BYTES);
+      if (!parsed) return true;
+      const body = parsed.value as ChannelBScanRequest;
+      if (!body || !isChannelBSourceType(body.sourceType)) {
+        json(res, 400, { error: "Valid sourceType is required" });
+        return true;
+      }
+      if (!isValidDistillerMode(body.distillerMode)) {
+        json(res, 400, { error: "distillerMode must be offline or openai-compatible" });
+        return true;
+      }
+      const job = deps.memory.channelB.startRun(body);
+      json(res, 202, { job });
+      return true;
+    }
+
+    const chbControlMatch = /^\/api\/memory\/channel-b\/jobs\/([^/]+)\/(pause|resume)$/.exec(
+      pathname,
+    );
+    if (chbControlMatch) {
+      if (method !== "POST") {
+        json(res, 405, { error: "Expected POST" });
+        return true;
+      }
+      const jobId = decodeURIComponent(chbControlMatch[1]);
+      const action = chbControlMatch[2];
+      const job =
+        action === "pause"
+          ? deps.memory.channelB.pauseJob(jobId)
+          : deps.memory.channelB.resumeJob(jobId);
+      if (!job) {
+        json(res, 404, { error: "Channel B job not found" });
+        return true;
+      }
+      json(res, 200, { job });
       return true;
     }
 
@@ -369,6 +617,10 @@ export async function handleMemoryHttp(
         code: "version_conflict",
         currentVersion: err.currentVersion,
       });
+      return true;
+    }
+    if (err instanceof MemoryStateConflictError) {
+      json(res, 409, { error: err.message, code: "state_conflict" });
       return true;
     }
     if (err instanceof RangeError) {

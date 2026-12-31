@@ -7,7 +7,8 @@ import type {
   MemorySettingsPatch,
   MemoryStats,
 } from "../../../shared/memory";
-import { SegmentedControl } from "../ui/SegmentedControl";
+import { Icon } from "../ui/Icon";
+import "./LibraryTools.css";
 import {
   cancelMemoryJob,
   triggerDownloadLocalModel,
@@ -15,7 +16,7 @@ import {
   triggerUnloadEmbedder,
   updateMemorySettings,
 } from "./api";
-import { ErrorBanner, PanelButton, SectionHeader } from "./primitives";
+import { Disclosure, ErrorBanner, PanelButton, SectionHeader } from "./primitives";
 
 export interface SettingsTabProps {
   settings: MemorySettings | null;
@@ -56,12 +57,6 @@ export function SettingsTab({
   const [oaApiKeyEnv, setOaApiKeyEnv] = useState(
     settings?.openaiCompatible.apiKeyEnv ?? "YAAT_MEMORY_EMBED_API_KEY",
   );
-  const [budgetChars, setBudgetChars] = useState(settings?.retrieval.budgetChars ?? 2400);
-  const [maxCards, setMaxCards] = useState(settings?.retrieval.maxCards ?? 6);
-  const [minScoreHybrid, setMinScoreHybrid] = useState(settings?.retrieval.minScoreHybrid ?? 0.3);
-  const [minScoreFts, setMinScoreFts] = useState(settings?.retrieval.minScoreFts ?? 0.16);
-  const [mmrLambda, setMmrLambda] = useState(settings?.retrieval.mmrLambda ?? 0.78);
-
   const [busy, setBusy] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -75,11 +70,6 @@ export function SettingsTab({
     setOaModel(settings.openaiCompatible.model);
     setOaApiKey("");
     setOaApiKeyEnv(settings.openaiCompatible.apiKeyEnv);
-    setBudgetChars(settings.retrieval.budgetChars);
-    setMaxCards(settings.retrieval.maxCards);
-    setMinScoreHybrid(settings.retrieval.minScoreHybrid);
-    setMinScoreFts(settings.retrieval.minScoreFts);
-    setMmrLambda(settings.retrieval.mmrLambda);
   }, [settings]);
 
   const handleSave = async () => {
@@ -88,8 +78,9 @@ export function SettingsTab({
     if (mode !== settings?.embedderMode) patch.embedderMode = mode;
     const local = { modelId: localModelId.trim(), hfBaseUrl: hfBaseUrl.trim() };
     if (
-      local.modelId !== settings?.localOnnx.modelId ||
-      local.hfBaseUrl !== settings?.localOnnx.hfBaseUrl
+      mode === "local-onnx" &&
+      (local.modelId !== settings?.localOnnx.modelId ||
+        local.hfBaseUrl !== settings?.localOnnx.hfBaseUrl)
     )
       patch.localOnnx = local;
     const remote = {
@@ -98,22 +89,13 @@ export function SettingsTab({
       apiKeyEnv: oaApiKeyEnv.trim(),
     };
     if (
-      remote.baseUrl !== settings?.openaiCompatible.baseUrl ||
-      remote.model !== settings?.openaiCompatible.model ||
-      remote.apiKeyEnv !== settings?.openaiCompatible.apiKeyEnv ||
-      oaApiKey
+      mode === "openai-compatible" &&
+      (remote.baseUrl !== settings?.openaiCompatible.baseUrl ||
+        remote.model !== settings?.openaiCompatible.model ||
+        remote.apiKeyEnv !== settings?.openaiCompatible.apiKeyEnv ||
+        oaApiKey)
     ) {
       patch.openaiCompatible = { ...remote, ...(oaApiKey ? { apiKey: oaApiKey } : {}) };
-    }
-    const retrieval = settings?.retrieval;
-    if (
-      budgetChars !== retrieval?.budgetChars ||
-      maxCards !== retrieval.maxCards ||
-      minScoreHybrid !== retrieval.minScoreHybrid ||
-      minScoreFts !== retrieval.minScoreFts ||
-      mmrLambda !== retrieval.mmrLambda
-    ) {
-      patch.retrieval = { budgetChars, maxCards, minScoreHybrid, minScoreFts, mmrLambda };
     }
     if (!Object.keys(patch).length) {
       setNotice("No settings changed.");
@@ -208,7 +190,7 @@ export function SettingsTab({
     activeJob.status === "running";
 
   return (
-    <div className="mem-tab-stack">
+    <div className="mem-tab-stack mem-tool">
       {error && <ErrorBanner message={error} />}
       {notice && (
         <div className="mem-status-note" role="status">
@@ -217,41 +199,57 @@ export function SettingsTab({
       )}
 
       <section className="mem-surface">
-        <SectionHeader title="Embedding Engine" />
-        <SegmentedControl
-          label="Embedding engine mode"
-          value={mode}
-          options={[
-            { value: "local-onnx", label: "Local ONNX" },
-            { value: "openai-compatible", label: "OpenAI-Compatible" },
-            { value: "fts-only", label: "Offline Text" },
-          ]}
-          onChange={(next) => {
-            setMode(next);
-            if (next !== "openai-compatible") setOaApiKey("");
-          }}
-        />
+        <SectionHeader icon="sparkles" title="Embedding Engine" />
+        <div className="mem-engines" role="group" aria-label="Embedding engine mode">
+          {(
+            [
+              ["fts-only", "search", "Text only", "Keyword search"],
+              ["local-onnx", "shield", "Local E5", "On-device search"],
+              ["openai-compatible", "globe", "Remote Endpoint", "OpenAI-compatible"],
+            ] as const
+          ).map(([value, icon, title, description]) => (
+            <button
+              key={value}
+              type="button"
+              aria-pressed={mode === value}
+              aria-label={title}
+              disabled={busy !== null}
+              onClick={() => {
+                setMode(value);
+                if (value !== "openai-compatible") setOaApiKey("");
+                setNotice(null);
+              }}
+            >
+              <Icon name={icon} />
+              <span>{title}</span>
+              <small>{description}</small>
+              {mode === value && <Icon name="check" className="mem-engine-check" />}
+            </button>
+          ))}
+        </div>
 
         {mode === "local-onnx" && (
           <div className="mem-form">
-            <label className="mem-field">
-              <span className="mem-field-label">Multilingual ONNX model</span>
-              <input
-                type="text"
-                className="mem-input"
-                value={localModelId}
-                onChange={(e) => setLocalModelId(e.target.value)}
-              />
-            </label>
-            <label className="mem-field">
-              <span className="mem-field-label">Download mirror URL</span>
-              <input
-                type="url"
-                className="mem-input"
-                value={hfBaseUrl}
-                onChange={(e) => setHfBaseUrl(e.target.value)}
-              />
-            </label>
+            <Disclosure label="Local model options" icon="sliders">
+              <label className="mem-field">
+                <span className="mem-field-label">Multilingual ONNX model</span>
+                <input
+                  type="text"
+                  className="mem-input"
+                  value={localModelId}
+                  onChange={(e) => setLocalModelId(e.target.value)}
+                />
+              </label>
+              <label className="mem-field">
+                <span className="mem-field-label">Download mirror URL</span>
+                <input
+                  type="url"
+                  className="mem-input"
+                  value={hfBaseUrl}
+                  onChange={(e) => setHfBaseUrl(e.target.value)}
+                />
+              </label>
+            </Disclosure>
             <div className="mem-embedder-status-row">
               <span className="mem-pill">
                 {embedder?.modelLoaded
@@ -262,7 +260,13 @@ export function SettingsTab({
               </span>
               <div className="mem-detail-actions">
                 <PanelButton
-                  disabled={busy !== null || Boolean(embedder?.downloading?.active)}
+                  icon="download"
+                  disabled={
+                    !targetSynced ||
+                    hfBaseUrl.trim() !== settings.localOnnx.hfBaseUrl ||
+                    busy !== null ||
+                    Boolean(embedder?.downloading?.active)
+                  }
                   onClick={() => void handleDownload()}
                 >
                   {embedder?.downloading?.active || busy === "download"
@@ -272,8 +276,12 @@ export function SettingsTab({
                       : "Download model"}
                 </PanelButton>
                 {embedder?.modelLoaded && (
-                  <PanelButton disabled={busy !== null} onClick={() => void handleUnload()}>
-                    Unload
+                  <PanelButton
+                    icon="stop"
+                    disabled={busy !== null || !!jobRunning}
+                    onClick={() => void handleUnload()}
+                  >
+                    {busy === "unload" ? "Unloading…" : "Unload"}
                   </PanelButton>
                 )}
               </div>
@@ -290,8 +298,16 @@ export function SettingsTab({
                 </div>
                 <div className="mem-progress-track">
                   <span
-                    className="mem-progress-fill"
-                    style={{ width: `${embedder.downloading.percent ?? 15}%` }}
+                    className={
+                      embedder.downloading.percent === null
+                        ? "mem-progress-fill mem-pending"
+                        : "mem-progress-fill"
+                    }
+                    style={
+                      embedder.downloading.percent === null
+                        ? undefined
+                        : { width: `${embedder.downloading.percent}%` }
+                    }
                   />
                 </div>
               </div>
@@ -358,149 +374,103 @@ export function SettingsTab({
           </p>
         )}
 
-        {embedder?.fallbackReason && <p className="mem-footnote">{embedder.fallbackReason}</p>}
-      </section>
-
-      <section className="mem-surface">
-        <SectionHeader title="Vector Index" />
-        <p className="mem-footnote mem-index-target">Target: {target}</p>
-        {!targetSynced && (
-          <p className="mem-footnote">
-            {engineSynced
-              ? "Save settings before indexing with the new target."
-              : "Syncing active engine…"}
-          </p>
-        )}
-        <div className="mem-index-row tnum">
-          <span>
-            {(stats?.embeddedForActiveModel ?? 0).toLocaleString()} /{" "}
-            {(stats?.activeCards ?? 0).toLocaleString()} active cards indexed
-          </span>
-          {(stats?.staleEmbeddingsOtherModels ?? 0) > 0 && (
-            <span className="mem-pill mem-pill-warn">
-              {stats!.staleEmbeddingsOtherModels.toLocaleString()} from another model
-            </span>
-          )}
-        </div>
-        {settings?.embedderMode === "openai-compatible" && (
-          <p className="mem-footnote">
-            Backfill sends active cards with missing or outdated embeddings to this endpoint.
-            Rebuild sends all active cards in the library.
-          </p>
-        )}
-        <div className="mem-detail-actions">
-          <PanelButton
-            disabled={busy !== null || jobRunning || !embedder?.ready || !targetSynced}
-            onClick={() => void handleRebuild("backfill")}
-          >
-            Backfill missing ({unindexed.toLocaleString()})
-          </PanelButton>
-          <PanelButton
-            disabled={busy !== null || jobRunning || !embedder?.ready || !targetSynced}
-            onClick={() => void handleRebuild("rebuild")}
-          >
-            Rebuild all embeddings ({activeCards.toLocaleString()})
-          </PanelButton>
-        </div>
-
-        {jobRunning && activeJob && (
-          <div className="mem-job-banner" role="status">
-            <div className="mem-job-head tnum">
-              <span>
-                {activeJob.kind === "embed_rebuild" ? "Rebuilding" : "Backfilling"}{" "}
-                {activeJob.processed.toLocaleString()} / {activeJob.total.toLocaleString()}
-              </span>
-              <PanelButton onClick={() => void cancelMemoryJob(activeJob.id)}>Cancel</PanelButton>
-            </div>
-            <div className="mem-progress-track">
-              <span
-                className="mem-progress-fill"
-                style={{
-                  width: `${activeJob.total > 0 ? Math.round((activeJob.processed / activeJob.total) * 100) : 0}%`,
-                }}
-              />
-            </div>
+        {busy && busy !== "save" && !embedder?.downloading?.active && !jobRunning && (
+          <div className="mem-progress-track" aria-hidden="true">
+            <span className="mem-progress-fill mem-pending" />
           </div>
         )}
-      </section>
-
-      <section className="mem-surface">
-        <SectionHeader title="Retrieval Defaults" />
-        <div className="mem-form-row">
-          <label className="mem-field">
-            <span className="mem-field-label">Character budget</span>
-            <input
-              type="number"
-              className="mem-input tnum"
-              min={200}
-              max={32000}
-              step={200}
-              value={budgetChars}
-              onChange={(e) => setBudgetChars(Number(e.target.value) || 2400)}
-            />
-          </label>
-          <label className="mem-field">
-            <span className="mem-field-label">Max dynamic cards</span>
-            <input
-              type="number"
-              className="mem-input tnum"
-              min={1}
-              max={30}
-              value={maxCards}
-              onChange={(e) => setMaxCards(Number(e.target.value) || 6)}
-            />
-          </label>
-        </div>
-        <div className="mem-form-row">
-          <label className="mem-field">
-            <span className="mem-field-label">Hybrid threshold</span>
-            <input
-              type="number"
-              className="mem-input tnum"
-              min={0}
-              max={1}
-              step={0.02}
-              value={minScoreHybrid}
-              onChange={(e) => setMinScoreHybrid(Number(e.target.value))}
-            />
-          </label>
-          <label className="mem-field">
-            <span className="mem-field-label">Text-only threshold</span>
-            <input
-              type="number"
-              className="mem-input tnum"
-              min={0}
-              max={1}
-              step={0.02}
-              value={minScoreFts}
-              onChange={(e) => setMinScoreFts(Number(e.target.value))}
-            />
-          </label>
-          <label className="mem-field">
-            <span className="mem-field-label">Diversity (MMR)</span>
-            <input
-              type="number"
-              className="mem-input tnum"
-              min={0}
-              max={1}
-              step={0.02}
-              value={mmrLambda}
-              onChange={(e) => setMmrLambda(Number(e.target.value))}
-            />
-          </label>
+        {targetSynced && embedder.fallbackReason && (
+          <p className="mem-footnote">{embedder.fallbackReason}</p>
+        )}
+        <div className="mem-detail-actions">
+          <button
+            type="button"
+            className="btn-primary mem-btn-sm"
+            disabled={!settings || busy !== null}
+            onClick={() => void handleSave()}
+          >
+            <Icon name="check" />
+            {busy === "save" ? "Saving…" : "Save settings"}
+          </button>
         </div>
       </section>
 
-      <div className="mem-settings-footer">
-        <button
-          type="button"
-          className="btn-primary mem-btn-sm"
-          disabled={busy !== null}
-          onClick={() => void handleSave()}
-        >
-          {busy === "save" ? "Saving…" : "Save settings"}
-        </button>
-      </div>
+      {(settings?.embedderMode !== "fts-only" || jobRunning) && (
+        <section className="mem-surface">
+          <SectionHeader icon="diagram" title="Vector Index" />
+          <p className="mem-footnote mem-index-target">Target: {target}</p>
+          {!targetSynced && (
+            <p className="mem-footnote">
+              {engineSynced
+                ? "Save settings before indexing with the new target."
+                : "Syncing active engine…"}
+            </p>
+          )}
+          <div className="mem-index-row tnum">
+            <span>
+              {(stats?.embeddedForActiveModel ?? 0).toLocaleString()} /{" "}
+              {(stats?.activeCards ?? 0).toLocaleString()} active cards indexed
+            </span>
+            {(stats?.staleEmbeddingsOtherModels ?? 0) > 0 && (
+              <span className="mem-pill mem-pill-warn">
+                {stats!.staleEmbeddingsOtherModels.toLocaleString()} from another model
+              </span>
+            )}
+          </div>
+          {settings?.embedderMode === "openai-compatible" && (
+            <p className="mem-footnote">
+              Backfill sends active cards with missing or outdated embeddings to this endpoint.
+              Rebuild sends all active cards in the library.
+            </p>
+          )}
+          <div className="mem-detail-actions">
+            <PanelButton
+              disabled={busy !== null || jobRunning || !embedder?.ready || !targetSynced}
+              icon="plus"
+              onClick={() => void handleRebuild("backfill")}
+            >
+              Backfill missing ({unindexed.toLocaleString()})
+            </PanelButton>
+            <PanelButton
+              disabled={busy !== null || jobRunning || !embedder?.ready || !targetSynced}
+              icon="refresh"
+              onClick={() => void handleRebuild("rebuild")}
+            >
+              Rebuild all embeddings ({activeCards.toLocaleString()})
+            </PanelButton>
+          </div>
+
+          {jobRunning && activeJob && (
+            <div className="mem-job-banner" role="status">
+              <div className="mem-job-head tnum">
+                <span>
+                  {activeJob.kind === "embed_rebuild" ? "Rebuilding" : "Backfilling"}{" "}
+                  {activeJob.processed.toLocaleString()} / {activeJob.total.toLocaleString()}
+                </span>
+                <PanelButton icon="close" onClick={() => void cancelMemoryJob(activeJob.id)}>
+                  Cancel
+                </PanelButton>
+              </div>
+              <div className="mem-progress-track">
+                <span
+                  className="mem-progress-fill"
+                  style={{
+                    width: `${activeJob.total > 0 ? Math.round((activeJob.processed / activeJob.total) * 100) : 0}%`,
+                  }}
+                />
+              </div>
+            </div>
+          )}
+        </section>
+      )}
+
+      {settings && (
+        <p className="mem-footnote tnum">
+          <Icon name="sliders" /> Up to {settings.retrieval.maxCards} cards per turn,{" "}
+          {settings.retrieval.budgetChars.toLocaleString()} characters. Adjust in{" "}
+          <code>config.toml</code> and restart YAAT.
+        </p>
+      )}
     </div>
   );
 }

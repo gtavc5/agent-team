@@ -1,4 +1,13 @@
 import type {
+  ChannelBDryRunResponse,
+  ChannelBScanRequest,
+  ChannelBStatusResponse,
+  MemoryExportQuery,
+  SleepConflictAction,
+  SleepConflictProposal,
+  SleepRunRequest,
+  SleepRunSummary,
+  SleepStatusResponse,
   EmbedderMode,
   EmbedderRuntimeStatus,
   ImportCommitResponse,
@@ -177,4 +186,62 @@ export function setSessionBlock(
     method: "POST",
     body: JSON.stringify({ cardId, blocked }),
   });
+}
+
+function memoryPost<T>(path: string, body?: unknown): Promise<T> {
+  return apiJson(`/api/memory/${path}`, { method: "POST", body: JSON.stringify(body) });
+}
+export function fetchSleepStatus(signal?: AbortSignal) {
+  return apiJson<SleepStatusResponse>("/api/memory/sleep/status", { signal });
+}
+export function dryRunSleep(req: SleepRunRequest = {}) {
+  return memoryPost<SleepRunSummary>("sleep/dry-run", req);
+}
+export function startSleepRun(req: SleepRunRequest = {}) {
+  return memoryPost<{ job: MemoryJobSummary }>("sleep/run", req);
+}
+export function undoSleepRun(jobId: string) {
+  return memoryPost<{ summary: SleepRunSummary }>(`sleep/runs/${encodeURIComponent(jobId)}/undo`);
+}
+export function resolveSleepConflict(proposalId: string, action: SleepConflictAction) {
+  return memoryPost<{ proposal: SleepConflictProposal }>(
+    `sleep/conflicts/${encodeURIComponent(proposalId)}/resolve`,
+    { action },
+  );
+}
+export function undoSleepConflictResolution(proposalId: string) {
+  return memoryPost<{ proposal: SleepConflictProposal }>(
+    `sleep/conflicts/${encodeURIComponent(proposalId)}/undo`,
+  );
+}
+export function fetchChannelBStatus(signal?: AbortSignal) {
+  return apiJson<ChannelBStatusResponse>("/api/memory/channel-b/status", { signal });
+}
+export function dryRunChannelB(req: ChannelBScanRequest) {
+  return memoryPost<ChannelBDryRunResponse>("channel-b/dry-run", req);
+}
+export function startChannelBRun(req: ChannelBScanRequest) {
+  return memoryPost<{ job: MemoryJobSummary }>("channel-b/run", req);
+}
+export function pauseChannelBJob(jobId: string) {
+  return memoryPost<{ job: MemoryJobSummary }>(`channel-b/jobs/${encodeURIComponent(jobId)}/pause`);
+}
+export function resumeChannelBJob(jobId: string) {
+  return memoryPost<{ job: MemoryJobSummary }>(
+    `channel-b/jobs/${encodeURIComponent(jobId)}/resume`,
+  );
+}
+export function restoreMemoryCard(id: string) {
+  return memoryPost<MemoryCard>(`cards/${encodeURIComponent(id)}/restore`);
+}
+export function buildMemoryExportUrl(query: MemoryExportQuery = {}) {
+  const params = new URLSearchParams({ format: "jsonl" });
+  if (query.status) params.set("status", query.status);
+  if (query.track) params.set("track", query.track);
+  return `/api/memory/export?${params}`;
+}
+export async function exportMemoryJsonl(query?: MemoryExportQuery): Promise<string> {
+  const response = await fetch(buildMemoryExportUrl(query));
+  if (!response.ok) throw new Error(`Export failed (${response.status})`);
+  return response.text();
 }

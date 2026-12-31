@@ -109,7 +109,7 @@ class FakeServer {
   connections = 0;
   private peer?: ReturnType<typeof appServerConnection>;
   private nextId = 0;
-  private answers = new Map<number, (reply: unknown) => void>();
+  private answers = new Map<RpcMessage["id"], (reply: unknown) => void>();
   handlers: Record<string, (params: Record<string, unknown>) => unknown> = {
     initialize: () => codexFields("initialize"),
     "thread/start": () => withId("thread/start", "thread", "thr_1"),

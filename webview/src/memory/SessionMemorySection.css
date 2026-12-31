@@ -1,22 +1,56 @@
 .mem-session-trace {
-  & .mem-trace-metrics {
+  padding-block: var(--space-2);
+  gap: 0;
+  border-top: 1px solid var(--glass-divider);
+
+  & .mem-sec-head {
+    min-height: var(--hit-control);
+    & > .mem-fold {
+      width: auto;
+      & .mem-caret {
+        margin: 0;
+      }
+    }
+  }
+  & .mem-trace-metrics,
+  & .mem-entry-title {
     display: flex;
     flex-wrap: wrap;
+    align-items: center;
     gap: var(--space-1) var(--space-2);
   }
-  overflow-wrap: anywhere;
-  & summary {
-    cursor: pointer;
+  & .mem-trace-metrics {
     padding-block: var(--space-1);
+    & > span {
+      display: inline-flex;
+      align-items: center;
+      gap: var(--space-1);
+    }
   }
-  & summary::marker {
-    color: var(--text-muted);
+  & .mem-trace-metrics .icon,
+  & .mem-entry-title .icon {
+    width: 1em;
+    height: 1em;
   }
   & .mem-trace-entry {
-    margin-inline-start: var(--space-3);
+    margin-block: var(--space-1);
+    border-radius: var(--radius);
+    background: var(--glass-well);
+    padding-inline: var(--space-2);
+    & > .mem-fold {
+      padding-block: var(--space-2);
+    }
+  }
+  & [data-action="injected"] {
+    color: var(--success);
+    background: var(--success-soft);
+  }
+  & [data-action="revoked"] {
+    color: var(--warning);
+    background: var(--warning-soft);
   }
   & .mem-trace-turn + .mem-trace-turn {
-    border-top: 1px solid var(--border);
+    border-top: 1px solid var(--glass-divider);
   }
   & .mem-trace-body {
     display: grid;
@@ -26,7 +60,8 @@
   & .mem-trace-body p {
     white-space: pre-wrap;
   }
-  & .mem-trace-correction > summary {
+  & .mem-trace-correction > .mem-fold {
     color: var(--accent-text);
+    width: fit-content;
   }
 }

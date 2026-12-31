@@ -1,6 +1,6 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { describe, expect, it, onTestFinished, vi } from "vitest";
+import { describe, expect, it, onTestFinished } from "vitest";
 import { LocalHost } from "../../src/session/host";
 import { inspectSessionFileEvidence } from "../../src/session/session-evidence";
 import { yaatLayout } from "../../src/storage/layout";

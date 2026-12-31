@@ -259,7 +259,7 @@ describe("state/memory.db, retrieval, Channel A import & dual-mode Embedder", ()
     if (process.platform !== "win32") {
       expect(fs.statSync(layout.memoryFile).mode & 0o777).toBe(0o600);
       fs.chmodSync(layout.memoryFile, 0o644);
-      initializePrivateStorage(layout);
+      initializePrivateStorage(layout, true);
       expect(fs.statSync(layout.memoryFile).mode & 0o777).toBe(0o600);
     }
 

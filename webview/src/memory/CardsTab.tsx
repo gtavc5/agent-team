@@ -1,3 +1,4 @@
+import { ArchiveDrawer, ArchiveActions } from "./ArchiveDrawer";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type {
   MemoryCard,
@@ -16,15 +17,17 @@ import {
   humanCategoryLabel,
   memoryCategories,
 } from "./primitives";
+import "./CardsTab.css";
 
 type FilterPreset = "all" | "behavior" | "fact" | "core" | "protected" | "archived";
 
 export interface CardsTabProps {
-  refreshVersion: number;
+  refreshVersion: number | null;
   onDataChanged: () => void;
 }
 
 export function CardsTab({ refreshVersion, onDataChanged }: CardsTabProps) {
+  const [archiveOpen, setArchiveOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<FilterPreset>("all");
   const [cards, setCards] = useState<MemoryCard[]>([]);
@@ -143,6 +146,7 @@ export function CardsTab({ refreshVersion, onDataChanged }: CardsTabProps) {
   );
 
   useEffect(() => {
+    if (refreshVersion === null) return;
     const controller = new AbortController();
     const timer = setTimeout(
       () => {
@@ -226,7 +230,7 @@ export function CardsTab({ refreshVersion, onDataChanged }: CardsTabProps) {
 
   useEffect(() => {
     const id = selectedIdRef.current;
-    if (!id || savingRef.current) return;
+    if (refreshVersion === null || !id || savingRef.current) return;
     void loadDetail(id, true);
   }, [refreshVersion]);
 
@@ -319,17 +323,37 @@ export function CardsTab({ refreshVersion, onDataChanged }: CardsTabProps) {
     <div className="mem-detail-pane">
       <div className="mem-detail-head">
         <div className="mem-detail-badges">
-          <span className="mem-pill">{card.track === "fact" ? "Fact" : "Behavior"}</span>
-          <span className="mem-pill">{humanCategoryLabel(card.category)}</span>
-          {card.alwaysOnCore && <span className="mem-pill">Core</span>}
-          {card.protected && <span className="mem-pill">Protected</span>}
+          <span className="mem-pill">
+            <Icon name={card.track === "fact" ? "diamond" : "sliders"} />
+            {card.track === "fact" ? "Fact" : "Behavior"}
+          </span>
+          <span className="mem-pill mem-category">
+            <Icon name="outline" />
+            {humanCategoryLabel(card.category)}
+          </span>
+          {card.alwaysOnCore && (
+            <span className="mem-pill">
+              <Icon name="pin" />
+              Core
+            </span>
+          )}
+          {card.protected && (
+            <span className="mem-pill">
+              <Icon name="shield" />
+              Protected
+            </span>
+          )}
           {card.status !== "active" && (
-            <span className="mem-pill mem-pill-warn">{card.status}</span>
+            <span className="mem-pill mem-pill-warn">
+              <Icon name="archive" />
+              {card.status}
+            </span>
           )}
         </div>
         <div className="mem-detail-actions">
           {!editing ? (
             <PanelButton
+              icon="pen"
               disabled={saving}
               onClick={() => {
                 resetDraftFromCard(card);
@@ -340,7 +364,7 @@ export function CardsTab({ refreshVersion, onDataChanged }: CardsTabProps) {
             </PanelButton>
           ) : (
             <>
-              <PanelButton onClick={() => exitEdit(card)} disabled={saving}>
+              <PanelButton icon="close" onClick={() => exitEdit(card)} disabled={saving}>
                 Cancel
               </PanelButton>
               <button
@@ -349,11 +373,16 @@ export function CardsTab({ refreshVersion, onDataChanged }: CardsTabProps) {
                 disabled={saving || !draftContent.trim()}
                 onClick={() => void handleSaveEdit()}
               >
+                <Icon name="check" />
                 {saving ? "Saving…" : "Save"}
               </button>
             </>
           )}
-          <PanelButton onClick={() => void handleToggleArchive(card)} disabled={saving}>
+          <PanelButton
+            icon={card.status === "archived" ? "undo" : "archive"}
+            onClick={() => void handleToggleArchive(card)}
+            disabled={saving}
+          >
             {card.status === "archived" ? "Restore" : "Archive"}
           </PanelButton>
         </div>
@@ -388,8 +417,8 @@ export function CardsTab({ refreshVersion, onDataChanged }: CardsTabProps) {
                 value={draftTrack}
                 onChange={(e) => setDraftTrack(e.target.value as MemoryTrack)}
               >
-                <option value="behavior">Behavior (enduring craft & preferences)</option>
-                <option value="fact">Fact (profile & environment)</option>
+                <option value="behavior">Behavior</option>
+                <option value="fact">Fact</option>
               </select>
             </label>
             <label className="mem-field">
@@ -475,7 +504,7 @@ export function CardsTab({ refreshVersion, onDataChanged }: CardsTabProps) {
               aria-expanded={showPromptPreview}
               onClick={() => setShowPromptPreview((v) => !v)}
             >
-              <Icon name={showPromptPreview ? "chevronDown" : "chevron"} />
+              <Icon name="chevron" />
               <span>Model prompt preview ({card.promptPreview.length} chars)</span>
             </button>
             {showPromptPreview && <pre className="mem-prompt-preview">{card.promptPreview}</pre>}
@@ -577,7 +606,11 @@ export function CardsTab({ refreshVersion, onDataChanged }: CardsTabProps) {
           <Icon name="plus" />
           <span>New</span>
         </button>
+        <ArchiveActions open={archiveOpen} onToggle={() => setArchiveOpen(!archiveOpen)} />
       </div>
+      {archiveOpen && (
+        <ArchiveDrawer onRestored={onDataChanged} refreshVersion={refreshVersion ?? 0} />
+      )}
 
       {creating && (
         <div className="mem-surface">
@@ -634,7 +667,7 @@ export function CardsTab({ refreshVersion, onDataChanged }: CardsTabProps) {
               <span>Pin to Always-on Core</span>
             </label>
             <div className="mem-detail-actions">
-              <PanelButton onClick={() => setCreating(false)} disabled={saving}>
+              <PanelButton icon="close" onClick={() => setCreating(false)} disabled={saving}>
                 Cancel
               </PanelButton>
               <button
@@ -643,6 +676,7 @@ export function CardsTab({ refreshVersion, onDataChanged }: CardsTabProps) {
                 disabled={saving || !newContent.trim()}
                 onClick={() => void handleCreate()}
               >
+                <Icon name="plus" />
                 {saving ? "Creating…" : "Create"}
               </button>
             </div>
@@ -660,7 +694,9 @@ export function CardsTab({ refreshVersion, onDataChanged }: CardsTabProps) {
             <div className="mem-card-inline-detail mem-card-detached-detail mem-surface">
               <div className="mem-detail-head">
                 <span className="mem-muted">Viewing linked card</span>
-                <PanelButton onClick={() => void selectCard(null)}>Close</PanelButton>
+                <PanelButton icon="close" onClick={() => void selectCard(null)}>
+                  Close
+                </PanelButton>
               </div>
               {selectedDetail}
             </div>
@@ -689,24 +725,44 @@ export function CardsTab({ refreshVersion, onDataChanged }: CardsTabProps) {
                     type="button"
                     ref={isSelected ? selectedRow : null}
                     className="mem-card-row"
+                    aria-label={isSelected ? headline : undefined}
                     aria-expanded={isSelected}
                     onClick={() => void selectCard(isSelected ? null : card.id)}
                   >
+                    <span className="mem-card-track">
+                      <Icon name={card.track === "fact" ? "diamond" : "sliders"} />
+                      {card.track === "fact" ? "Fact" : "Behavior"}
+                      {isSelected && <Icon name="chevronUp" />}
+                    </span>
                     {card.title.trim() && <span className="mem-card-title">{headline}</span>}
                     <span className="mem-card-snippet">{card.content}</span>
                     <span className="mem-card-row-meta">
-                      <span className="mem-meta-tag">
-                        {card.track === "fact" ? "Fact" : "Behavior"}
-                      </span>
-                      {card.alwaysOnCore && <span className="mem-meta-tag">Core</span>}
-                      {card.protected && <span className="mem-meta-tag">Protected</span>}
-                      {card.status === "archived" && <span className="mem-meta-tag">Archived</span>}
+                      {card.alwaysOnCore && (
+                        <span className="mem-meta-tag">
+                          <Icon name="pin" />
+                          Core
+                        </span>
+                      )}
+                      {card.protected && (
+                        <span className="mem-meta-tag">
+                          <Icon name="shield" />
+                          Protected
+                        </span>
+                      )}
+                      {card.status === "archived" && (
+                        <span className="mem-meta-tag">
+                          <Icon name="archive" />
+                          Archived
+                        </span>
+                      )}
                       {card.lineageCount > 0 && (
                         <span className="mem-meta-tag tnum">
+                          <Icon name="branch" />
                           {card.lineageCount} {card.lineageCount === 1 ? "source" : "sources"}
                         </span>
                       )}
                       <span className="mem-card-date tnum" title={date ? "Observed" : "Created"}>
+                        <Icon name="clock" />
                         {date || new Date(card.createdAt).toLocaleDateString()}
                       </span>
                     </span>
@@ -723,6 +779,42 @@ export function CardsTab({ refreshVersion, onDataChanged }: CardsTabProps) {
                         onClick={() => void selectCard(card.id, true)}
                       >
                         <Icon name="pen" />
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-inline icon-btn"
+                        aria-label="Core card"
+                        aria-description={headline}
+                        aria-pressed={card.alwaysOnCore}
+                        title={
+                          card.alwaysOnCore ? "Remove from Always-on Core" : "Pin to Always-on Core"
+                        }
+                        disabled={saving || editing || creating}
+                        onClick={() =>
+                          void patchCard(card.id, {
+                            alwaysOnCore: !card.alwaysOnCore,
+                            expectedVersion: card.version,
+                          })
+                        }
+                      >
+                        <Icon name="pin" />
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-inline icon-btn"
+                        aria-label="Protect card"
+                        aria-description={headline}
+                        aria-pressed={card.protected}
+                        title={card.protected ? "Unprotect card" : "Protect card"}
+                        disabled={saving || editing || creating}
+                        onClick={() =>
+                          void patchCard(card.id, {
+                            protected: !card.protected,
+                            expectedVersion: card.version,
+                          })
+                        }
+                      >
+                        <Icon name="shield" />
                       </button>
                       <button
                         type="button"
@@ -757,6 +849,7 @@ export function CardsTab({ refreshVersion, onDataChanged }: CardsTabProps) {
           {total > pageSize && (
             <div className="mem-pager">
               <PanelButton
+                icon="chevronLeft"
                 disabled={offset === 0 || loading}
                 onClick={() => setOffset((o) => Math.max(0, o - pageSize))}
               >
@@ -766,6 +859,7 @@ export function CardsTab({ refreshVersion, onDataChanged }: CardsTabProps) {
                 {offset + 1}–{Math.min(total, offset + cards.length)} of {total.toLocaleString()}
               </span>
               <PanelButton
+                icon="chevron"
                 disabled={offset + pageSize >= total || loading}
                 onClick={() => setOffset((o) => o + pageSize)}
               >
@@ -778,7 +872,9 @@ export function CardsTab({ refreshVersion, onDataChanged }: CardsTabProps) {
         {selectedId && (
           <div className="mem-cards-inspector mem-surface">
             {!selectedInVisibleList && (
-              <PanelButton onClick={() => void selectCard(null)}>Close</PanelButton>
+              <PanelButton icon="close" onClick={() => void selectCard(null)}>
+                Close
+              </PanelButton>
             )}
             {selectedDetail}
           </div>

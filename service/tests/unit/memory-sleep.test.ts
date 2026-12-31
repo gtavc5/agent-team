@@ -1,0 +1,851 @@
+import { existsSync, readFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { join } from "node:path";
+import { expect, it, onTestFinished } from "vitest";
+import type { MemoryWsEvent } from "../../../shared/memory";
+import { cardContentHash, renderCardForPrompt } from "../../src/memory/render";
+import { commitImport } from "../../src/memory/importer";
+import { searchMemories } from "../../src/memory/retrieval";
+import { MemoryService } from "../../src/memory/service";
+import { DEFAULT_RETRIEVAL_SETTINGS, saveMemorySettings } from "../../src/memory/settings";
+import {
+  SleepManager,
+  validateBehaviorSynthesis,
+  type SleepSynthesizer,
+} from "../../src/memory/sleep";
+import { MemoryStore, type VectorSlab } from "../../src/memory/store";
+import { closeLoopback, listenOnLoopback } from "./helpers/http-test-scenarios";
+import { testDirectory } from "./helpers/temp-directory";
+
+function setup(synthesizer?: SleepSynthesizer) {
+  const baseDir = testDirectory("memory-sleep-");
+  const store = new MemoryStore(baseDir);
+  const events: MemoryWsEvent[] = [];
+  const manager = new SleepManager(store, {
+    baseDir,
+    getActiveModelId: () => null,
+    synthesizer,
+    onEvent: (e) => events.push(e),
+  });
+  onTestFinished(async () => {
+    await manager.close();
+    store.close();
+  });
+  function fact(
+    id: string,
+    content: string,
+    asOf: string,
+    protectedCard = false,
+    projectScope: string | null = null,
+  ) {
+    return store.createCard({
+      id,
+      track: "fact",
+      content,
+      asOf,
+      protected: protectedCard,
+      projectScope,
+    });
+  }
+  function rule(id: string, protectedCard = false, projectScope: string | null = null) {
+    return store.createCard({
+      id,
+      track: "behavior",
+      content: "Never deploy without approval. Review logs before deployment.",
+      scopeCondition: "Production",
+      protected: protectedCard,
+      projectScope,
+    });
+  }
+  function lineage(id: string, source: string) {
+    store.db
+      .prepare(`INSERT INTO memory_lineage(memory_id,source_id,created_at) VALUES(?,?,1)`)
+      .run(id, source);
+  }
+  return { baseDir, store, manager, events, fact, rule, lineage };
+}
+
+it("orders fact slots by effective date, isolates projects and restores exact snapshots, FTS and only added edges", async () => {
+  const { store, manager, events, fact, lineage } = setup();
+  fact("new", "Host OS: Linux", "2026-03-01");
+  fact("old", "Host OS: macOS", "2026-01-01");
+  const editor = fact("editor", "Editor: Vim", "2026-02-01");
+  const other = fact("other", "Host OS: Windows", "2026-04-01", false, "another");
+  lineage("old", "common");
+  lineage("old", "receipt");
+  lineage("new", "common");
+  const original = store.listAllCards();
+  const job = manager.startRun();
+  await manager.waitForActiveRun();
+  expect(events.flatMap((e) => (e.kind === "job_progress" ? [e.job.detail.stage] : []))).toEqual([
+    "scanning",
+    "fact_track",
+    "behavior_clustering",
+    "synthesizing",
+    "committing",
+    "completed",
+  ]);
+  expect(store.getCard("old")).toMatchObject({
+    status: "superseded",
+    supersededBy: "new",
+    version: 2,
+  });
+  expect(store.getCard("editor")).toEqual(editor);
+  expect(store.getCard("other")).toEqual(other);
+  expect(store.getCardDetail("new")!.lineage.map((e) => [e.sourceId, e.relation])).toEqual([
+    ["common", "derived_from"],
+    ["old", "supersedes"],
+    ["receipt", "derived_from"],
+  ]);
+  expect(manager.undoRun(job.id).undoneAt).toBeTypeOf("number");
+  expect(store.listAllCards()).toEqual(original);
+  expect(store.getCardDetail("new")!.lineage.map((e) => e.sourceId)).toEqual(["common"]);
+  expect(
+    store.db.prepare(`SELECT memory_id FROM memories_fts WHERE memories_fts MATCH 'macOS'`).all(),
+  ).toEqual([{ memory_id: "old" }]);
+  expect(() => manager.undoRun(job.id)).toThrow();
+});
+
+it("matches Chinese migrations without superseding unrelated facts", async () => {
+  const { manager, fact } = setup();
+  fact("a", "主用模型：Alpha", "2025-01-01");
+  fact("b", "从 Alpha 迁移到 Beta", "2026-01-01");
+  fact("c", "宿主机系统：Linux", "2024-01-01");
+  expect((await manager.dryRun()).factDiffs).toMatchObject([{ supersededId: "a", winnerId: "b" }]);
+});
+
+it("keeps subject context when a replacement starts with a transition", async () => {
+  const { store, manager } = setup();
+  for (const [id, title, content, asOf] of [
+    ["old", "主用模型", "Alpha", "2024-01-01"],
+    ["new", "主用模型", "已切换到 Beta", "2025-01-01"],
+    ["other", "宿主机", "Linux", "2024-01-01"],
+  ])
+    store.createCard({ id, title, content, asOf, track: "fact", protected: false });
+  expect((await manager.dryRun()).factDiffs).toMatchObject([
+    { supersededId: "old", winnerId: "new" },
+  ]);
+});
+
+it("prefers the active embedding over lexical matches and restores the vector slab after undo", async () => {
+  const { baseDir, store, rule } = setup();
+  const cards = [rule("a"), rule("b"), rule("c")];
+  store.upsertEmbeddingsBatch(
+    cards.map((card) => ({
+      memoryId: card.id,
+      modelId: "active",
+      dimensions: 2,
+      vector: new Float32Array(card.id === "b" ? [0, 1] : [1, 0]),
+      contentHash: cardContentHash(card),
+    })),
+  );
+  const manager = new SleepManager(store, { baseDir, getActiveModelId: () => "active" });
+  const job = manager.startRun();
+  await manager.waitForActiveRun();
+  expect(manager.getStatus().history[0].behaviorMerges.map((m) => m.sourceCardIds)).toEqual([
+    ["a", "c"],
+  ]);
+  expect(store.getVectorSlab("active")?.ids).toEqual(["b"]);
+  manager.undoRun(job.id);
+  expect(store.getVectorSlab("active")?.ids.sort()).toEqual(["a", "b", "c"]);
+  await manager.close();
+});
+
+it("requires consent for both tracks and reverses individual resolutions and the entire job", async () => {
+  const { store, manager, fact, rule, lineage } = setup();
+  fact("old", "GPU: A100", "2025-01-01", true);
+  fact("new", "GPU: H100", "2026-01-01");
+  fact("editor", "Editor: Vim", "2025-04-01", true);
+  fact("replacement", "Editor: Code", "2026-04-01");
+  rule("a", true);
+  rule("b", true);
+  rule("c");
+  lineage("b", "receipt");
+  const original = store.listAllCards();
+  const job = manager.startRun();
+  await manager.waitForActiveRun();
+  expect(store.listAllCards()).toEqual(original);
+  const { pendingConflicts } = manager.getStatus();
+  expect(pendingConflicts).toHaveLength(3);
+  const gpu = pendingConflicts.find((p) => p.protectedCardId === "old")!;
+  expect(gpu).toMatchObject({
+    protectedCardContent: "GPU: A100",
+    proposedContent: "GPU: H100",
+    status: "pending",
+  });
+  expect(gpu.reason).toContain("2025-01-01");
+  expect(gpu.reason).toContain("2026-01-01");
+  const behavior = pendingConflicts.find((p) => p.track === "behavior")!;
+  expect(behavior.relatedCardIds).toEqual(["a", "b", "c"]);
+  expect(behavior.proposedContent).toContain("Boundary:");
+  expect(
+    manager.resolveConflict(
+      pendingConflicts.find((p) => p.protectedCardId === "editor")!.id,
+      "reject",
+    ).status,
+  ).toBe("rejected");
+  expect(manager.resolveConflict(gpu.id, "keep_both").status).toBe("kept_both");
+  expect(store.listAllCards()).toEqual(original);
+  expect(manager.undoConflictResolution(gpu.id).status).toBe("pending");
+  manager.resolveConflict(gpu.id, "accept");
+  expect(store.getCard("old")?.supersededBy).toBe("new");
+  manager.undoConflictResolution(gpu.id);
+  const target = behavior.proposedCardId!;
+  manager.resolveConflict(behavior.id, "keep_both");
+  expect(store.getCard(target)?.status).toBe("active");
+  expect(store.getCard("a")?.status).toBe("active");
+  manager.undoConflictResolution(behavior.id);
+  expect(store.listAllCards()).toEqual(original);
+  manager.resolveConflict(behavior.id, "accept");
+  expect(store.getCardDetail(target)?.lineage.map((e) => e.sourceId)).toEqual([
+    "a",
+    "b",
+    "c",
+    "receipt",
+  ]);
+  for (const id of behavior.relatedCardIds)
+    expect(store.getCard(id)).toMatchObject({ status: "archived", supersededBy: target });
+  manager.undoConflictResolution(behavior.id);
+  expect(store.listAllCards()).toEqual(original);
+  manager.resolveConflict(gpu.id, "accept");
+  manager.resolveConflict(behavior.id, "accept");
+  expect(manager.getStatus().resolvedConflicts).toHaveLength(3);
+  manager.undoRun(job.id);
+  expect(store.listAllCards()).toEqual(original);
+  expect(manager.getStatus().resolvedConflicts).toEqual([]);
+});
+
+it("previews without writes, bounds equal edges by ID, leaves singletons untouched and cancels before commit", async () => {
+  const { store, manager, rule } = setup();
+  for (const id of ["z", "b", "a", "x", "c"]) rule(id);
+  rule("different", false, "project");
+  const before = store.listAllCards();
+  const changes = () => store.db.prepare("SELECT total_changes() AS n").get();
+  const baseline = changes();
+  const preview = await manager.dryRun({ maxClusterSize: 2 });
+  expect(preview.behaviorMerges.map((m) => m.sourceCardIds)).toEqual([
+    ["a", "b"],
+    ["c", "x"],
+  ]);
+  expect(changes()).toEqual(baseline);
+  expect(store.listJobs()).toEqual([]);
+  expect(store.listAllCards()).toEqual(before);
+  const job = manager.startRun();
+  expect(manager.cancelRun(job.id)?.status).toBe("cancelled");
+  await manager.waitForActiveRun();
+  expect(store.getJob(job.id)?.status).toBe("cancelled");
+  expect(store.listAllCards()).toEqual(before);
+  expect(store.getStats().lineageEdges).toBe(0);
+  expect(() => manager.undoRun(job.id)).toThrow();
+});
+
+it("rolls back the entire commit if a source becomes protected during synthesis", async () => {
+  const { store, manager, fact, rule } = setup({
+    synthesize() {
+      store.patchCard("b", { protected: true });
+      return { title: "invalid", content: "", scopeCondition: "" };
+    },
+  });
+  fact("old", "GPU: A", "2025-01-01");
+  fact("new", "GPU: B", "2026-01-01");
+  rule("a");
+  rule("b");
+  const job = manager.startRun();
+  await manager.waitForActiveRun();
+  expect(store.getJob(job.id)?.status).toBe("failed");
+  expect(store.getCard("old")?.status).toBe("active");
+  expect(store.getStats()).toMatchObject({ activeCards: 4, lineageEdges: 0, protectedCards: 1 });
+});
+
+it("uses chat completions without sending lineage, then falls back on malformed responses and HTTP errors", async () => {
+  const { baseDir, manager, rule, lineage } = setup();
+  const cards = [rule("a"), rule("b")];
+  lineage("a", "private-receipt");
+  const requests: { url?: string; method?: string; key?: string; body: string }[] = [];
+  const draft = {
+    title: "Remote review",
+    content:
+      "Trigger: Production\nBad B: Never deploy without approval.\nGood A: Review logs before deployment.\nWhy: Prevent outages\nBoundary: Production",
+    scopeCondition: "Production",
+  };
+  const server = createServer((req, res) => {
+    let body = "";
+    req.setEncoding("utf8");
+    req.on("data", (chunk: string) => {
+      body += chunk;
+    });
+    req.on("end", () => {
+      requests.push({ url: req.url, method: req.method, key: req.headers.authorization, body });
+      if (requests.length === 3) res.statusCode = 500;
+      res.end(
+        JSON.stringify({
+          choices: [
+            { message: { content: requests.length === 2 ? "bad json" : JSON.stringify(draft) } },
+          ],
+        }),
+      );
+    });
+  });
+  const port = await listenOnLoopback(server);
+  onTestFinished(() => closeLoopback(server));
+  saveMemorySettings(baseDir, {
+    sleep: {
+      synthesizer: {
+        mode: "openai-compatible",
+        baseUrl: `http://127.0.0.1:${port}/v1`,
+        model: "test",
+        apiKey: "loopback",
+      },
+    },
+  });
+  const merge = (await manager.dryRun()).behaviorMerges[0];
+  expect(merge).toMatchObject(draft);
+  expect(requests[0]).toMatchObject({
+    url: "/v1/chat/completions",
+    method: "POST",
+    key: "Bearer loopback",
+  });
+  expect(requests[0].body).not.toContain("private-receipt");
+  expect(JSON.stringify(manager.getStatus())).not.toContain("loopback");
+  expect(validateBehaviorSynthesis({ ...merge, lineageSources: ["a"] }, cards)).toBe(false);
+  expect(
+    validateBehaviorSynthesis(
+      { ...merge, content: draft.content.replace("Prevent outages", "") },
+      cards,
+    ),
+  ).toBe(false);
+  for (let i = 0; i < 2; i++) {
+    const fallback = (await manager.dryRun()).behaviorMerges[0];
+    expect(fallback.title).not.toBe(draft.title);
+    expect(fallback.content).toContain(cards[0].content);
+    expect(validateBehaviorSynthesis(fallback, cards)).toBe(true);
+  }
+  expect(requests).toHaveLength(3);
+});
+
+const fixture = "/Users/amagi/.yaat/projects/proj-1795450732131-n7li/fixtures/memory-bench/layer2";
+it.skipIf(!existsSync(fixture))(
+  "consolidates all 4,044 real L1 vectors locally without losing vertical craft or provenance",
+  async () => {
+    const { store, manager } = setup();
+    const rows = readFileSync(join(fixture, "full_run/merged_l1_all.jsonl"), "utf8")
+      .trim()
+      .split("\n")
+      .map(
+        (line) =>
+          JSON.parse(line) as {
+            l1_id: string;
+            content: string;
+            scope_condition: string;
+            category: string;
+            as_of: string;
+          },
+      );
+    expect(rows).toHaveLength(4044);
+    const ids = rows.map((r) => r.l1_id);
+    const raw = readFileSync(join(fixture, "alma_sleep/merged_l1_bge_m3.npy"));
+    const offset = 10 + raw.readUInt16LE(8);
+    expect(raw.toString("ascii", 10, offset)).toContain(
+      "'descr': '<f4', 'fortran_order': False, 'shape': (4044, 1024)",
+    );
+    const vectors = new Float32Array(raw.buffer, raw.byteOffset + offset, ids.length * 1024);
+    const slab: VectorSlab = {
+      modelId: "bge-m3",
+      dimensions: 1024,
+      ids,
+      vectors,
+      indexById: new Map(ids.map((id, i) => [id, i])),
+    };
+    function vector(id: string) {
+      const start = slab.indexById.get(id)! * 1024;
+      return vectors.subarray(start, start + 1024);
+    }
+    for (const id of ids) {
+      const v = vector(id);
+      const norm = Math.sqrt(v.reduce((sum, x) => sum + x * x, 0));
+      for (let i = 0; i < v.length; i++) v[i] /= norm;
+    }
+    function cosine(a: string, b: string) {
+      const v = vector(b);
+      return vector(a).reduce((sum, x, i) => sum + x * v[i], 0);
+    }
+    expect(cosine("L1-0258", "L1-2299")).toBeCloseTo(0.7875, 4);
+    expect(cosine("L1-0258", "L1-0261")).toBeCloseTo(0.7844, 4);
+    expect(
+      Math.max(...ids.filter((id) => id !== "L1-0114").map((id) => cosine("L1-0114", id))),
+    ).toBeLessThan(0.78);
+    // Load the fixture in one transaction, without 4,044 individual fsyncs and FTS delete scans.
+    store.db.exec("BEGIN IMMEDIATE");
+    const insert = store.db
+      .prepare(`INSERT INTO memories(id,track,content,scope_condition,category,as_of,created_at,updated_at,origin)
+      VALUES(?,'behavior',?,?,?,?,1,1,'imported')`);
+    for (const row of rows)
+      insert.run(row.l1_id, row.content, row.scope_condition, row.category, row.as_of);
+    store.db.exec(
+      `INSERT INTO memories_fts(memory_id,search_text) SELECT id,content || char(10) || scope_condition FROM memories; COMMIT`,
+    );
+    const singleton = store.getCard("L1-0114");
+    const original = store.getCard("L1-0111")!;
+    const job = manager.startRun(
+      { tracks: "behavior", cosineThreshold: 0.78, maxClusterSize: 20 },
+      { externalVectors: slab },
+    );
+    await manager.waitForActiveRun();
+    const run = manager.getStatus().history[0];
+    expect(run.error).toBeNull();
+    expect(run.scannedBehaviors).toBe(4044);
+    expect(store.getCard("L1-0114")).toEqual(singleton);
+
+    // Every automatic synthesized behavior card MUST fit within the default recall budget
+    // (including the 59-char `[Relevant memory...]` header), never archiving usable rules behind oversized replacements.
+    const relevantHeaderLen = "[Relevant memory. Current instructions take precedence.]\n".length;
+    for (const merge of run.behaviorMerges) {
+      const card = store.getCard(merge.synthesizedId);
+      expect(card?.status).toBe("active");
+      expect(renderCardForPrompt(card!).length + relevantHeaderLen).toBeLessThanOrEqual(
+        DEFAULT_RETRIEVAL_SETTINGS.budgetChars,
+      );
+    }
+
+    // L1-0006 recall gate: querying first 180 chars of L1-0006 must still find L1-0006
+    // (either untouched or via its budget-fitting replacement) under default budgetChars=2400.
+    const l10006 = rows.find((r) => r.l1_id === "L1-0006")!;
+    const q0006 = l10006.content.slice(0, 180);
+    const after0006 = await searchMemories(store, null, DEFAULT_RETRIEVAL_SETTINGS, {
+      lastUserTurn: q0006,
+      mode: "fts",
+    });
+    expect(
+      after0006.hits.some(
+        (h) =>
+          h.card.id === "L1-0006" ||
+          store.getCardDetail(h.card.id)?.lineage.some((edge) => edge.sourceId === "L1-0006"),
+      ),
+    ).toBe(true);
+    function checkCluster(expected: string[]) {
+      const merge = run.behaviorMerges.find((m) => m.sourceCardIds.includes(expected[0]))!;
+      expect(merge.sourceCardIds).toEqual(expected);
+      const active = store.getCardDetail(merge.synthesizedId)!;
+      expect(active).toMatchObject({
+        status: "active",
+        origin: "synthesized",
+        protected: false,
+        content: merge.content,
+      });
+      expect(active.lineage.map((e) => e.sourceId)).toEqual(expected);
+      const sources = expected.map((id) => store.getCard(id)!);
+      expect(sources.every((c) => c.status === "archived" && c.supersededBy === active.id)).toBe(
+        true,
+      );
+      expect(validateBehaviorSynthesis(merge, sources)).toBe(true);
+      expect(merge.reviewGatePassed).toBe(true);
+      return active;
+    }
+    const workflow = checkCluster(["L1-0258", "L1-0261", "L1-0268", "L1-2299", "L1-2359"]);
+    for (const term of [
+      "Trigger:",
+      "Bad B:",
+      "Good A:",
+      "Why:",
+      "Boundary:",
+      "过度设计",
+      "先跑起来",
+      "只读 scout",
+    ])
+      expect(workflow.content).toContain(term);
+    // This craft rule has one real neighbor above threshold, not zero.
+    expect(cosine("L1-0111", "L1-0122")).toBeGreaterThan(0.78);
+    const craft = checkCluster(["L1-0111", "L1-0122"]);
+    expect(craft.content).toContain(original.content);
+    expect(craft.content).toContain("短句");
+    manager.undoRun(job.id);
+    expect(store.getCard(original.id)).toEqual(original);
+    expect(store.getCard(craft.id)).toBeNull();
+  },
+  120000,
+);
+
+it("discloses all protected cards in a multi-protected cluster and supports undoing reject", async () => {
+  const { store, manager } = setup();
+  const p1 = store.createCard({
+    track: "behavior",
+    title: "Protected rule A",
+    content: "Always keep workflow minimal before adding extra layers.",
+    protected: true,
+  });
+  const p2 = store.createCard({
+    track: "behavior",
+    title: "Protected rule B",
+    content: "Always keep workflow minimal and iterate from logs.",
+    protected: true,
+  });
+  const u1 = store.createCard({
+    track: "behavior",
+    title: "Unprotected rule C",
+    content: "Keep workflow minimal and ship first.",
+    protected: false,
+  });
+  const ids = [p1.id, p2.id, u1.id];
+  const slab: VectorSlab = {
+    modelId: "test",
+    dimensions: 2,
+    ids,
+    vectors: new Float32Array([1, 0, 1, 0, 1, 0]),
+    indexById: new Map(ids.map((id, idx) => [id, idx])),
+  };
+  manager.startRun({ tracks: "behavior" }, { externalVectors: slab });
+  await manager.waitForActiveRun();
+
+  const status = manager.getStatus();
+  expect(status.pendingConflicts).toHaveLength(1);
+  const proposal = status.pendingConflicts[0];
+  expect(proposal.protectedCards?.map((c) => c.id).sort()).toEqual([p1.id, p2.id].sort());
+  expect(proposal.reason).toContain("2 protected cards");
+
+  // Reject -> Undo -> returns cleanly to pending
+  const rejected = manager.resolveConflict(proposal.id, "reject");
+  expect(rejected.status).toBe("rejected");
+  expect(rejected.canUndoResolution).toBe(true);
+
+  const undone = manager.undoConflictResolution(proposal.id);
+  expect(undone.status).toBe("pending");
+  expect(undone.canUndoResolution).toBe(false);
+  expect(store.getCard(p1.id)?.status).toBe("active");
+  expect(store.getCard(p2.id)?.status).toBe("active");
+});
+
+it("preserves additive facts, distinct scope conditions, and numeric epoch ordering", async () => {
+  const { store, manager } = setup();
+  // Additive multi-valued slot with numeric versions + identical vectors: both must stay active
+  const pkg1 = store.createCard({
+    track: "fact",
+    category: "environment_infra",
+    title: "Installed package",
+    content: "Installed package: python3.11",
+    asOf: "2026-06-01",
+    protected: false,
+  });
+  const pkg2 = store.createCard({
+    track: "fact",
+    category: "environment_infra",
+    title: "Installed package",
+    content: "Installed package: python3.12",
+    asOf: "2026-07-01",
+    protected: false,
+  });
+
+  // Cross-scope migration: distinct scopeCondition must NOT supersede
+  const workEd = store.createCard({
+    track: "fact",
+    category: "user_profile",
+    title: "Editor",
+    content: "Editor: Vim",
+    scopeCondition: "project work",
+    asOf: "2026-06-01",
+    protected: false,
+  });
+  const personalEd = store.createCard({
+    track: "fact",
+    category: "user_profile",
+    title: "Editor",
+    content: "Editor: moved from Vim to Emacs",
+    scopeCondition: "personal work",
+    asOf: "2026-08-01",
+    protected: false,
+  });
+
+  // Numeric epoch ms timestamps imported newer-first must still supersede older, not newer
+  const newerHost = store.createCard({
+    track: "fact",
+    category: "environment_infra",
+    title: "Primary host",
+    content: "Primary host: guan-linux",
+    sourceSentAt: String(Date.parse("2026-12-20T00:00:00.000Z")),
+    protected: false,
+  });
+  const olderHost = store.createCard({
+    track: "fact",
+    category: "environment_infra",
+    title: "Primary host",
+    content: "Primary host: old-box",
+    sourceSentAt: String(Date.parse("2026-03-01T00:00:00.000Z")),
+    protected: false,
+  });
+
+  const factIds = [pkg1.id, pkg2.id];
+  const sameVecSlab: VectorSlab = {
+    modelId: "test",
+    dimensions: 2,
+    ids: factIds,
+    vectors: new Float32Array([1, 0, 1, 0]),
+    indexById: new Map(factIds.map((id, idx) => [id, idx])),
+  };
+  manager.startRun({ tracks: "fact" }, { externalVectors: sameVecSlab });
+  await manager.waitForActiveRun();
+
+  expect(store.getCard(pkg1.id)?.status).toBe("active");
+  expect(store.getCard(pkg2.id)?.status).toBe("active");
+  expect(store.getCard(workEd.id)?.status).toBe("active");
+  expect(store.getCard(personalEd.id)?.status).toBe("active");
+  expect(store.getCard(newerHost.id)?.status).toBe("active");
+  expect(store.getCard(olderHost.id)?.status).toBe("superseded");
+  expect(store.getCard(olderHost.id)?.supersededBy).toBe(newerHost.id);
+});
+
+it("isolates always-on Core rules from non-Core merges and enforces the 500-char Core prompt budget", async () => {
+  const baseDir = testDirectory("memory-sleep-core-");
+  const sessionState: { memoryBlockedIds?: string[] } = { memoryBlockedIds: [] };
+  const service = new MemoryService(baseDir, {
+    sessionState: () => sessionState,
+  });
+  onTestFinished(async () => {
+    await service.close();
+  });
+
+  const coreRule = service.store.createCard({
+    track: "behavior",
+    title: "Concise delivery",
+    content:
+      "Keep replies concise, direct, and grounded in verified file paths and concrete test evidence. Avoid fluff, redundant preambles, or unrequested status menus when delivering completed engineering work.",
+    scopeCondition: "All engineering replies",
+    alwaysOnCore: true,
+    protected: false,
+  });
+  const nearDupNonCore = service.store.createCard({
+    track: "behavior",
+    title: "Concise delivery variant",
+    content:
+      "Keep replies concise, direct, and grounded in verified file paths and concrete test evidence. Additionally expand on every historical trade-off and architectural rationale with full examples and step-by-step migration checklists whenever reviewing multi-file diffs or discussing alternative designs in detail.",
+    scopeCondition: "Design reviews",
+    alwaysOnCore: false,
+    protected: false,
+  });
+  const ids = [coreRule.id, nearDupNonCore.id];
+  const slab: VectorSlab = {
+    modelId: "test",
+    dimensions: 2,
+    ids,
+    vectors: new Float32Array([1, 0, 1, 0]),
+    indexById: new Map(ids.map((id, i) => [id, i])),
+  };
+
+  const tools = service.recall.tools("ws-1", "agent-1", undefined, () => true);
+  const beforePlan = await tools.memory!(
+    {
+      kind: "plan",
+      lastUserTurn: "Summarize the patch.",
+      recentTurns: [],
+      compacted: false,
+      availableTokens: 4000,
+    },
+    "agent-1",
+  );
+  expect(beforePlan?.prefix).toContain(coreRule.content);
+
+  service.sleep.startRun({ tracks: "behavior" }, { externalVectors: slab });
+  await service.sleep.waitForActiveRun();
+
+  // Core rule must NOT merge with non-Core near-duplicate and must remain in Pi Core prefix.
+  expect(service.store.getCard(coreRule.id)?.status).toBe("active");
+  expect(service.store.getCard(coreRule.id)?.alwaysOnCore).toBe(true);
+  expect(service.store.getCard(nearDupNonCore.id)?.status).toBe("active");
+  expect(service.store.getCard(nearDupNonCore.id)?.alwaysOnCore).toBe(false);
+
+  const afterPlan = await tools.memory!(
+    {
+      kind: "plan",
+      lastUserTurn: "Summarize the patch.",
+      recentTurns: [],
+      compacted: false,
+      availableTokens: 4000,
+    },
+    "agent-1",
+  );
+  expect(afterPlan?.prefix).toContain(coreRule.content);
+
+  // Two Core rules whose combined synthesis exceeds 500 chars must ALSO remain active & unmerged.
+  const secondCoreRule = service.store.createCard({
+    track: "behavior",
+    title: "Verify before claim",
+    content:
+      "Never claim a fix, benchmark, or root cause is verified without running real code or inspecting primary recordings. Label hypotheses clearly and report exact unchecked gaps honestly.",
+    scopeCondition: "All engineering replies",
+    alwaysOnCore: true,
+    protected: false,
+  });
+  const coreIds = [coreRule.id, secondCoreRule.id];
+  const coreSlab: VectorSlab = {
+    modelId: "test",
+    dimensions: 2,
+    ids: coreIds,
+    vectors: new Float32Array([1, 0, 1, 0]),
+    indexById: new Map(coreIds.map((id, i) => [id, i])),
+  };
+  service.sleep.startRun({ tracks: "behavior" }, { externalVectors: coreSlab });
+  await service.sleep.waitForActiveRun();
+  expect(service.store.getCard(coreRule.id)?.status).toBe("active");
+  expect(service.store.getCard(secondCoreRule.id)?.status).toBe("active");
+});
+
+it("never lets a Core merge evict another active protected Core rule from the shared 500-char Core prefix", async () => {
+  const baseDir = testDirectory("memory-sleep-core-evict-");
+  const sessionState: { memoryBlockedIds?: string[] } = { memoryBlockedIds: [] };
+  const service = new MemoryService(baseDir, {
+    sessionState: () => sessionState,
+  });
+  onTestFinished(async () => {
+    await service.close();
+  });
+
+  // 235-char protected Core rule (analogous to PRE-02) + two short unprotected near-duplicate Core behaviors
+  const pre02 = service.store.createCard({
+    id: "L2-PRE-02",
+    track: "behavior",
+    title: "Anti-overengineering core",
+    content:
+      "Never overengineer exploratory workflows before running a minimal working version. State concrete trade-offs directly, verify claims against real code or logs, and never fabricate sign-off or skip active failing contracts.",
+    alwaysOnCore: true,
+    protected: true,
+  });
+  const c1 = service.store.createCard({
+    track: "behavior",
+    title: "Concise reviews",
+    content: "Always use short examples in reviews.",
+    scopeCondition: "Code reviews",
+    alwaysOnCore: true,
+    protected: false,
+  });
+  const c2 = service.store.createCard({
+    track: "behavior",
+    title: "Concise reviews",
+    content: "Always use short examples in reviews!",
+    scopeCondition: "Code reviews",
+    alwaysOnCore: true,
+    protected: false,
+  });
+
+  const tools = service.recall.tools("ws-1", "agent-1", undefined, () => true);
+  const beforePlan = await tools.memory!(
+    {
+      kind: "plan",
+      lastUserTurn: "好的",
+      recentTurns: [],
+      compacted: false,
+      availableTokens: 10000,
+    },
+    "agent-1",
+  );
+  expect(beforePlan?.prefix).toContain(pre02.content);
+  expect(beforePlan?.prefix).toContain(c1.content);
+  expect(beforePlan?.prefix).toContain(c2.content);
+
+  // Even without external vectors (cosine ~0.975 offline bigram similarity), Sleep must NOT merge c1+c2
+  // into a 343-char replacement that would push combined Core > 500 chars and silently evict PRE-02!
+  service.sleep.startRun({ tracks: "behavior" });
+  await service.sleep.waitForActiveRun();
+
+  const afterPlan = await tools.memory!(
+    {
+      kind: "plan",
+      lastUserTurn: "好的",
+      recentTurns: [],
+      compacted: false,
+      availableTokens: 10000,
+    },
+    "agent-1",
+  );
+  expect(afterPlan?.prefix).toContain(pre02.content);
+  expect(afterPlan?.prefix).toContain(c1.content);
+  expect(service.store.getCard(pre02.id)?.status).toBe("active");
+  expect(service.store.getCard(c1.id)?.status).toBe("active");
+  expect(service.store.getCard(c2.id)?.status).toBe("active");
+});
+
+it("resolves Markdown as_of/date in asOfRange (and unambiguous ranges) without reversing dates", async () => {
+  const { store, manager } = setup();
+  // Import March FIRST, January SECOND via Markdown (importer stores single date in asOfRange)
+  commitImport(store, {
+    content:
+      "## Host OS\ntrack: fact\ncategory: environment_infra\nas_of: 2026-03-01\nHost OS: Linux",
+    options: { format: "markdown" },
+  });
+  commitImport(store, {
+    content:
+      "## Host OS\ntrack: fact\ncategory: environment_infra\ndate: 2026-01-01\nHost OS: macOS",
+    options: { format: "markdown" },
+  });
+
+  const all = store.listAllCards({ status: "active", track: "fact" });
+  const march = all.find((c) => c.content.includes("Linux"))!;
+  const jan = all.find((c) => c.content.includes("macOS"))!;
+  expect(march.asOf).toBeNull();
+  expect(march.asOfRange).toBe("2026-03-01");
+  expect(jan.asOfRange).toBe("2026-01-01");
+
+  // Preview must supersede January with March (never reversed!)
+  const preview = await manager.dryRun({ tracks: "fact" });
+  expect(preview.factsSuperseded).toBe(1);
+  expect(preview.factDiffs[0]).toMatchObject({
+    supersededId: jan.id,
+    winnerId: march.id,
+    supersededAsOf: "2026-01-01",
+    winnerAsOf: "2026-03-01",
+  });
+
+  // Commit + verify
+  const job = manager.startRun({ tracks: "fact" });
+  await manager.waitForActiveRun();
+  expect(store.getCard(march.id)?.status).toBe("active");
+  expect(store.getCard(jan.id)?.status).toBe("superseded");
+  expect(store.getCard(jan.id)?.supersededBy).toBe(march.id);
+
+  // Undo restores January cleanly
+  manager.undoRun(job.id);
+  expect(store.getCard(jan.id)?.status).toBe("active");
+  expect(store.getCard(jan.id)?.supersededBy).toBeNull();
+
+  // Ambiguously overlapping range (2026-01-01 ~ 2026-06-01 vs 2026-03-01) must NOT blindly supersede
+  const span = store.createCard({
+    track: "fact",
+    category: "environment_infra",
+    title: "Primary browser",
+    content: "Primary browser: Firefox",
+    asOfRange: "2026-01-01 ~ 2026-06-01",
+    protected: false,
+  });
+  const mid = store.createCard({
+    track: "fact",
+    category: "environment_infra",
+    title: "Primary browser",
+    content: "Primary browser: Chrome",
+    asOfRange: "2026-03-01",
+    protected: false,
+  });
+  // Partially overlapping explicit ranges (2026-01-01 ~ 2026-04-01 vs 2026-03-01 ~ 2026-06-01) must NOT supersede
+  const r1 = store.createCard({
+    track: "fact",
+    category: "environment_infra",
+    title: "Primary terminal",
+    content: "Primary terminal: iTerm2",
+    asOfRange: "2026-01-01 ~ 2026-04-01",
+    protected: false,
+  });
+  const r2 = store.createCard({
+    track: "fact",
+    category: "environment_infra",
+    title: "Primary terminal",
+    content: "Primary terminal: Ghostty",
+    asOfRange: "2026-03-01 ~ 2026-06-01",
+    protected: false,
+  });
+  const overlapDry = await manager.dryRun({ tracks: "fact" });
+  expect(
+    overlapDry.factDiffs.some(
+      (d) =>
+        d.supersededId === span.id ||
+        d.supersededId === mid.id ||
+        d.supersededId === r1.id ||
+        d.supersededId === r2.id,
+    ),
+  ).toBe(false);
+});

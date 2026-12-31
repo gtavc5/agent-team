@@ -41,6 +41,7 @@ export interface SessionAgentTokenSummary {
 }
 
 export interface SessionTokenSummaryResponse {
+  memoryEnabled: boolean;
   workspaceId: string;
   workspaceName: string;
   archived: boolean;
@@ -288,6 +289,35 @@ export interface MemoryRetrievalSettings {
   ftsWeight: number;
   mmrLambda: number;
   factRecencyMaxBoost: number;
+  factRecencyHalfLifeDays: number;
+}
+
+export interface MemorySleepSynthesizerSettings {
+  mode: "offline" | "openai-compatible";
+  baseUrl: string;
+  model: string;
+  hasApiKey: boolean;
+  apiKeyEnv: string;
+}
+
+export interface MemorySleepSettings {
+  enabled: boolean;
+  cadenceHours: number;
+  behaviorCosineThreshold: number;
+  maxClusterSize: number;
+  synthesizer: MemorySleepSynthesizerSettings;
+}
+
+export interface MemoryChannelBDistillerSettings {
+  mode: "offline" | "openai-compatible";
+  baseUrl: string;
+  model: string;
+  hasApiKey: boolean;
+  apiKeyEnv: string;
+}
+
+export interface MemoryChannelBSettings {
+  distiller: MemoryChannelBDistillerSettings;
 }
 
 export interface MemorySettings {
@@ -305,6 +335,8 @@ export interface MemorySettings {
     dimensions: number | null;
   };
   retrieval: MemoryRetrievalSettings;
+  sleep?: MemorySleepSettings;
+  channelB?: MemoryChannelBSettings;
 }
 
 export interface MemorySettingsPatch {
@@ -319,6 +351,30 @@ export interface MemorySettingsPatch {
     dimensions?: number | null;
   };
   retrieval?: Partial<MemoryRetrievalSettings>;
+  sleep?: {
+    enabled?: boolean;
+    cadenceHours?: number;
+    behaviorCosineThreshold?: number;
+    maxClusterSize?: number;
+    synthesizer?: {
+      mode?: "offline" | "openai-compatible";
+      baseUrl?: string;
+      model?: string;
+      /** Plaintext key sent on save (stored 0600, never echoed back). Empty string clears. */
+      apiKey?: string;
+      apiKeyEnv?: string;
+    };
+  };
+  channelB?: {
+    distiller?: {
+      mode?: "offline" | "openai-compatible";
+      baseUrl?: string;
+      model?: string;
+      /** Plaintext key sent on save (stored 0600, never echoed back). Empty string clears. */
+      apiKey?: string;
+      apiKeyEnv?: string;
+    };
+  };
 }
 
 export interface EmbedderDownloadProgress {
@@ -341,8 +397,9 @@ export interface EmbedderRuntimeStatus {
   fallbackReason: string | null;
 }
 
-export type MemoryJobKind = "import" | "embed_backfill" | "embed_rebuild" | "sleep";
-export type MemoryJobStatus = "pending" | "running" | "completed" | "cancelled" | "failed";
+export type MemoryJobKind = "import" | "embed_backfill" | "embed_rebuild" | "sleep" | "channel_b";
+export type MemoryJobStatus =
+  "pending" | "running" | "paused" | "completed" | "cancelled" | "failed";
 
 export interface MemoryJobSummary {
   id: string;
@@ -394,4 +451,176 @@ export interface SessionMemoryTrace {
   blockedTitles: Record<string, string>;
   /** Newest first. */
   turns: MemoryTraceTurn[];
+}
+
+// ---- M3: Two-Track Sleep Consolidation -------------------------------------
+
+export type SleepTrackScope = "all" | "fact" | "behavior";
+export type SleepStage =
+  | "scanning"
+  | "fact_track"
+  | "behavior_clustering"
+  | "synthesizing"
+  | "committing"
+  | "completed"
+  | "cancelled"
+  | "failed";
+
+export interface SleepRunRequest {
+  dryRun?: boolean;
+  tracks?: SleepTrackScope;
+  cosineThreshold?: number;
+  maxClusterSize?: number;
+}
+
+export interface SleepFactDiff {
+  supersededId: string;
+  supersededTitle: string;
+  supersededContent: string;
+  supersededAsOf: string | null;
+  winnerId: string;
+  winnerTitle: string;
+  winnerContent: string;
+  winnerAsOf: string | null;
+  reason: string;
+  similarity: number;
+}
+
+export interface SleepBehaviorMerge {
+  synthesizedId: string;
+  title: string;
+  /** Structured Trigger / Bad B / Good A / Why / Boundary card body. */
+  content: string;
+  scopeCondition: string;
+  category: string;
+  sourceCardIds: string[];
+  archivedCardIds: string[];
+  lineageSources: string[];
+  avgCosine: number;
+  reviewGatePassed: boolean;
+}
+
+export type SleepConflictKind = "fact_supersede" | "behavior_merge";
+export type SleepConflictResolution = "pending" | "accepted" | "rejected" | "kept_both";
+export type SleepConflictAction = "accept" | "reject" | "keep_both";
+
+export interface SleepProtectedCardInfo {
+  id: string;
+  title: string;
+  content: string;
+  version: number;
+}
+
+export interface SleepConflictProposal {
+  id: string;
+  jobId: string;
+  track: MemoryTrack;
+  kind: SleepConflictKind;
+  protectedCardId: string;
+  protectedCardTitle: string;
+  protectedCardContent: string;
+  protectedCardVersion: number;
+  /** Full list of every protected card affected by this proposal (especially multi-protected behavior clusters). */
+  protectedCards?: SleepProtectedCardInfo[];
+  proposedCardId: string | null;
+  proposedTitle: string;
+  proposedContent: string;
+  proposedScopeCondition: string;
+  relatedCardIds: string[];
+  reason: string;
+  similarity: number;
+  status: SleepConflictResolution;
+  createdAt: number;
+  resolvedAt: number | null;
+  canUndoResolution?: boolean;
+}
+
+export interface SleepRunSummary {
+  jobId: string;
+  dryRun: boolean;
+  status: MemoryJobStatus;
+  stage: SleepStage;
+  startedAt: number;
+  finishedAt: number | null;
+  undoneAt: number | null;
+  canUndo: boolean;
+  scannedFacts: number;
+  scannedBehaviors: number;
+  clustersFound: number;
+  factsSuperseded: number;
+  behaviorCardsCreated: number;
+  behaviorCardsArchived: number;
+  conflictsQueued: number;
+  factDiffs: SleepFactDiff[];
+  behaviorMerges: SleepBehaviorMerge[];
+  conflictProposals: SleepConflictProposal[];
+  error: string | null;
+}
+
+export interface SleepStatusResponse {
+  settings: MemorySleepSettings;
+  activeJob: MemoryJobSummary | null;
+  nextScheduledAt: number | null;
+  history: SleepRunSummary[];
+  pendingConflicts: SleepConflictProposal[];
+  resolvedConflicts: SleepConflictProposal[];
+}
+
+// ---- M3: Channel B Raw Transcript Bulk Distillation ------------------------
+
+export type ChannelBSourceType =
+  "yaat" | "pi_jsonl" | "codex_rollout" | "claude_code" | "alma" | "markdown";
+
+export interface ChannelBScanRequest {
+  sourceType: ChannelBSourceType;
+  /** Local directory or file path (strictly read-only; never mutated). */
+  sourcePath?: string;
+  /** Inline or browser-uploaded archive payload. */
+  content?: string;
+  /** Virtual file name when using inline content. */
+  fileName?: string;
+  /** Optional cap on chunks processed in this run. */
+  limit?: number;
+  /** Optional override for distiller mode. */
+  distillerMode?: "offline" | "openai-compatible";
+}
+
+export interface ChannelBPreviewItem {
+  sourceType: ChannelBSourceType;
+  sessionId: string;
+  contentHash: string;
+  sourceRef: string;
+  timestamp: string | null;
+  previewText: string;
+  duplicate: boolean;
+  candidateTrack: MemoryTrack | null;
+}
+
+export interface ChannelBDryRunResponse {
+  sourceType: ChannelBSourceType;
+  filesScanned: number;
+  sessionsFound: number;
+  totalMessages: number;
+  filteredNoiseCount: number;
+  filteredReasons: Record<string, number>;
+  eligibleChunks: number;
+  duplicateChunks: number;
+  newChunks: number;
+  estimatedCards: number;
+  checkpointCursor: string | null;
+  sample: ChannelBPreviewItem[];
+  warnings: string[];
+}
+
+export interface ChannelBStatusResponse {
+  settings: MemoryChannelBSettings;
+  activeJob: MemoryJobSummary | null;
+  recentJobs: MemoryJobSummary[];
+}
+
+// ---- M3: JSONL Export ------------------------------------------------------
+
+export interface MemoryExportQuery {
+  status?: "all" | MemoryStatus;
+  track?: "all" | MemoryTrack;
 }

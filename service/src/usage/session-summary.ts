@@ -275,7 +275,7 @@ export function readSessionTokenSummary(
     agentId?: string;
     liveWorkspace?: LiveWorkspaceSummarySource | null;
   },
-): SessionTokenSummaryResponse | null {
+): Omit<SessionTokenSummaryResponse, "memoryEnabled"> | null {
   const source = options?.liveWorkspace ?? loadPersistedWorkspace(baseDir, workspaceId);
   if (!source) return null;
 

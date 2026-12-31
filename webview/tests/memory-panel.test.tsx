@@ -29,6 +29,7 @@ const lead = agent("lead", {
 });
 const helper = agent("helper", { name: "Helper", isDefault: false });
 const summary: SessionTokenSummaryResponse = {
+  memoryEnabled: true,
   workspaceId: "ws-1",
   workspaceName: "Project",
   archived: false,
@@ -142,6 +143,7 @@ const settings: MemorySettings = {
     vectorWeight: 0.6,
     ftsWeight: 0.4,
     mmrLambda: 0.78,
+    factRecencyHalfLifeDays: 365 * Math.LN2,
     factRecencyMaxBoost: 0.05,
   },
 };
@@ -260,12 +262,49 @@ function expectMetric(label: string, value: string) {
   expect(screen.getByText(label).nextElementSibling?.textContent).toBe(value);
 }
 
+it("keeps session usage available without any library or trace requests when disabled", async () => {
+  const { setConnected } = mountPanel(undefined, [], settings, {
+    ...summary,
+    memoryEnabled: false,
+  });
+  await screen.findByText("11.2k total");
+  expect(screen.queryByRole("group", { name: "Memory library" })).toBeNull();
+  expect(screen.getByText("enabled = true")).toBeTruthy();
+  fireEvent.click(screen.getByTitle("Expand session tokens"));
+  expectMetric("Prompt", "10.0k");
+  setConnected(false);
+  setConnected(true);
+  click("Helper");
+  await screen.findByText(/attribution paused/);
+  expect(screen.queryByRole("alert")).toBeNull();
+  for (const [url] of vi.mocked(fetch).mock.calls)
+    expect(url).toMatch(/^\/api\/memory\/session-summary\?/);
+});
+
+it("rechecks availability before refreshing a previously enabled library on reconnect", async () => {
+  const { routes, setConnected, setAgent } = mountPanel([{ ...lead, busy: true }]);
+  await screen.findByText(rule.title);
+  setConnected(false);
+  vi.mocked(fetch).mockClear();
+  const pending = Promise.withResolvers<SessionTokenSummaryResponse>();
+  routes["GET session-summary"] = () => pending.promise;
+  setConnected(true);
+  // The reconnect snapshot settles a previously running turn before HTTP responds.
+  setAgent({ ...lead, busy: false, state: "idle" });
+  pending.resolve({ ...summary, memoryEnabled: false });
+  await screen.findByText("enabled = true");
+  expect(screen.queryByText(rule.title)).toBeNull();
+  for (const [url] of vi.mocked(fetch).mock.calls)
+    expect(url).toMatch(/^\/api\/memory\/session-summary\?/);
+});
+
 it("prefers live estimated occupancy, separates monitor usage and switches to unattributed usage without zeros", async () => {
   mountPanel();
   const tokens = within(screen.getByRole("region", { name: "Session tokens" }));
   await tokens.findByText("11.2k total");
   expect(tokens.getByText("75% cache")).toBeTruthy();
-  expect(tokens.queryByText("Prompt")).toBeNull();
+  expect(tokens.getByTitle("Expand session tokens").getAttribute("aria-expanded")).toBe("false");
+  expect(tokens.queryByRole("group", { name: "Workspace agent" })).toBeNull();
   fireEvent.click(screen.getByTitle("Expand session tokens"));
   expect(tokens.getByText("32.0k / 128k (25%)")).toBeTruthy();
   expect(tokens.getByText("Estimated")).toBeTruthy();
@@ -295,17 +334,17 @@ it("distinguishes explicitly unknown occupancy from an absent reading even with 
 
 it("reports an empty session and opens the sandbox directly from Session Memory", async () => {
   mountPanel();
-  const session = within(screen.getByRole("region", { name: "Session memory" }));
+  const session = within(await screen.findByRole("region", { name: "Session memory" }));
   await session.findByText("No turns recorded yet.");
   expect(screen.queryByLabelText("Latest user turn")).toBeNull();
   fireEvent.click(session.getByRole("button", { name: "Try Sandbox" }));
   expect(screen.getByLabelText("Latest user turn")).toBeTruthy();
-  expect(screen.getByText("Background Consolidation (Sleep)")).toBeTruthy();
+  expect(screen.queryByRole("combobox", { name: "Mode" })).toBeNull();
 });
 
 it("reloads current Core on live updates and reconnect and clears it on agent switch", async () => {
   const { routes, socket, setConnected } = mountPanel();
-  const session = within(screen.getByRole("region", { name: "Session memory" }));
+  const session = within(await screen.findByRole("region", { name: "Session memory" }));
   await session.findByText("No turns recorded yet.");
   let core = [fact];
   routes["GET sessions/ws-1/trace"] = (query) => ({
@@ -323,6 +362,7 @@ it("reloads current Core on live updates and reconnect and clears it on agent sw
       event: { kind: "trace_changed", workspaceId: "ws-1", agentId: lead.id },
     } satisfies ServerWsMessage),
   );
+  fireEvent.click(await session.findByRole("button", { name: /Active Core 1/ }));
   await session.findByText(/Host OS/);
   setConnected(false);
   core = [{ ...fact, title: "Changed offline" }];
@@ -437,7 +477,8 @@ it("previews pasted JSONL with unchanged records, tracks, lineage and warnings b
     jobId: "import-1",
     backfillJobId: null,
   });
-  click(/Import/);
+  fireEvent.click(await screen.findByRole("button", { name: "Import" }));
+  click("Paste or options");
   change("Format", "jsonl");
   change("Paste payload", content);
   click("Dry-run preview");
@@ -495,6 +536,7 @@ it("searches latest and recent turns, explains scores and replaces the preview w
   await screen.findByText(rule.title);
   click("Sandbox");
   change("Latest user turn", "  Write concise reviews  ");
+  click("Conversation and mode");
   change(/Recent conversation turns/, "First review\n\n  Second review ");
   click("Run");
   const hit = within(await screen.findByRole("article"));
@@ -502,8 +544,6 @@ it("searches latest and recent turns, explains scores and replaces the preview w
     lastUserTurn: "Write concise reviews",
     recentTurns: ["First review", "Second review"],
     mode: "auto",
-    budgetChars: 1800,
-    maxCards: 4,
   });
   for (const text of [
     rule.title,
@@ -533,34 +573,6 @@ it("searches latest and recent turns, explains scores and replaces the preview w
   expect(screen.queryByText(renderedText)).toBeNull();
 });
 
-it("saves retrieval changes without submitting engine settings", async () => {
-  const { routes, writes } = mountPanel();
-  routes["PATCH settings"] = () => ({
-    settings: { ...settings, retrieval: { ...settings.retrieval, budgetChars: 2600 } },
-    embedder,
-  });
-  click("Settings");
-  await screen.findByDisplayValue("1800");
-  change("Character budget", "2600");
-  click("Save settings");
-  await screen.findByText("Settings saved.");
-  expect(writes.mock.calls).toEqual([
-    [
-      "PATCH",
-      "/api/memory/settings",
-      {
-        retrieval: {
-          budgetChars: 2600,
-          maxCards: 4,
-          minScoreHybrid: 0.3,
-          minScoreFts: 0.16,
-          mmrLambda: 0.78,
-        },
-      },
-    ],
-  ]);
-});
-
 it("clears the draft key when changing endpoints or leaving remote mode", async () => {
   const { routes, writes } = mountPanel();
   const baseUrl = "https://new.example/v1";
@@ -572,15 +584,15 @@ it("clears the draft key when changing endpoints or leaving remote mode", async 
     },
     embedder: { ...embedder, mode: "openai-compatible" },
   });
-  click("Settings");
-  await screen.findByDisplayValue("local-e5");
-  click("OpenAI-Compatible");
+  fireEvent.click(await screen.findByRole("button", { name: "Settings" }));
+  await screen.findByRole("button", { name: "Local E5" });
+  click("Remote Endpoint");
   change(/^API key/, "previous-endpoint-key");
   change("Endpoint Base URL", baseUrl);
   expect(screen.getByLabelText<HTMLInputElement>(/^API key/).value).toBe("");
   change(/^API key/, "unsaved-key");
-  click("Local ONNX");
-  click("OpenAI-Compatible");
+  click("Local E5");
+  click("Remote Endpoint");
   expect(screen.getByLabelText<HTMLInputElement>(/^API key/).value).toBe("");
   click("Save settings");
   await screen.findByText("Settings saved.");
@@ -605,14 +617,18 @@ it("switches embedding engines and clears the write-only API key after saving se
     settings: saved,
     embedder: { ...embedder, mode: saved.embedderMode },
   });
-  click(/Settings/);
-  await screen.findByDisplayValue("local-e5");
-  click("Offline Text");
+  fireEvent.click(await screen.findByRole("button", { name: "Settings" }));
+  await screen.findByRole("button", { name: "Local E5" });
+  expect(screen.queryByRole("spinbutton")).toBeNull();
+  expect(screen.queryByRole("textbox")).toBeNull();
+  expect(screen.getByText(/Up to 4 cards/)).toBeTruthy();
+  click("Text only");
   expect(screen.getByText(/Offline full-text search/)).toBeTruthy();
   expect(screen.queryByLabelText("Multilingual ONNX model")).toBeNull();
-  click("Local ONNX");
-  expect(screen.getByLabelText("Multilingual ONNX model")).toBeTruthy();
-  click("OpenAI-Compatible");
+  click("Local E5");
+  click("Local model options");
+  expect(screen.getByRole("textbox", { name: "Multilingual ONNX model" })).toBeTruthy();
+  click("Remote Endpoint");
   const key = "test-only-embedding-key";
   change(/^API key/, key);
   click("Save settings");
@@ -655,7 +671,7 @@ const job: MemoryJobSummary = {
 
 it("waits for another client's indexing target and refreshes its missing count", async () => {
   const { routes, socket, writes } = mountPanel();
-  click("Settings");
+  fireEvent.click(await screen.findByRole("button", { name: "Settings" }));
   const backfill = await screen.findByRole<HTMLButtonElement>("button", {
     name: "Backfill missing (0)",
   });
@@ -710,7 +726,7 @@ it("waits for another client's indexing target and refreshes its missing count",
 
 it("blocks indexing across same-engine model changes and ignores a superseded settings response", async () => {
   const { routes, socket } = mountPanel();
-  click("Settings");
+  fireEvent.click(await screen.findByRole("button", { name: "Settings" }));
   const backfill = await screen.findByRole<HTMLButtonElement>("button", {
     name: /Backfill missing/,
   });
@@ -734,6 +750,7 @@ it("blocks indexing across same-engine model changes and ignores a superseded se
   expect(backfill.disabled).toBe(true);
   routes["GET settings"] = () => second.promise;
   second.resolve(switchModel("latest"));
+  click("Local model options");
   await screen.findByDisplayValue("latest");
   await act(async () => {
     first.resolve(old);
@@ -745,7 +762,7 @@ it("blocks indexing across same-engine model changes and ignores a superseded se
 
 it.each(["completed", "missing"])("clears a %s rebuild on reconnect", async (state) => {
   const { routes, setConnected } = mountPanel(undefined, [job]);
-  click(/Settings/);
+  fireEvent.click(await screen.findByRole("button", { name: "Settings" }));
   await screen.findByText("Rebuilding 0 / 2");
   setConnected(false);
   expect(screen.getByRole("button", { name: "Cancel" })).toBeTruthy();
@@ -767,7 +784,7 @@ it("keeps replacement rebuild progress and cancels it by ID after a late cancell
   routes["POST embedder/rebuild"] = () => ({ job });
   const replacement = { ...job, id: "job-2", startedAt: 2, updatedAt: 2, processed: 1 };
   routes["POST jobs/job-2/cancel"] = () => ({ job: { ...replacement, status: "cancelled" } });
-  click(/Settings/);
+  fireEvent.click(await screen.findByRole("button", { name: "Settings" }));
   await screen.findByText("Loaded in worker");
   click("Rebuild all embeddings (2)");
   await screen.findByText("Rebuilding 0 / 2");
@@ -805,7 +822,7 @@ it("keeps a completed rebuild finished when its running start response arrives l
   const running = { ...job, id: "job-2" };
   const start = Promise.withResolvers<{ job: MemoryJobSummary }>();
   routes["POST embedder/rebuild"] = () => start.promise;
-  click(/Settings/);
+  fireEvent.click(await screen.findByRole("button", { name: "Settings" }));
   const rebuild = await screen.findByRole<HTMLButtonElement>("button", {
     name: "Rebuild all embeddings (2)",
   });
@@ -1008,7 +1025,8 @@ it("keeps a filtered-out lineage peer readable and dismissible inline", async ()
 it("invalidates previews on payload and option changes, including a pending dry run", async () => {
   const { routes, writes } = mountPanel();
   routes["POST import/dry-run"] = () => preview;
-  click("Import");
+  fireEvent.click(await screen.findByRole("button", { name: "Import" }));
+  click("Paste or options");
   change("Paste payload", "Alpha");
   for (const edit of [
     () => change("Paste payload", "Delta"),
@@ -1055,7 +1073,8 @@ it("distinguishes updates, unchanged records and protected skips in the import p
       missingSourceSentAt: false,
     })),
   });
-  click("Import");
+  fireEvent.click(await screen.findByRole("button", { name: "Import" }));
+  click("Paste or options");
   change("Paste payload", "Alpha");
   click("Dry-run preview");
   await screen.findByText("New cards");
@@ -1081,14 +1100,18 @@ it("keeps remote indexing explicit and shows the target and library scope", asyn
   await screen.findByText(rule.title);
   click("Import");
   expect(screen.getByText(/Imports stay local.*Settings → Vector Index/)).toBeTruthy();
+  routes["POST import/dry-run"] = () => preview;
+  click("Paste or options");
   change("Paste payload", "Alpha");
+  click("Dry-run preview");
+  await screen.findByText("New cards");
   click("Import cards");
   await screen.findByText("Import Complete");
   expect(writes.mock.lastCall?.[2]).toEqual({
     content: "Alpha",
     options: { format: "auto", defaultTrack: "behavior" },
   });
-  click("Settings");
+  fireEvent.click(await screen.findByRole("button", { name: "Settings" }));
   expect(
     screen.getByText("Target: Remote endpoint (remote-e5 · https://example.com/v1)"),
   ).toBeTruthy();
@@ -1163,7 +1186,7 @@ it("clears an unsaved draft API key when a cross-client refresh switches remote 
     },
   };
   const { routes, writes, socket } = mountPanel(undefined, [], endpointA);
-  click("Settings");
+  fireEvent.click(await screen.findByRole("button", { name: "Settings" }));
   await screen.findByDisplayValue("https://endpoint-a.example/v1");
   change(/^API key/, "endpoint-a-secret");
   expect(screen.getByLabelText<HTMLInputElement>(/^API key/).value).toBe("endpoint-a-secret");
@@ -1183,7 +1206,7 @@ it("clears an unsaved draft API key when a cross-client refresh switches remote 
   );
   await screen.findByDisplayValue("https://endpoint-b.example/v1");
   expect(screen.getByLabelText<HTMLInputElement>(/^API key/).value).toBe("");
-  change("Character budget", "2600");
+  change("Fallback env variable", "OTHER_EMBED_KEY");
   click("Save settings");
   await screen.findByText("Settings saved.");
   expect(writes.mock.lastCall?.[2]).not.toHaveProperty("openaiCompatible.apiKey");
@@ -1191,8 +1214,8 @@ it("clears an unsaved draft API key when a cross-client refresh switches remote 
 
 it("refetches authoritative settings instead of letting a late save overwrite a newer live target", async () => {
   const { routes, socket } = mountPanel();
-  click("Settings");
-  await screen.findByDisplayValue("local-e5");
+  fireEvent.click(await screen.findByRole("button", { name: "Settings" }));
+  await screen.findByRole("button", { name: "Local E5" });
 
   const saveDeferred = Promise.withResolvers<{
     settings: MemorySettings;
@@ -1224,6 +1247,7 @@ it("refetches authoritative settings instead of letting a late save overwrite a 
     activeModelId: "local-stale",
   };
 
+  click("Local model options");
   change("Multilingual ONNX model", "local-stale");
   click("Save settings");
 

@@ -108,7 +108,10 @@ export function SessionTokenSection({
         </span>
         {conv ? (
           <>
-            <span>{formatTokenCount(conv.total)} total</span>
+            <span>
+              <Icon name="usage" />
+              {formatTokenCount(conv.total)} total
+            </span>
             {conv.cacheHitRate !== null && (
               <span className="mem-cache-summary">{cacheHitText.replace(".0%", "%")} cache</span>
             )}
@@ -120,7 +123,7 @@ export function SessionTokenSection({
         <Icon name="chevronDown" />
       </button>
       {error && <ErrorBanner message={error} actionLabel="Retry" onAction={onRetry} />}
-      {expanded && (
+      <div className="mem-fold-body" inert={!expanded} aria-hidden={!expanded}>
         <div className="mem-tokens-body">
           {agentOptions.length > 1 && (
             <SegmentedControl
@@ -150,7 +153,12 @@ export function SessionTokenSection({
                 Cleared {serverAgent.clearCount}×
               </span>
             )}
-            {serverAgent?.model && <span className="mem-model-label">{serverAgent.model}</span>}
+            {serverAgent?.model && (
+              <span className="mem-model-label">
+                <Icon name="bolt" />
+                {serverAgent.model}
+              </span>
+            )}
           </div>
 
           {conv ? (
@@ -198,7 +206,7 @@ export function SessionTokenSection({
             </div>
           )}
         </div>
-      )}
+      </div>
     </section>
   );
 }

@@ -257,13 +257,14 @@ function parseLatestIsoDayMs(asOfRange: string | null, asOf: string | null): num
 function computeFactRecencyBoost(
   card: Pick<MemoryCard, "track" | "asOf" | "asOfRange" | "updatedAt">,
   maxBoost: number,
+  halfLifeDays: number,
   nowMs: number,
 ): number {
   // Fact track only: enduring Behavior/Craft rules never decay by recency.
   if (card.track !== "fact" || maxBoost <= 0) return 0;
   const refMs = parseLatestIsoDayMs(card.asOfRange, card.asOf) ?? card.updatedAt;
   const ageDays = Math.max(0, (nowMs - refMs) / (24 * 60 * 60 * 1000));
-  return maxBoost * Math.exp(-ageDays / 365);
+  return maxBoost * 2 ** (-ageDays / halfLifeDays);
 }
 
 interface ViewCandidate {
@@ -700,7 +701,12 @@ export async function searchMemories(
     const card = cardsMap ? cardsMap.get(id) : store.getCard(id);
     const cand = mergedMap.get(id);
     if (!card || !cand || card.status !== (scope.archived ? "archived" : "active")) continue;
-    cand.recencyBoost = computeFactRecencyBoost(card, settings.factRecencyMaxBoost, nowMs);
+    cand.recencyBoost = computeFactRecencyBoost(
+      card,
+      settings.factRecencyMaxBoost,
+      settings.factRecencyHalfLifeDays,
+      nowMs,
+    );
     cand.relevance = Math.min(1.15, cand.baseScore + cand.recencyBoost);
     pool.push({ cand, card });
   }

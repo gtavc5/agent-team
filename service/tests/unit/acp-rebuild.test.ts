@@ -83,6 +83,7 @@ async function openSession(
   if (panel) {
     vi.stubEnv("YAAT_PANEL_PORT", String((await bridge.listen()).port));
     vi.stubEnv("YAAT_PANEL_TOKEN", token);
+    vi.stubEnv("YAAT_PANEL_OWNER", undefined);
     vi.stubEnv("YAAT_PI_SUBAGENTS_ROOT", undefined);
     vi.stubEnv("PI_SUBAGENT_CHILD", undefined);
   }

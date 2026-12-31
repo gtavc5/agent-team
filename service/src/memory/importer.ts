@@ -9,6 +9,7 @@ import type {
   ImportPreviewItem,
   ImportRequest,
   MemoryOrigin,
+  MemoryStatus,
   MemoryTrack,
 } from "../../../shared/memory";
 import { importedCardAction, type MemoryStore, type UpsertImportedCardInput } from "./store";
@@ -73,6 +74,27 @@ function inferCategory(rawCategory: string, id: string, track: MemoryTrack): str
   if (/^L2-UP-/i.test(id)) return "user_profile";
   if (/^L2-ENV-/i.test(id)) return "environment_infra";
   return track === "fact" ? "user_profile" : "preference_taste";
+}
+
+function extractLineageEdges(
+  raw: Record<string, unknown>,
+): Array<{ sourceId: string; relation: string }> {
+  const rawEdges = raw.lineage_edges ?? raw.lineageEdges;
+  if (!Array.isArray(rawEdges)) return [];
+  const out: Array<{ sourceId: string; relation: string }> = [];
+  for (const item of rawEdges) {
+    if (!isObj(item)) continue;
+    const sourceId = str(item.source_id) || str(item.sourceId);
+    if (!sourceId) continue;
+    const relation = str(item.relation) || "derived_from";
+    out.push({ sourceId, relation });
+  }
+  return out;
+}
+
+function parseImportStatus(raw: unknown): MemoryStatus | undefined {
+  if (raw === "active" || raw === "archived" || raw === "superseded") return raw;
+  return undefined;
 }
 
 function extractSourceIds(raw: Record<string, unknown>): string[] {
@@ -441,6 +463,18 @@ function parseImportPlan(store: MemoryStore, req: ImportRequest): ParsedImportPl
       r.always_on_core === true ||
       r.alwaysOnCore === true ||
       r.always_on_core === 1;
+    const status = parseImportStatus(r.status);
+    const supersededBy = optStr(r.superseded_by) ?? optStr(r.supersededBy);
+    const isProtected = r.protected === true || r.protected === 1 ? true : undefined;
+    const rawVersion = typeof r.version === "number" ? r.version : undefined;
+    const version =
+      rawVersion !== undefined && Number.isInteger(rawVersion) && rawVersion >= 1
+        ? rawVersion
+        : undefined;
+    const lineageEdges = extractLineageEdges(r);
+    const sourceIds = [
+      ...new Set([...extractSourceIds(r), ...lineageEdges.map((edge) => edge.sourceId)]),
+    ];
 
     const rawOrigin = str(r.origin);
     const origin: MemoryOrigin = alwaysOnCore
@@ -473,7 +507,11 @@ function parseImportPlan(store: MemoryStore, req: ImportRequest): ParsedImportPl
       content,
       scopeCondition,
       durability,
+      ...(status ? { status } : {}),
+      ...(supersededBy !== null ? { supersededBy } : {}),
       alwaysOnCore,
+      ...(isProtected ? { protected: true } : {}),
+      ...(version ? { version } : {}),
       origin,
       asOf,
       asOfRange,
@@ -482,7 +520,8 @@ function parseImportPlan(store: MemoryStore, req: ImportRequest): ParsedImportPl
       confidence,
       projectScope,
       projectGuess: optStr(r.project_guess),
-      sourceIds: extractSourceIds(r),
+      sourceIds,
+      ...(lineageEdges.length > 0 ? { lineageEdges } : {}),
     });
   }
 

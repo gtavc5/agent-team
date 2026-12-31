@@ -1,0 +1,30 @@
+.mem-archive-root {
+  font-family: var(--font-ui);
+  min-width: 0;
+  overflow-wrap: anywhere;
+  & .mem-sample-row {
+    display: grid;
+    gap: var(--space-1);
+  }
+  & .mem-pill {
+    white-space: normal;
+  }
+}
+.mem-tab-cards .mem-cards-toolbar {
+  flex-wrap: wrap;
+  min-width: 0;
+  & .mem-search-box {
+    flex: 1 1 9rem;
+  }
+  & .mem-archive-actions {
+    display: inline-flex;
+    flex-wrap: nowrap;
+    align-items: center;
+    gap: var(--space-1);
+    font-family: var(--font-ui);
+  }
+  & .mem-archive-toggle[aria-expanded="true"] {
+    background: var(--accent-soft);
+    color: var(--accent-text);
+  }
+}
