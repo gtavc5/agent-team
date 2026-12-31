@@ -8,6 +8,7 @@ import type {
   RetrievalSandboxResponse,
   RetrievalViewName,
 } from "../../../shared/memory";
+import type { MemoryUsageContext } from "./provider";
 import { cardIndexText, renderCardForPrompt } from "./render";
 import type { MemoryStore, VectorSlab } from "./store";
 
@@ -18,7 +19,11 @@ export interface QueryEmbedder {
   ): Promise<{ modelId: string; vector: Float32Array } | null>;
   embedTexts?(
     texts: readonly string[],
-    options?: { isQuery?: boolean; signal?: AbortSignal },
+    options?: {
+      isQuery?: boolean;
+      signal?: AbortSignal;
+      usageContext?: Partial<MemoryUsageContext>;
+    },
   ): Promise<{ modelId: string; vectors: Float32Array[] } | { error: string } | null>;
   getActiveModelId(): string | null;
 }
@@ -290,7 +295,7 @@ async function lookupVectors(
   embedder: QueryEmbedder,
   views: { name: RetrievalViewName; text: string }[],
   { modelId, dimensions }: VectorSlab,
-  { vectorMemo, vectorDeadline: deadline }: SearchScope,
+  { vectorMemo, vectorDeadline: deadline, usageContext }: SearchScope,
 ) {
   const memo: QueryVectorMemo = vectorMemo ?? new Map();
   const missing = views.filter(({ name, text }) => {
@@ -304,7 +309,7 @@ async function lookupVectors(
       ? Promise.resolve().then(() =>
           embedder.embedTexts!(
             missing.map((view) => view.text),
-            { isQuery: true },
+            { isQuery: true, ...(usageContext && { usageContext }) },
           ),
         )
       : undefined;
@@ -342,6 +347,7 @@ async function lookupVectors(
 interface SearchScope {
   vectorDeadline?: AbortSignal;
   vectorMemo?: QueryVectorMemo;
+  usageContext?: Partial<MemoryUsageContext>;
   onVectorTime?: (ms: number) => void;
   onVectorFallback?: (reason: "timeout" | "unavailable") => void;
   projectId?: string | null;

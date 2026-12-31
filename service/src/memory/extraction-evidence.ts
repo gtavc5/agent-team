@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { MemoryDraftError, requestMemoryDraft } from "./provider";
+import { MemoryDraftError, requestMemoryDraft, type MemoryUsageRecording } from "./provider";
 import type { MemoryCardCreate, MemoryTarget } from "../../../shared/memory";
 
 export type MemoryExtractionTarget = MemoryTarget & { apiKey: string | null; batch?: boolean };
@@ -218,19 +218,19 @@ export function extractMemoryOperations(
   evidence: readonly MemoryEvidence[],
   target: MemoryExtractionTarget,
   signal: AbortSignal,
-  options: { addOnly: true },
+  options: { addOnly: true; usage?: MemoryUsageRecording },
 ): Promise<MemoryAddition[]>;
 export function extractMemoryOperations(
   evidence: readonly MemoryEvidence[],
   target: MemoryExtractionTarget,
   signal: AbortSignal,
-  options?: { addOnly?: boolean },
+  options?: { addOnly?: boolean; usage?: MemoryUsageRecording },
 ): Promise<MemoryExtractionOperation[]>;
 export async function extractMemoryOperations(
   evidence: readonly MemoryEvidence[],
   target: MemoryExtractionTarget,
   signal: AbortSignal,
-  { addOnly = false }: { addOnly?: boolean } = {},
+  { addOnly = false, usage }: { addOnly?: boolean; usage?: MemoryUsageRecording } = {},
 ): Promise<MemoryExtractionOperation[]> {
   const latest = evidence.at(-1);
   const maxChars = addOnly ? 12_000 : 8000;
@@ -269,6 +269,7 @@ export async function extractMemoryOperations(
             : undefined,
     })),
     signal,
+    usage,
   );
   const validated = result.safeParse(raw);
   if (!validated.success)
@@ -300,6 +301,7 @@ export async function requestExtractionJson(
   instructions: string,
   evidence: unknown,
   signal: AbortSignal,
+  usage?: MemoryUsageRecording,
 ): Promise<unknown> {
   if (target.mode !== "openai-compatible" || !target.baseUrl || !target.model)
     throw new MemoryDraftError("Extraction endpoint or model is missing.", true);
@@ -311,7 +313,7 @@ export async function requestExtractionJson(
       { role: "user", content: JSON.stringify(evidence) },
     ],
     signal,
-    { interactive: !target.batch },
+    { interactive: !target.batch, usage },
   );
 }
 

@@ -31,7 +31,7 @@ import { RunGate } from "../storage/run-gate";
 import { TelemetryStore } from "../storage/telemetry";
 import { providerCapabilities } from "../session/acp/capabilities";
 import { MemoryService } from "../memory/service";
-import { recordUsage } from "../usage/ledger";
+import { createMemoryUsageSink, recordUsage } from "../usage/ledger";
 import { HistoryResidency } from "../workspace/history-residency";
 import { mirrorScheduleRow } from "../workspace/schedule-handoff";
 import { ScheduleStore } from "../workspace/schedule-store";
@@ -163,6 +163,7 @@ export class Server {
         onTurnSettled: (workspaceId, agentId, summary, owner) =>
           this.registry.any(workspaceId)?.recordMemory(agentId, summary, owner),
         onEvent: (event) => this.wsHub.broadcastUI({ type: "memory_event", event }),
+        usageSink: createMemoryUsageSink(baseDir),
       });
     applyRuntimeEnvironment(this.config.server.proxy);
     process.env.YAAT_ACP_PERMISSIONS = this.config.pi.acp?.permissions ?? "yolo";

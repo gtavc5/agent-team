@@ -24,7 +24,12 @@ import {
   resolveChannelBDistillerApiKey,
   type StoredMemorySettings,
 } from "./settings";
-import { memoryJobTarget, MemoryDraftError } from "./provider";
+import {
+  memoryJobTarget,
+  MemoryDraftError,
+  type MemoryUsageRecording,
+  type MemoryUsageSink,
+} from "./provider";
 import {
   cleanMemoryText,
   extractMemoryOperations,
@@ -740,7 +745,11 @@ export class OfflineChannelBDistiller implements ChannelBDistiller {
 }
 class OpenAICompatibleChannelBDistiller implements ChannelBDistiller {
   readonly target: MemoryExtractionTarget;
-  constructor(destination: MemoryTarget, settings: StoredMemorySettings) {
+  constructor(
+    destination: MemoryTarget,
+    settings: StoredMemorySettings,
+    private readonly usage?: MemoryUsageRecording,
+  ) {
     this.target = { ...destination, apiKey: resolveChannelBDistillerApiKey(settings), batch: true };
   }
   async distill(chunk: Chunk, signal: AbortSignal): Promise<Card[]> {
@@ -748,7 +757,7 @@ class OpenAICompatibleChannelBDistiller implements ChannelBDistiller {
       distillationEvidence(chunk),
       this.target,
       signal,
-      { addOnly: true },
+      { addOnly: true, usage: this.usage },
     );
     return operations.map(({ card }) => card);
   }
@@ -779,6 +788,7 @@ export class ChannelBManager {
       distiller?: ChannelBDistiller;
       search?: MemoryCandidateSearch;
       chunkDelayMs?: number;
+      usageSink?: MemoryUsageSink;
     },
   ) {}
 
@@ -979,7 +989,14 @@ export class ChannelBManager {
         this.options.distiller ??
         (work.target.mode === "offline"
           ? new OfflineChannelBDistiller()
-          : new OpenAICompatibleChannelBDistiller(work.target, settings)),
+          : new OpenAICompatibleChannelBDistiller(
+              work.target,
+              settings,
+              this.options.usageSink && {
+                sink: this.options.usageSink,
+                context: { role: "channel_b", scope: job.id, turnId: job.id },
+              },
+            )),
       index: 0,
       abort: new AbortController(),
       done: Promise.resolve(),
@@ -1100,6 +1117,10 @@ export class ChannelBManager {
                   target: active.distiller.target,
                   search: this.options.search,
                   signal,
+                  usage: this.options.usageSink && {
+                    sink: this.options.usageSink,
+                    context: { role: "resolution", scope: id, turnId: id },
+                  },
                 },
               ),
             );

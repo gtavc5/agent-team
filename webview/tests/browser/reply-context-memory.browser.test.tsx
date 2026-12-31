@@ -75,7 +75,7 @@ it.each([
       "updated",
       "Old plan",
       "revoked",
-      "Carried: 2 cards",
+      "Carried: 1 card",
       "Text search only — semantic search timed out (1800 ms).",
     ]) {
       await expect.element(popover.getByText(label, { exact: true })).toBeVisible();

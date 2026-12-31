@@ -1,4 +1,5 @@
 import { appendFileSync } from "node:fs";
+import * as http from "node:http";
 import { MemoryStore } from "../../src/memory/store";
 import { commitImport } from "../../src/memory/importer";
 import { join } from "node:path";
@@ -6,6 +7,7 @@ import { expect, it, vi } from "vitest";
 import { LocalHost } from "../../src/session/host";
 import { FakeSession } from "../unit/fakes";
 import { historyMessage } from "../unit/helpers/history";
+import { closeLoopback, listenOnLoopback } from "../unit/helpers/http-test-scenarios";
 import { pilotBrowser, sandboxAgent } from "./pilot-browser";
 
 it("recalls the authored note without learning the highlighted reply", async () => {
@@ -348,4 +350,249 @@ it("shows acknowledged version changes and session blocks on an owned Codex thre
         .waitFor();
     },
   );
+});
+
+it("completes cold-start Channel B, auto-index, Sleep apply, reply Memory popover, and Usage Memory tab", async () => {
+  const provider = http.createServer((req, res) => {
+    let raw = "";
+    req.setEncoding("utf8");
+    req.on("data", (chunk) => {
+      raw += chunk;
+    });
+    req.on("end", () => {
+      const body = JSON.parse(raw) as {
+        input?: string[];
+        messages?: Array<{ role: string; content: string }>;
+      };
+      if (req.url === "/v1/embeddings") {
+        const inputs = body.input ?? [];
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            object: "list",
+            model: "text-embedding-3-large",
+            data: inputs.map((_, index) => ({
+              object: "embedding",
+              index,
+              embedding: [0.99, 0.14, 0, 0],
+            })),
+            usage: { prompt_tokens: inputs.length * 10, total_tokens: inputs.length * 10 },
+          }),
+        );
+        return;
+      }
+      if (req.url === "/v1/chat/completions") {
+        const system = body.messages?.[0]?.content ?? "";
+        const user = body.messages?.[1]?.content ?? "";
+        const parsed = (() => {
+          try {
+            return JSON.parse(user) as unknown;
+          } catch {
+            return null;
+          }
+        })();
+        const latestText = Array.isArray(parsed)
+          ? String((parsed.at(-1) as { text?: string } | undefined)?.text ?? "")
+          : user;
+        const content = system.includes("Review a cluster of related Behavior memories")
+          ? {
+              keep: [],
+              redundancies: [],
+              syntheses: [
+                {
+                  sources: ["1", "2"],
+                  title: "Release preview checklist",
+                  content: [
+                    "Trigger: Before shipping a release",
+                    "Bad B: Skipping isolated browser preview checks",
+                    "Good A: Always verify changes in an isolated preview first",
+                    "Why: Catches regressions before live deploy",
+                    "Boundary: Release workflow",
+                  ].join("\n"),
+                },
+              ],
+            }
+          : system.includes("Compare the proposed memory")
+            ? { decision: "unrelated" }
+            : {
+                operations: [
+                  {
+                    operation: "add",
+                    card: {
+                      track: "behavior",
+                      category: "preference_taste",
+                      title: latestText.includes("First rule")
+                        ? "Preview before deploy"
+                        : "Verify preview first",
+                      content: latestText.includes("First rule")
+                        ? "Always run an isolated browser preview before deploy."
+                        : "Check isolated preview output before shipping releases.",
+                      scopeCondition: "Release workflow",
+                      durability: "stable",
+                      asOf: null,
+                    },
+                  },
+                ],
+              };
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            id: "chatcmpl-journey",
+            model: "deepseek-chat",
+            choices: [
+              { index: 0, message: { role: "assistant", content: JSON.stringify(content) } },
+            ],
+            usage: {
+              prompt_tokens: 120,
+              completion_tokens: 40,
+              total_tokens: 160,
+              prompt_cache_hit_tokens: 40,
+              prompt_cache_miss_tokens: 80,
+            },
+          }),
+        );
+        return;
+      }
+      res.writeHead(404).end();
+    });
+  });
+  const providerPort = await listenOnLoopback(provider);
+  const baseUrl = `http://127.0.0.1:${providerPort}/v1`;
+  try {
+    await pilotBrowser(
+      (root) => {
+        appendFileSync(join(root, "config.toml"), "\n[memory]\nenabled = true\n");
+        vi.spyOn(LocalHost.prototype, "restoreSession").mockImplementation(
+          (_id, state) => new FakeSession(state.config),
+        );
+        const cwd = join(root, "workspace");
+        return [
+          {
+            id: "cold",
+            name: "Cold Start",
+            project: "repo",
+            hostId: "local",
+            cwd,
+            createdAt: 1,
+            agents: [sandboxAgent(root, cwd)],
+            messages: [],
+          },
+        ];
+      },
+      async (page, server) => {
+        const ws = server["registry"].root("cold")!;
+        const memory = server["memory"]!;
+        const session = ws.agents.get("pilot-agent")!.session as FakeSession;
+
+        // 1. Configure remote shared provider with plaintext API key, Channel B, Sleep, and Embedder.
+        await memory.updateSettings({
+          shared: { baseUrl, apiKey: "sk-journey-plain" },
+          embedderMode: "openai-compatible",
+          openaiCompatible: { model: "text-embedding-3-large", dimensions: 4 },
+          sleep: { synthesizer: { mode: "openai-compatible", model: "deepseek-chat" } },
+          channelB: { distiller: { mode: "openai-compatible", model: "deepseek-chat" } },
+        });
+
+        await page.getByRole("button", { name: "Memory", exact: true }).last().click();
+        const library = page.getByRole("region", { name: "Global Memory Library" });
+        await library.getByRole("button", { name: "Settings" }).click();
+        const shared = library.getByRole("group", { name: "Shared connection", exact: true });
+        expect(await shared.getByLabel("API key").inputValue()).toBe("sk-journey-plain");
+
+        // 2. Run Channel B and confirm automatic remote indexing covers created cards.
+        const chbJob = memory.channelB.startRun({
+          sourceType: "markdown",
+          fileName: "cold.md",
+          content: [
+            "User: First rule — always run an isolated browser preview before deploy.",
+            "User: Second rule — check isolated preview output before shipping releases.",
+          ].join("\n\n"),
+        });
+        await memory.channelB.waitForJob(chbJob.id);
+        await vi.waitFor(() => expect(memory.getStats().embeddedForActiveModel).toBe(2));
+
+        // 3. Sleep local preview -> Generate paid draft -> Apply reviewed plan -> auto-indexed.
+        await library.getByRole("button", { name: "Sandbox" }).click();
+        await library.getByText(/Vectors 2\/2/).waitFor();
+        await library.getByRole("button", { name: "Local preview" }).click();
+        await library.getByRole("button", { name: "Generate paid draft" }).click();
+        const confirm = page.getByRole("dialog", { name: "Generate a paid draft?" });
+        await confirm.getByRole("button", { name: "Generate draft" }).click();
+        const applyBtn = library.getByRole("button", { name: "Apply reviewed plan" });
+        await applyBtn.waitFor();
+        await applyBtn.click();
+        await vi.waitFor(() => {
+          const stats = memory.getStats();
+          expect(stats.activeCards).toBe(1);
+          expect(stats.embeddedForActiveModel).toBe(1);
+        });
+        await library.getByText(/Vectors 1\/1/).waitFor();
+
+        // 4. Live turn with batched remote recall -> unified Context+Memory chip -> popover -> reload parity.
+        await page.getByRole("button", { name: "Close Memory" }).click();
+        session.isRunning = false;
+        const composer = page.locator("textarea.chat-input");
+        await composer.fill("Should we run an isolated preview before shipping?");
+        await composer.press("Enter");
+        await vi.waitFor(() => expect(session.sent.at(-1)).toContain("isolated preview"));
+        const plan = await session.panelTools!.memory!(
+          { kind: "plan", compacted: false, availableTokens: 4000 },
+          "pilot-agent",
+        );
+        expect(plan?.tail).toContain("Release preview checklist");
+        session.emit("event", {
+          kind: "text_delta",
+          content: "Yes, run the isolated preview first.",
+        });
+        await session.panelTools!.memory!(
+          {
+            kind: "metrics",
+            traceId: plan!.traceId,
+            injected: true,
+            requestBytes: null,
+            stablePrefixBytes: null,
+            cacheRead: null,
+            uncachedInput: null,
+          },
+          "pilot-agent",
+        );
+        session.emit("event", {
+          kind: "result",
+          content: "",
+          context: { tokens: 12_000, window: 200_000 },
+        });
+
+        const chip = page.locator("button.ctx-chip").last();
+        await chip.waitFor();
+        expect(await chip.innerText()).toContain("1");
+        await chip.click();
+        const popover = page.getByRole("dialog", { name: "Reply context and memory" });
+        await popover.getByText("Release preview checklist").waitFor();
+        await popover.getByRole("button", { name: "Open Memory" }).click();
+        await page.getByRole("region", { name: "Session memory" }).waitFor();
+
+        // Reload and verify persisted Message.memory chip survives history.db -> wireMessage.
+        await page.reload();
+        const reloadedChip = page.locator("button.ctx-chip").last();
+        await reloadedChip.waitFor();
+        expect(await reloadedChip.innerText()).toContain("1");
+
+        // 5. Usage Dashboard -> Memory tab shows recorded provider roles while Chat tab stays empty.
+        await page.getByRole("button", { name: "Usage", exact: true }).click();
+        const usageDialog = page.getByRole("dialog", { name: "Usage", exact: true });
+        await usageDialog.waitFor();
+        await usageDialog
+          .getByRole("group", { name: "Usage view" })
+          .getByRole("button", { name: "Memory" })
+          .click();
+        const rows = usageDialog.getByLabel("Memory usage by role and model");
+        await rows.getByText("Channel B").waitFor();
+        await rows.getByText("Sleep").waitFor();
+        await rows.getByText("Embed index").waitFor();
+        await rows.getByText("Embed query").waitFor();
+      },
+    );
+  } finally {
+    await closeLoopback(provider);
+  }
 });

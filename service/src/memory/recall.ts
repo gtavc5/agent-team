@@ -14,6 +14,7 @@ import type { MessageMemoryEntry, MessageMemorySummary } from "../../../shared/w
 import type { PanelToolset, MemoryPlan } from "../session/panel-tools";
 import { replayTextTokens } from "../session/pi-token-estimate";
 import { resolveMemoryCandidate, type MemoryCandidateSearch } from "./candidate-resolution";
+import type { MemoryUsageSink } from "./provider";
 import { cleanMemoryText, type MemoryExtractionTarget } from "./extraction-evidence";
 import { renderCardForPrompt, versionedMemory, revokeMemory } from "./render";
 import {
@@ -55,6 +56,7 @@ export interface RecallOptions {
     summary: MessageMemorySummary,
     owner?: TurnInput,
   ) => void;
+  usageSink?: MemoryUsageSink;
 }
 
 interface History {
@@ -398,6 +400,8 @@ export class SessionRecall {
         )
           history.query = { id: query?.id, projectId, vectors: new Map() };
         const plan = await this.plan(
+          workspaceId,
+          agentId,
           coreOnly ? Infinity : request.availableTokens,
           recentTurns,
           turn,
@@ -438,7 +442,15 @@ export class SessionRecall {
                   sessionBlockedIds: state.memoryBlockedIds,
                   includeCore: true,
                 },
-                { projectId: projectId ?? null, archived },
+                {
+                  projectId: projectId ?? null,
+                  archived,
+                  usageContext: {
+                    role: "embed_query",
+                    scope: `${workspaceId}:${agentId}`,
+                    workspaceId,
+                  },
+                },
               );
               for (const { card, renderedText } of hits) {
                 if (!hasReceipts(card.id + "\n" + renderedText))
@@ -503,6 +515,14 @@ export class SessionRecall {
                 blockedIds: state.memoryBlockedIds,
                 preserveInactive: false,
                 explicitSave: true,
+                usage: this.options.usageSink && {
+                  sink: this.options.usageSink,
+                  context: {
+                    role: "resolution",
+                    scope: `${workspaceId}:${agentId}`,
+                    workspaceId,
+                  },
+                },
               },
             );
             if (current() !== state) throw new Error("Session memory is unavailable");
@@ -545,6 +565,8 @@ export class SessionRecall {
   }
 
   private async plan(
+    workspaceId: string,
+    agentId: string,
     availableTokens: number,
     recentTurns: string[],
     turn: MemoryTraceTurn,
@@ -577,6 +599,12 @@ export class SessionRecall {
             {
               projectId: projectId ?? null,
               skipped,
+              usageContext: {
+                role: "embed_query",
+                scope: `${workspaceId}:${agentId}`,
+                workspaceId,
+                turnId: turn.id,
+              },
               // Share one budget across query views. Leave room inside Pi's 2500 ms
               // panel request for lexical ranking, Core and the bridge round trip.
               vectorDeadline: AbortSignal.timeout(

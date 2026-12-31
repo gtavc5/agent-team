@@ -15,7 +15,13 @@ import type {
   SleepStage,
   SleepStatusResponse,
 } from "../../../shared/memory";
-import { memoryJobTarget, requestMemoryDraft, MemoryDraftError } from "./provider";
+import {
+  memoryJobTarget,
+  requestMemoryDraft,
+  MemoryDraftError,
+  type MemoryUsageRecording,
+  type MemoryUsageSink,
+} from "./provider";
 import { projectCore } from "./recall";
 import { cardIndexText, renderCardForPrompt } from "./render";
 import {
@@ -228,7 +234,10 @@ export class OfflineSleepSynthesizer implements SleepSynthesizer {
 export class OpenAiCompatibleSleepSynthesizer implements SleepSynthesizer {
   private readonly target: MemoryTarget;
   private readonly key: string | null;
-  constructor(settings: StoredMemorySettings) {
+  constructor(
+    settings: StoredMemorySettings,
+    private readonly usage?: MemoryUsageRecording,
+  ) {
     this.target = memoryJobTarget(settings.sleep.synthesizer);
     this.key = resolveSleepSynthesizerApiKey(settings);
   }
@@ -260,6 +269,7 @@ export class OpenAiCompatibleSleepSynthesizer implements SleepSynthesizer {
         },
       ],
       signal,
+      { usage: this.usage },
     );
   }
 }
@@ -820,6 +830,7 @@ interface SleepOptions {
   getRetrieval?: () => MemoryRetrievalSettings;
   onEvent?: (event: MemoryWsEvent) => void;
   synthesizer?: SleepSynthesizer;
+  usageSink?: MemoryUsageSink;
 }
 function decisionKey(cards: MemoryCard[]) {
   return JSON.stringify(
@@ -1452,16 +1463,22 @@ export class SleepManager {
     const target = memoryJobTarget(stored.sleep.synthesizer, req.expectedTarget);
     const settings = this.planSettings(stored);
     const plan = req.planId ? this.reviewedPlan(req.planId, target, settings) : undefined;
-    const synthesizer =
-      this.options.synthesizer ??
-      (target.mode === "openai-compatible"
-        ? new OpenAiCompatibleSleepSynthesizer(stored)
-        : new OfflineSleepSynthesizer());
     const job = this.store.createJob("sleep", 0, {
       stage: plan ? "committing" : "scanning",
       target,
       reviewOnly: req.reviewOnly === true,
     });
+    const synthesizer =
+      this.options.synthesizer ??
+      (target.mode === "openai-compatible"
+        ? new OpenAiCompatibleSleepSynthesizer(
+            stored,
+            this.options.usageSink && {
+              sink: this.options.usageSink,
+              context: { role: "sleep", scope: job.id, turnId: job.id },
+            },
+          )
+        : new OfflineSleepSynthesizer());
     const controller = new AbortController();
     const request = { ...req };
     const signal = runtime.signal

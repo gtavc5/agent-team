@@ -13,7 +13,7 @@ import {
   type MemoryExtractionOperation,
   type MemoryExtractionTarget,
 } from "./extraction-evidence";
-import { MemoryDraftError } from "./provider";
+import { MemoryDraftError, type MemoryUsageRecording } from "./provider";
 import { blockedMemoryIds, searchMemories, type QueryEmbedder } from "./retrieval";
 import type { MemoryStore } from "./store";
 
@@ -106,6 +106,7 @@ export async function resolveMemoryCandidate(
     blockedIds?: string[];
     preserveInactive?: boolean;
     explicitSave?: boolean;
+    usage?: MemoryUsageRecording;
   } = {},
 ): Promise<MemoryResolution> {
   const signal = options.signal ?? new AbortController().signal;
@@ -221,6 +222,7 @@ export async function resolveMemoryCandidate(
         })),
       },
       signal,
+      options.usage,
     );
   } catch (error) {
     signal.throwIfAborted();

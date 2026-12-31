@@ -11,7 +11,7 @@ import {
   type MemoryEvidence,
   type MemoryExtractionTarget,
 } from "./extraction-evidence";
-import { MemoryDraftError } from "./provider";
+import { MemoryDraftError, type MemoryUsageSink } from "./provider";
 import type { MemoryStore } from "./store";
 
 export class MemoryExtractor {
@@ -26,6 +26,7 @@ export class MemoryExtractor {
     private readonly changed: () => void,
     private readonly target: () => MemoryExtractionTarget,
     private readonly search?: MemoryCandidateSearch,
+    private readonly usageSink?: MemoryUsageSink,
   ) {}
 
   // Preserve delivery order per session even when model calls take different
@@ -76,7 +77,17 @@ export class MemoryExtractor {
         const operations = explicit
           ? [explicit]
           : remote
-            ? await extractMemoryOperations(evidence, target!, signal)
+            ? await extractMemoryOperations(evidence, target!, signal, {
+                usage: this.usageSink && {
+                  sink: this.usageSink,
+                  context: {
+                    role: "extract",
+                    scope: source.workspaceId,
+                    workspaceId: source.workspaceId,
+                    turnId: source.messageId,
+                  },
+                },
+              })
             : [];
         const resolved = [];
         for (const op of operations) {
@@ -87,6 +98,15 @@ export class MemoryExtractor {
               target,
               signal,
               explicitSave: !!explicit,
+              usage: this.usageSink && {
+                sink: this.usageSink,
+                context: {
+                  role: "resolution",
+                  scope: source.workspaceId,
+                  workspaceId: source.workspaceId,
+                  turnId: source.messageId,
+                },
+              },
             }),
           );
         }

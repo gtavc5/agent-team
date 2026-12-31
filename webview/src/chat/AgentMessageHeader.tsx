@@ -66,8 +66,8 @@ function ReplyContextPopover({
   const panel = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const sync = useManagedPopover(panel, trigger, { restoreFocusOnEscape: true });
-  const newlyInjected = memory?.entries.filter((entry) => entry.action === "injected").length ?? 0;
-  const carried = Math.max(0, (memory?.active ?? 0) - newlyInjected);
+  const activeThisTurn = memory?.entries.filter((entry) => entry.action !== "revoked").length ?? 0;
+  const carried = Math.max(0, (memory?.active ?? 0) - activeThisTurn);
   return (
     <>
       <button

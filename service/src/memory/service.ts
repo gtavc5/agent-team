@@ -100,11 +100,13 @@ export class MemoryService {
       },
     };
     const extractTarget = () => resolveExtractTarget(baseDir);
+    const usageSink = options?.usageSink;
     this.extractor = new MemoryExtractor(
       this.store,
       () => this.emit({ kind: "cards_changed", reason: "extract" }),
       extractTarget,
       search,
+      usageSink,
     );
     this.capture = this.extractor.capture;
     this.embedder = new MemoryEmbedder(baseDir, {
@@ -114,20 +116,23 @@ export class MemoryService {
         options?.onStatusChange?.(status);
         this.emit({ kind: "embedder_status", status });
       },
+      usageSink,
     });
-    this.recall = new SessionRecall(this, options ?? {}, extractTarget, search);
+    this.recall = new SessionRecall(this, { ...(options ?? {}), usageSink }, extractTarget, search);
     this.sleep = new SleepManager(this.store, {
       baseDir,
       getActiveModelId: () => this.embedder.getActiveModelId(),
       getRetrieval: () => this.retrieval,
       onEvent: (event) => this.emit(event),
       synthesizer: options?.sleepSynthesizer,
+      usageSink,
     });
     this.channelB = new ChannelBManager(this.store, {
       baseDir,
       onEvent: (event) => this.emit(event),
       distiller: options?.channelBDistiller,
       search,
+      usageSink,
     });
   }
 
@@ -274,7 +279,9 @@ export class MemoryService {
   }
 
   async searchSandbox(req: RetrievalSandboxRequest): Promise<RetrievalSandboxResponse> {
-    return searchMemories(this.store, this.embedder, this.retrieval, req);
+    return searchMemories(this.store, this.embedder, this.retrieval, req, {
+      usageContext: { role: "embed_query", scope: "sandbox" },
+    });
   }
 
   async downloadLocalModel(): Promise<EmbedderRuntimeStatus> {
@@ -461,6 +468,7 @@ export class MemoryService {
         {
           isQuery: false,
           signal: abort.signal,
+          usageContext: { role: "embed_index", scope: job.id, turnId: job.id },
         },
       );
       if (finalized) return;
