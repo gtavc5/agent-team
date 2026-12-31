@@ -1,0 +1,15 @@
+{"type":"compaction_start","reason":"threshold"}
+{"type":"extension_ui_request","id":"f283d3e5-6fa9-402e-b35a-0d277748065c","method":"notify","message":"Antigravity compaction failed: The retained conversation and continuation cannot fit in the ACP replay budget.","notifyType":"error"}
+{"type":"compaction_end","reason":"threshold","aborted":true,"willRetry":false}
+{"type":"compaction_start","reason":"threshold"}
+{"type":"extension_ui_request","id":"9022ace9-1a07-4b94-a9e1-c8341a0f8823","method":"notify","message":"Antigravity compaction failed: The retained conversation and continuation cannot fit in the ACP replay budget.","notifyType":"error"}
+{"type":"compaction_end","reason":"threshold","aborted":true,"willRetry":false}
+{"type":"compaction_start","reason":"threshold"}
+{"type":"extension_ui_request","id":"63e6632d-0b22-4c39-aa1c-dc84fe84a21f","method":"notify","message":"Antigravity compaction failed: The retained conversation and continuation cannot fit in the ACP replay budget.","notifyType":"error"}
+{"type":"compaction_end","reason":"threshold","aborted":true,"willRetry":false}
+{"type":"compaction_start","reason":"overflow"}
+{"type":"extension_ui_request","id":"d60feacc-a4e9-421b-ba07-68fc5c5090b5","method":"notify","message":"Antigravity compaction failed: The retained conversation and continuation cannot fit in the ACP replay budget.","notifyType":"error"}
+{"type":"compaction_end","reason":"overflow","aborted":true,"willRetry":false}
+{"type":"compaction_start","reason":"manual"}
+{"type":"extension_ui_request","id":"2ca5a3b0-9d60-4481-b65b-a1a2016f0cf6","method":"notify","message":"Antigravity compaction failed: The retained conversation and continuation cannot fit in the ACP replay budget.","notifyType":"error"}
+{"type":"compaction_end","reason":"manual","aborted":true,"willRetry":false}

@@ -11,6 +11,9 @@ export const login = "Run agy login as the YAAT service user or set GEMINI_API_K
 export const ACP_MCP_TIMEOUT_SECONDS = 1800;
 export const PERMISSION_TOOL_NAME = "antigravity_acp_permission";
 export const PERMISSION_RESULT_KIND = "pi-antigravity-acp-permission-v1";
+export const ACP_COMPACTION_FAILURE = "Antigravity compaction failed: ";
+export const ACP_REPLAY_BUDGET_FAILURE =
+  "The retained conversation and continuation cannot fit in the ACP replay budget.";
 export const ERROR_DIAGNOSTIC_TYPE = "antigravity-acp:error";
 export const DEFAULT_MAX_BINDINGS = 4;
 export const DEFAULT_BINDING_IDLE_MS = 5 * 60_000;

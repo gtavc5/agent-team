@@ -12,6 +12,7 @@ import {
   AcpProcessStillRunningError,
   type AcpProcessTarget,
 } from "../../src/session/acp/process-exit";
+import type { StreamEvent } from "../../src/session/types";
 import type { SessionEventMeta } from "../../src/session/handle";
 import { PiRpcClient } from "../../src/session/pi-rpc";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
@@ -835,4 +836,59 @@ it.each([404, 504])("preserves the primary ACP HTTP %s after cumulative tool usa
       usage: { ...recorded.usage, input: 47079, output: 11606, totalTokens: 58685 },
     }),
   ).toEqual({ error: `Antigravity ACP request failed (HTTP ${code}).`, refusalText: refusal });
+});
+
+it("persists one threshold budget failure across tool steps and reports overflow and manual attempts", async () => {
+  const base = files.tempDir();
+  fs.writeFileSync(path.join(base, "config.toml"), "");
+  const h = piHarness(files);
+  vi.spyOn(LocalHost.prototype, "restoreSession").mockReturnValue(h.session);
+  vi.spyOn(LocalHost.prototype, "discoverPiModels").mockResolvedValue([]);
+  const state = makeWorkspace().ws.getState();
+  saveWorkspace(base, state);
+  saveIndex(base, [state.id]);
+  closeHistory(base);
+  await using live = await startSeededServer(base);
+  const ws = live.server["registry"].root(state.id)!;
+  const load = { type: "load_messages", workspaceId: ws.id } as const;
+  live.send(load);
+  await live.next("workspace_messages");
+  await ws.sendMessage("A");
+  h.emit(piFrame("agent_start"));
+  h.emit(capturedUserEnd("A"));
+  const frames = fs
+    .readFileSync(path.join(__dirname, "fixtures/pi-compact-budget.jsonl"), "utf8")
+    .trim()
+    .split("\n");
+  for (const frame of frames) h.emit(JSON.parse(frame) as object);
+  h.emit(piFrame("agent_settled"));
+  await live.next("message_done");
+  const fresh = await connectClient(live.port);
+  fresh.send(load);
+  const rows = (await fresh.next("workspace_messages")).messages as Message[];
+  const banners = rows.flatMap((m) => m.events ?? []).filter((e) => e.kind === "compact");
+  const failed = banners.filter((e) => e.phase === "failed");
+  expect(failed).toHaveLength(3);
+  for (const [i, reason] of ["threshold", "overflow", "manual"].entries()) {
+    expect(failed[i].content).toContain(reason);
+    expect(failed[i].content).toContain("ACP replay budget");
+  }
+  expect(banners.filter((e) => e.phase === "started")).toHaveLength(3);
+  expect(
+    live
+      .all("stream_event")
+      .map((f) => f.event as StreamEvent)
+      .filter((e) => e.kind === "compact")
+      .map(summarizeEvent),
+    "live",
+  ).toEqual(banners);
+  live.server["residency"].flush(ws.id);
+  expect(
+    historyOf(base)
+      .load(ws.id)
+      .flatMap((m) => m.events ?? [])
+      .filter((e) => e.kind === "compact")
+      .map(summarizeEvent),
+    "disk",
+  ).toEqual(banners);
 });

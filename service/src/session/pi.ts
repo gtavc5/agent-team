@@ -15,7 +15,12 @@ import { expandHome } from "../storage/host-paths";
 import * as storage from "../storage/layout";
 import { lifecycleWriter, type LifecycleRecord } from "./lifecycle";
 import { attachments, dispatchAttempt, persistedInput, verifySessionHeader } from "./pi-storage";
-import { compactionEntries, completedCompaction } from "./pi-compaction";
+import {
+  compactionEntries,
+  completedCompaction,
+  compactionFailure,
+  replayBudgetFailure,
+} from "./pi-compaction";
 import { futureReset, isRateLimitError } from "../quota/reset";
 import { applyNonInteractiveGitEnv } from "./git-env";
 import { applyBrowserBridgeEnv } from "./browser-env";
@@ -134,12 +139,11 @@ class Turn {
   modelStep = "";
   wakeAnnounced = false;
   nextTrigger = "";
-  compactionFloor?: number;
-  compactionStartedAt?: number;
+  compacting?: { startedAt: number; floor?: number; failure?: string; deferred?: host.StreamEvent };
+  thresholdBlocked = false;
   firstDelta = false;
   // Pi exposes agent-loop boundaries, but no native turn ID in its RPC frames.
   steerCycleId?: string;
-  compacting = false;
   provider?: string;
   steer?: PendingSteer;
 
@@ -240,7 +244,20 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
         sendResponse: (payload) => {
           void this.engine?.rpc.sendExtensionUIResponse(payload).catch(() => undefined);
         },
-        onExtensionUi: (event) => this.emit("extension_ui", event),
+        onExtensionUi: (event) => {
+          const active = this.turn?.compacting;
+          const change = event.change;
+          if (
+            active &&
+            change.kind === "notify" &&
+            change.level === "error" &&
+            compactionFailure(change.message)
+          ) {
+            active.failure = change.message;
+            if (active.deferred && change.message === replayBudgetFailure) return;
+          }
+          this.emit("extension_ui", event);
+        },
         onDialogRequest: (request) => {
           this.refreshIdleState();
           this.emit("ui_dialog_request", request);
@@ -1499,16 +1516,19 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
         this.emit("user_message_accepted", { inputId: turn.envelope!.inputId });
       }
       if (!turn) this.set({ phase: "compacting", engine, turn: (turn = new Turn()) });
-      turn.compactionStartedAt = startedAt;
-      turn.compacting = true;
+      turn.compacting = { startedAt };
       this.emit("compaction_changed");
       this.syncSteerTurn();
-      if (this.log) turn.compactionFloor = history()?.length;
-      this.event({
+      if (this.log) turn.compacting.floor = history()?.length;
+      const start: host.StreamEvent = {
         kind: "compact",
         phase: "started",
         content: `Compacting context (${String(reason)})`,
-      });
+      };
+      // Pi starts before the hook can test the new suffix. Keep controls live
+      // while holding only the banner after a deterministic budget rejection.
+      if (turn.thresholdBlocked && reason === "threshold") turn.compacting.deferred = start;
+      else this.event(start);
       return;
     }
 
@@ -1516,26 +1536,33 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
       if (f.willRetry) this.provider.retry();
       const at = Date.now();
       const window = this.catalog.find()?.contextWindow;
+      const active = turn?.compacting;
+      const blocked =
+        reason === "threshold" &&
+        f.aborted === true &&
+        !f.errorMessage &&
+        active?.failure === replayBudgetFailure;
       const { event, marker } = completedCompaction(
         { ...f, reason },
         window,
         history,
-        turn?.compactionFloor,
+        active?.floor,
+        active?.failure,
       );
       if (turn) {
-        const durationMs =
-          turn.compactionStartedAt === undefined
-            ? undefined
-            : Math.max(0, at - turn.compactionStartedAt);
+        const durationMs = active && Math.max(0, at - active.startedAt);
         if (marker)
           this.mark(turn, "compaction", "compaction", randomUUID(), { ...marker, at, durationMs });
-        turn.compactionStartedAt = turn.compactionFloor = undefined;
+        turn.thresholdBlocked = blocked;
+        turn.compacting = undefined;
       }
       if (marker) this.mediaContext = undefined;
       if (event.context !== undefined) this.context = event.context;
-      if (turn) turn.compacting = false;
       this.emit("compaction_changed");
-      this.event(event);
+      if (!active?.deferred || !blocked) {
+        if (active?.deferred) this.event(active.deferred);
+        this.event(event);
+      }
       if (turn && this.life.phase === "compacting") {
         if (turn.envelope) {
           if (f.errorMessage) this.event({ kind: "error", content: event.content });
@@ -1592,6 +1619,7 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
         update.backgroundToolActivity === true,
       );
     } else if (f.type === "message_end") {
+      if (msg.role === "user" || msg.role === "custom") turn.thresholdBlocked = false;
       if (msg.role === "user") {
         const input = userText(msg.content);
         if (turn.steer && input === turn.steer.wire) turn.steer.observed = true;

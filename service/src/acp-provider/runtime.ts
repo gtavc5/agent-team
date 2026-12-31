@@ -498,7 +498,7 @@ export class AntigravityRuntime {
     model: AntigravityModel,
     modelId: string,
     projected: Message[],
-    signal?: AbortSignal,
+    restoreSignal?: AbortSignal,
   ) {
     const key = `sid:${piSessionId}`;
     const instructions = instructionsFor(projected);
@@ -510,9 +510,10 @@ export class AntigravityRuntime {
     const sessionEpoch = this.sessionEpoch(key);
     this.retainBusyKey(key);
     try {
-      signal?.throwIfAborted();
+      restoreSignal?.throwIfAborted();
       let binding = await this.bindings.get(key)?.catch(() => undefined);
       if (!binding || isConnectionDead(binding.connection)) {
+        if (!restoreSignal) return;
         const saved = !this.discardedSessions.has(piSessionId)
           ? this.sessionStore?.get(piSessionId)
           : undefined;
@@ -534,7 +535,7 @@ export class AntigravityRuntime {
             modelId,
             undefined,
             instructions.tools,
-            signal,
+            restoreSignal,
             { restoreOnly: saved },
           );
         } catch (error) {
@@ -724,7 +725,15 @@ export class AntigravityRuntime {
         signal.throwIfAborted();
         this.assertSessionEpoch(key, epoch, sessionEpoch);
         const lowModelId = resolveAcpModelId(model, "low");
-        const hasLow = model.thinkingLevelMap?.low === lowModelId;
+        // Pi's offline catalog can advertise low even when the resumed session
+        // only offers its current effort. Check before changing either selector.
+        const { currentModelId, availableModels } = sessionModels(
+          binding.connection.getSessionState(binding.session.sessionId),
+        );
+        if (currentModelId !== binding.modelId) return;
+        const hasLow =
+          model.thinkingLevelMap?.low === lowModelId &&
+          availableModels.some(({ modelId }) => modelId === lowModelId);
         if (lowModelId !== binding.modelId && hasLow) {
           // A failed split selection can leave the model partially changed. Let
           // the caller retry once on a fresh session rather than trust that state.

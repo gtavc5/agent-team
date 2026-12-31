@@ -15,6 +15,10 @@ export {
   readContinuity,
   type PiContinuity,
 } from "../../acp-provider/primitives/continuity";
+export {
+  ACP_COMPACTION_FAILURE,
+  ACP_REPLAY_BUDGET_FAILURE,
+} from "../../acp-provider/primitives/constants";
 export { collectNativeFiles } from "../../acp-provider/acp/events";
 
 const instructions = [

@@ -1,4 +1,5 @@
 import {
+  buildSessionProjection,
   createAgentSession,
   loadSkillsFromDir,
   convertToLlm,
@@ -26,6 +27,7 @@ import { performance } from "node:perf_hooks";
 import { AntigravityAcpConnection } from "../../src/acp-provider/acp/connection";
 import { AcpSessionStore } from "../../src/acp-provider/acp/session-store";
 import { proxyFixture, postOp } from "./helpers/ccpa-proxy";
+import { MIN_NEXT_PROMPT_RESERVE_BYTES } from "../../src/acp-provider/compaction";
 import { registerAntigravityAcp } from "../../src/acp-provider/extension";
 import { buildPromptParts, MAX_PROMPT_BYTES } from "../../src/acp-provider/stream/context";
 import snap from "../snap/agy-fork.json";
@@ -37,7 +39,6 @@ vi.setConfig({ testTimeout: REPLAY_TIMEOUT_MS });
 
 type Input = Parameters<SessionManager["appendMessage"]>[0];
 const summary = snap.chunk.params.update.content.text;
-const checkpoint = `<summary>\n${summary}\n</summary>`;
 
 async function openSession(
   history: Input[] | ReturnType<typeof recordedBranch> = [],
@@ -163,7 +164,7 @@ async function openSession(
     messages,
     checkpoints,
     shutdown,
-    checkReplay: (text: string, timeoutMs?: number) => {
+    checkReplay: (text: string, timeoutMs: number | "legacy" = 20_000) => {
       pending = [text];
       return bridge.request(
         token,
@@ -171,9 +172,9 @@ async function openSession(
           kind: "replay_check",
           target: `${session.model!.provider}/${session.model!.id}`,
           pending,
-          ...(timeoutMs !== undefined && { timeoutMs }),
+          ...(timeoutMs !== "legacy" && { timeoutMs }),
         },
-        30_000,
+        timeoutMs === "legacy" ? undefined : 30_000,
       );
     },
   };
@@ -247,7 +248,7 @@ it.each(["breaker", "retired"])(
   },
 );
 
-it("budgets surviving ACP deltas after Stop and restores across restart before compacting", async () => {
+it("recovers after Stop and sends once across restarts with and without a restore budget", async () => {
   // The masked Pi v3 excerpt has no live cursor. Prime one with the recorded
   // ACP transport, then replay the remaining messages through the aborted reply.
   // The next input was persisted after the cold checkpoint that we must avoid.
@@ -267,6 +268,7 @@ it("budgets surviving ACP deltas after Stop and restores across restart before c
   first.session.agent.state.messages =
     first.session.sessionManager.buildSessionProjection().messages;
   const beforeNext = first.session.sessionManager.getLeafId()!;
+  expect(await first.checkReplay(next, "legacy")).toBe(false);
   expect(await first.checkReplay(next)).toBe(false);
   await first.session.prompt(next);
   expect(first.attempts.at(-1)?.stopReason).toBe("stop");
@@ -283,131 +285,155 @@ it("budgets surviving ACP deltas after Stop and restores across restart before c
   const { sessionFile, tape } = first;
   await first.shutdown();
 
-  // Reopen the persisted transcript on a fresh runtime (server restart / idle_ttl respawn).
-  const resumed = await openSession([], true, false, {
-    tape,
-    sessionFile,
-    leafId: latest,
-    persistentStore: true,
-  });
-  await resumed.session.setModel(neon);
-  resumed.session.setThinkingLevel("high");
-  const connectionsBefore = tape.connections.length;
-  const sessionsBefore = tape.sessions.length;
-  expect(await resumed.checkReplay("next after restart")).toBe(false);
-  expect(tape.connections).toHaveLength(connectionsBefore + 1);
-  expect(tape.sessions).toHaveLength(sessionsBefore);
-  await resumed.session.prompt("next after restart");
+  const reopen = async (leafId?: string) => {
+    const run = await openSession([], true, false, {
+      tape,
+      sessionFile,
+      leafId,
+      persistentStore: true,
+    });
+    await run.session.setModel(neon);
+    run.session.setThinkingLevel("high");
+    return run;
+  };
+
+  // A crash or a stalled restore must leave the saved cursor usable on retry.
+  const resumed = await reopen(latest);
+  const sessions = tape.sessions.length;
+  tape.replies["session/resume"] = ["exit"];
+  await expect(resumed.checkReplay("next after transient crash")).rejects.toThrow();
+  expect(tape.requests.at(-1)?.method).toBe("session/resume");
+  tape.replies["session/resume"] = ["stall"];
+  const stalled = tape.connections.length;
+  await expect(resumed.checkReplay("next after stalled restore", 250)).rejects.toThrow();
+  await tape.connections[stalled].process.exited;
+  expect(tape.connections[stalled].process.alive).toBe(false);
+  const before = tape.connections.length;
+  const retry = "next after restart";
+  expect(await resumed.checkReplay(retry)).toBe(false);
+  expect(tape.connections).toHaveLength(before + 1);
+  expect(tape.sessions).toHaveLength(sessions);
+  await resumed.session.prompt(retry);
   expect(resumed.attempts.at(-1)?.stopReason).toBe("stop");
-  expect(tape.connections).toHaveLength(connectionsBefore + 1);
-  expect(tape.sessions).toHaveLength(sessionsBefore);
-  expect(tape.prompts.at(-1)).toContain("next after restart");
+  expect(tape.connections).toHaveLength(before + 1);
+  expect(tape.sessions).toHaveLength(sessions);
+  expect(tape.prompts.at(-1)).toContain(retry);
   expect(tape.prompts.at(-1)).not.toContain(prime);
   expect(resumed.checkpoints()).toHaveLength(0);
   await resumed.shutdown();
 
-  // Transient transport failure and stalled restore must propagate (never force
-  // compaction or discard the saved session), then succeed cleanly on retry.
-  const transient = await openSession([], true, false, {
-    tape,
-    sessionFile,
-    persistentStore: true,
-  });
-  await transient.session.setModel(neon);
-  transient.session.setThinkingLevel("high");
-  tape.replies["session/resume"] = ["exit"];
-  await expect(transient.checkReplay("next after transient crash")).rejects.toThrow();
-  tape.replies["session/resume"] = ["stall"];
-  const stalledConnectionsBefore = tape.connections.length;
-  await expect(transient.checkReplay("next after stalled restore", 250)).rejects.toThrow();
-  await tape.connections[stalledConnectionsBefore].process.exited;
-  expect(tape.connections[stalledConnectionsBefore].process.alive).toBe(false);
-  expect(await transient.checkReplay("next after retry")).toBe(false);
-  expect(transient.checkpoints()).toHaveLength(0);
-  await transient.shutdown();
+  // A running host can load a rebuilt extension with only 3s for replay_check.
+  // The compact RPC owns cold recovery; no pending input may enter its summary.
+  const legacy = await reopen();
+  const marker = "continue after idle retirement";
+  const input = marker + "X".repeat(MAX_PROMPT_BYTES / 2);
+  const connections = tape.connections.length;
+  expect(await legacy.checkReplay(input, "legacy")).toBe(true);
+  expect(tape.connections).toHaveLength(connections);
+  await legacy.session.compact();
+  expect(legacy.checkpoints()).toMatchObject([{ details: { mode: "warm" } }]);
+  expect(await legacy.checkReplay(input, "legacy")).toBe(false);
+  expect(tape.prompts.every((p) => !p.includes(marker))).toBe(true);
+  await legacy.session.prompt(input);
+  expect(legacy.attempts.at(-1)?.stopReason).toBe("stop");
+  expect(tape.prompts.filter((p) => p.includes(marker))).toHaveLength(1);
+  expect(tape.prompts.at(-1)).toContain(input);
+  expect(
+    legacy.messages().filter((m) => m.role === "user" && JSON.stringify(m.content).includes(input)),
+  ).toHaveLength(1);
+  await legacy.shutdown();
 
-  // If agy actually evicted the saved session (-32002), restart must attempt
-  // restore (no session/new) and still require compaction.
+  // Two half-budget inputs exceed the cold budget together. Eviction must
+  // request compaction without opening a fresh ACP session during preflight.
+  const evicted = await reopen();
   tape.replies["session/resume"] = ["missingSession"];
   tape.replies["session/load"] = ["missingSession"];
-  const evicted = await openSession([], true, false, {
-    tape,
-    sessionFile,
-    persistentStore: true,
-  });
-  await evicted.session.setModel(neon);
-  evicted.session.setThinkingLevel("high");
-  const evictedConnectionsBefore = tape.connections.length;
-  const evictedSessionsBefore = tape.sessions.length;
-  const restoreRequestsBefore = tape.requests.filter(
-    (r) => r.method === "session/resume" || r.method === "session/load",
-  ).length;
-  expect(await evicted.checkReplay("next after missing session")).toBe(true);
-  expect(tape.connections).toHaveLength(evictedConnectionsBefore + 1);
-  expect(tape.sessions).toHaveLength(evictedSessionsBefore);
-  expect(
-    tape.requests.filter((r) => r.method === "session/resume" || r.method === "session/load")
-      .length,
-  ).toBeGreaterThan(restoreRequestsBefore);
+  const requests = tape.requests.length;
+  const evictedConnections = tape.connections.length;
+  expect(await evicted.checkReplay("Y".repeat(MAX_PROMPT_BYTES / 2))).toBe(true);
+  expect(tape.connections).toHaveLength(evictedConnections + 1);
+  expect(tape.requests.slice(requests).map((r) => r.method)).toEqual([
+    "initialize",
+    "session/resume",
+    "session/load",
+  ]);
 });
 
-it("recovers model via Pi overflow", async () => {
-  const run = await openSession();
-  const { session, tape, attempts } = run;
-  const row = "a".repeat(110_000);
-  await session.prompt("early=blue " + row);
-  await session.prompt("middle=green " + row);
-  await session.prompt("late=orange " + "界".repeat(57_000));
-  await session.setModel(session.modelRuntime.getModels("google")[0]);
-  const content = "external " + "c".repeat(190_000) + "other-model-end";
-  await session.sendCustomMessage({ customType: "note", display: true, content });
-  await session.setModel(model);
-  await session.prompt("continue now");
-  expect(attempts.map((m) => m.stopReason)).toEqual(["stop", "stop", "stop", "error", "stop"]);
-  expect(isContextOverflow(attempts[3])).toBe(true);
+it.each([142, 144, 146, 147])("replays the long tool turn through #%i", async (line) => {
+  const { branch } = recordedBranch("long-tool-turn-threshold");
+  // Entry #106 is the custom wake. The three threshold checks precede Stop at #147.
+  const wake = branch[105];
+  if (wake.type !== "custom_message" || typeof wake.content !== "string")
+    throw Error("Missing recorded wake");
+  const run = await openSession({ branch: branch.slice(0, line), pending: [] });
+  const { session, tape } = run;
+  if (line === 146) {
+    const active = convertToLlm(buildSessionProjection(branch.slice(105, line)).messages);
+    expect(() => buildPromptParts({ messages: active }, true)).toThrowError(
+      expect.objectContaining({ code: "invalid_input" }),
+    );
+  }
+  if (line === 147) await session.compact();
+  else {
+    // Pi checks the threshold inside its running loop. A reopened session
+    // starts after that check, so enter the same operation at the recorded boundary.
+    await (
+      session as unknown as {
+        _runAutoCompaction(reason: "threshold", retry: false): Promise<boolean>;
+      }
+    )._runAutoCompaction("threshold", false);
+  }
+  const checkpoints = run.checkpoints();
+  expect(checkpoints).toHaveLength(1);
+  const [saved] = checkpoints;
+  const cut = branch.findIndex((e) => e.id === saved.firstKeptEntryId);
+  expect(cut).toBeGreaterThan(105);
+  expect(branch[cut]).toMatchObject({
+    type: "message",
+    message: { role: "assistant", stopReason: "toolUse" },
+  });
+  expect(tape.prompts.join("")).toContain(wake.content.trim());
+  for (const prompt of tape.prompts)
+    expect(Buffer.byteLength(prompt)).toBeLessThanOrEqual(MAX_PROMPT_BYTES);
+  const messages = convertToLlm(run.messages());
+  const calls = new Set<string>();
+  for (const m of messages) {
+    if (m.role === "assistant")
+      for (const b of m.content) if (b.type === "toolCall") calls.add(b.id);
+    if (m.role === "toolResult") expect(calls.delete(m.toolCallId)).toBe(true);
+  }
+  expect(calls.size).toBe(0);
+  expect(buildPromptParts({ messages }, true).truncatedToolResults).toBe(0);
+  if (line === 147) {
+    const completion = recordedMessages("pi-subagents-async").find((m) => m.role === "custom")!;
+    await session.sendCustomMessage(completion, { triggerTurn: true });
+  } else await session.agent.continue();
+  expect(run.attempts.map((m) => m.stopReason)).toEqual(["stop"]);
+  const replay = tape.prompts.at(-1)!;
+  expect(replay).toContain(`<summary>\n${saved.summary}\n</summary>`);
+  expect(replay).not.toContain("[truncated]");
+  expect(Buffer.byteLength(replay)).toBeLessThanOrEqual(
+    MAX_PROMPT_BYTES - MIN_NEXT_PROMPT_RESERVE_BYTES,
+  );
+  expect(run.notices).toEqual([]);
+});
+
+it("recovers the stranded HTML checkpoint through Pi overflow", async () => {
+  const trace = recordedBranch("html-revisions");
+  const run = await openSession(trace);
+  const [next] = trace.pending;
+  await run.session.prompt(next);
   expect(run.compactions).toMatchObject([
     { willRetry: true, reason: "overflow", result: { details: { mode: "cold" } } },
   ]);
-  const chunks = tape.prompts.slice(3, -1);
-  expect(chunks.length).toBeGreaterThan(1);
-  expect(tape.sessions).toHaveLength(chunks.length + 2);
-  for (const prompt of tape.prompts)
-    expect(Buffer.byteLength(prompt)).toBeLessThanOrEqual(MAX_PROMPT_BYTES);
-  for (const fact of ["early=blue", "middle=green", "late=orange"])
-    expect(chunks.join("")).toContain(fact);
-  expect(chunks.join("")).toContain("other-model-end");
-  for (const chunk of chunks.slice(1)) expect(chunk).toContain(`<previous-summary>\n${summary}\n`);
-  const totalTokens = chunks.length * snap.end.result.usage.totalTokens;
-  expect(run.checkpoints()).toMatchObject([{ summary, usage: { totalTokens } }]);
-  const retry = tape.prompts.at(-1)!;
-  expect(retry).toContain("continue now");
-  expect(retry).toContain(checkpoint);
+  expect(run.attempts.map((m) => m.stopReason)).toEqual(["error", "stop"]);
+  expect(isContextOverflow(run.attempts[0])).toBe(true);
+  const saved = run.checkpoints().at(-1)!;
+  const retry = run.tape.prompts.at(-1)!;
+  expect(retry).toContain(`<summary>\n${saved.summary}\n</summary>`);
+  expect(retry).toContain(next);
+  expect(retry).not.toContain("[truncated]");
   expect(run.notices).toEqual([]);
-});
-
-// Scale text volumes on the recorded four-tool turn without changing call order.
-const turn = recordedMessages("tools-bash-edit").map((m) => {
-  if (m.role === "user") return { ...m, content: "u".repeat(18_000) };
-  if (m.role === "toolResult")
-    return { ...m, content: [{ type: "text" as const, text: "界".repeat(16_000) }] };
-  return m;
-});
-
-it("rejects aggregate tool overflow when individual results fit", () => {
-  const messages = convertToLlm(turn.slice(0, -1));
-  expect(() => buildPromptParts({ messages }, true)).toThrowError(
-    expect.objectContaining({ code: "invalid_input" }),
-  );
-});
-
-it("keeps the checkpoint when a background completion wakes a tool-heavy session", async () => {
-  const run = await openSession([...recordedMessages("basic-turn"), ...turn]);
-  const wake = recordedMessages("pi-subagents-async").find((m) => m.role === "custom")!;
-  await run.session.sendCustomMessage(wake, { triggerTurn: true });
-  expect(run.notices).toEqual([]);
-  expect(run.messages().at(-1)).toMatchObject({ role: "assistant", stopReason: "stop" });
-  expect(run.tape.prompts.at(-1)).toContain(checkpoint);
-  expect(run.tape.prompts.at(-1)).not.toContain("[truncated]");
 });
 
 // The omitted assistant is still a physical row. Read the pending user from
@@ -426,7 +452,12 @@ it("rebuilds a tool-heavy branch within five requests and keeps the interrupted 
   const result = await run.session.compact();
   expect(result.tokensBefore).toBe(755397);
   const chunks = run.tape.prompts;
-  expect(chunks.length).toBeGreaterThan(0);
+  expect(chunks.length).toBeGreaterThan(1);
+  expect(run.tape.sessions).toHaveLength(chunks.length);
+  for (const chunk of chunks.slice(1)) expect(chunk).toContain(`<previous-summary>\n${summary}\n`);
+  expect(run.checkpoints().at(-1)?.usage?.totalTokens).toBe(
+    chunks.length * snap.end.result.usage.totalTokens,
+  );
   expect(chunks.length).toBeLessThanOrEqual(5);
   for (const chunk of chunks) {
     expect(Buffer.byteLength(chunk)).toBeLessThanOrEqual(MAX_PROMPT_BYTES);

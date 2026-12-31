@@ -109,8 +109,6 @@ async function registerChildExtensions(root: string, sessionId: string, acpEntry
 
 // A surviving ACP conversation sends only its delta. After a provider switch
 // or an unacknowledged checkpoint, budget the full rebuild before the write
-const DEFAULT_ACP_REPLAY_RESTORE_TIMEOUT_MS = 50_000;
-
 // fence, then check the newly persisted projection with the same pending text.
 async function acpReplayNeedsCompaction(
   pi: ExtensionAPI,
@@ -118,7 +116,7 @@ async function acpReplayNeedsCompaction(
   target: string,
   pending: string[],
   requestSignal?: AbortSignal,
-  restoreTimeoutMs = DEFAULT_ACP_REPLAY_RESTORE_TIMEOUT_MS,
+  restoreTimeoutMs?: number,
 ) {
   const model = ctx.model;
   if (
@@ -159,8 +157,13 @@ async function acpReplayNeedsCompaction(
     if (object(error).code !== "overflow") throw error;
   }
   if (pending.length && last?.provider === model.provider && last.model === model.id) {
-    const restoreTimeout = AbortSignal.timeout(Math.max(1, restoreTimeoutMs));
-    const restoreSignal = signal ? AbortSignal.any([signal, restoreTimeout]) : restoreTimeout;
+    // A host that omitted the restore budget only waits 3s for the whole check.
+    // It can still use a live delta. Leave cold recovery to its compact RPC.
+    let restoreSignal: AbortSignal | undefined;
+    if (restoreTimeoutMs !== undefined) {
+      const timeout = AbortSignal.timeout(Math.max(1, restoreTimeoutMs));
+      restoreSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
+    }
     const probe = {
       sessionId: ctx.sessionManager.getSessionId(),
       model,
