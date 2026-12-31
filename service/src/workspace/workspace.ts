@@ -600,12 +600,31 @@ export class Workspace {
     }
     const target = pending ?? message;
     if (!target) return;
-    const entries = new Map((target.memory?.entries ?? []).map((e) => [e.cardId, e]));
+    const prev = target.memory;
+    const entries = new Map((prev?.entries ?? []).map((e) => [e.cardId, e]));
+    const incomingIds = new Set(summary.entries.map((e) => e.cardId));
+    const priorTouchedActive = (prev?.entries ?? []).filter(
+      (e) => e.action !== "revoked" && !incomingIds.has(e.cardId),
+    ).length;
     for (const item of summary.entries) {
       entries.delete(item.cardId);
       entries.set(item.cardId, item);
     }
-    target.memory = { ...summary, entries: [...entries.values()].slice(-12) };
+    // Carried cards can only stay unchanged or be updated/revoked within a reply.
+    const carried =
+      summary.carried === undefined
+        ? undefined
+        : prev
+          ? Math.min(
+              prev.carried ?? summary.carried,
+              Math.max(0, summary.carried - priorTouchedActive),
+            )
+          : summary.carried;
+    target.memory = {
+      ...summary,
+      ...(carried !== undefined && { carried }),
+      entries: [...entries.values()].slice(-12),
+    };
     if (!pending && message && message.status !== "streaming")
       this.finishMessage(message, message.status);
   }

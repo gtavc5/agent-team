@@ -781,7 +781,7 @@ it("uses Sandbox backfill consent and requires a fresh Sleep preview when vector
     jobId: "preview",
     dryRun: true,
     status: "completed",
-    clustersFound: 1,
+    clustersFound: indexed < 350 ? 0 : 1,
     unindexedBehaviors: 350 - indexed,
     behaviorMerges: [],
     factDiffs: [],

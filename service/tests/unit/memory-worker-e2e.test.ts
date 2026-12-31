@@ -1196,3 +1196,56 @@ it("stops a systemic 400 after opposite-end probes but reuses successful probes 
   expect(svc.getJob(partial.id)).toMatchObject({ status: "failed", processed: 4, failed: 1 });
   expect(svc.getStats()).toMatchObject({ pendingEmbeddings: 1, embeddedForActiveModel: 3 });
 });
+
+it("drains unrelated queued writes after a transient 503 failure without requeueing the failed batch", async () => {
+  const svc = new MemoryService(testDirectory("memory-transient-drain-"));
+  onTestFinished(() => svc.close());
+  const requests: string[][] = [];
+  let releaseFirst!: () => void;
+  let firstStarted!: () => void;
+  const firstInFlight = new Promise<void>((resolve) => {
+    firstStarted = resolve;
+  });
+  const firstGate = new Promise<void>((resolve) => {
+    releaseFirst = resolve;
+  });
+  const server = http.createServer((req, res) => {
+    let body = "";
+    req.setEncoding("utf8").on("data", (chunk) => (body += chunk));
+    req.on("end", () => {
+      const { input } = JSON.parse(body) as { input: string[] };
+      requests.push(input);
+      if (input.includes("card-A")) {
+        if (requests.length === 1) {
+          firstStarted();
+          void firstGate.then(() => res.writeHead(503, { "Retry-After": "0" }).end());
+        } else {
+          res.writeHead(503, { "Retry-After": "0" }).end();
+        }
+        return;
+      }
+      res.end(JSON.stringify({ data: input.map(() => ({ embedding: [1, 0] })) }));
+    });
+  });
+  const port = await listenOnLoopback(server);
+  onTestFinished(() => closeLoopback(server));
+  await svc.updateSettings({
+    embedderMode: "openai-compatible",
+    openaiCompatible: { baseUrl: `http://127.0.0.1:${port}/v1`, model: "test" },
+  });
+
+  svc.createCard({ id: "A", track: "fact", content: "card-A" });
+  await firstInFlight;
+  // Create B while A's job is still open so B queues in queuedBackfillEntries.
+  svc.createCard({ id: "B", track: "fact", content: "card-B" });
+  await new Promise((resolve) => setTimeout(resolve, 650));
+  releaseFirst();
+  await vi.waitFor(() => {
+    expect(svc.getCardDetail("B")?.hasActiveEmbedding).toBe(true);
+  });
+  await svc.waitForActiveEmbedJob();
+  // A exhausted its bounded 3 attempts and was NOT requeued; B drained cleanly.
+  expect(svc.getCardDetail("A")?.hasActiveEmbedding).toBe(false);
+  expect(requests.filter((batch) => batch.includes("card-A"))).toHaveLength(3);
+  expect(requests.filter((batch) => batch.includes("card-B"))).toHaveLength(1);
+});

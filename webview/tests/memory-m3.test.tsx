@@ -410,7 +410,8 @@ it("blocks a paid Sleep draft when no cluster qualifies and points to lower thre
   expect(requests).not.toHaveBeenCalledWith("POST sleep/run", expect.anything());
 });
 
-it("blocks a paid Sleep draft based on server coverage even before embedder status arrives", async () => {
+it("blocks zero-cluster previews with unindexed cards but allows drafting indexed clusters despite an unindexed outlier", async () => {
+  let clustersFound = 0;
   routes({
     "GET sleep/status": () => ({
       ...sleep,
@@ -420,16 +421,25 @@ it("blocks a paid Sleep draft based on server coverage even before embedder stat
       ...summary,
       dryRun: true,
       target: remoteTarget,
-      clustersFound: 1,
+      clustersFound,
       unindexedBehaviors: 1,
     }),
   });
   await render(<SleepSection />).findByText(/Saved synthesizer: chat/);
   click("Local preview");
-  await screen.findByText(/1 unindexed Behavior card/);
+  await screen.findByText(/1 unindexed Behavior card\. Index them, then preview again\./);
   expect(
     screen.getByRole<HTMLButtonElement>("button", { name: "Generate paid draft" }).disabled,
   ).toBe(true);
+
+  clustersFound = 1;
+  click("Local preview");
+  await screen.findByText(
+    /1 unindexed Behavior card\. Excluded from this preview; draft covers indexed cards only\./,
+  );
+  expect(
+    screen.getByRole<HTMLButtonElement>("button", { name: "Generate paid draft" }).disabled,
+  ).toBe(false);
 });
 
 it("labels only the zero-change Sleep draft as empty when reviewed plans are absent", async () => {

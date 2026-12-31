@@ -478,3 +478,48 @@ it("withdraws a hard-deleted card when a replacement reuses its ID and version",
     { action: "revoked", cardId: "style", version: 1, title: "Detailed", content: "Detailed" },
   ]);
 });
+
+it("persists carried: 0 on a cold turn injecting more than 12 cards despite display truncation", async () => {
+  const settled: MessageMemorySummary[] = [];
+  const service = setup((_ws, _agent, summary) => settled.push(summary));
+  await service.updateSettings({
+    embedderMode: "fts-only",
+    retrieval: { maxCards: 15, budgetChars: 8000, minScoreFts: 0.01 },
+  });
+  for (let i = 1; i <= 13; i++) {
+    service.createCard({
+      id: `card-${i}`,
+      track: "fact",
+      title: `Checklist ${i}`,
+      content: `Checklist item ${i} for deployment alpha.`,
+    });
+  }
+  const { memory } = service.recall.tools(
+    "w",
+    "a",
+    undefined,
+    () => true,
+    () => ({
+      id: "turn-1",
+      recentTurns: ["deployment alpha checklist"],
+    }),
+  );
+  const p = (await memory!({ kind: "plan", compacted: false, availableTokens: 8000 }, "a"))!;
+  await memory!(
+    {
+      kind: "metrics",
+      traceId: p.traceId,
+      injected: true,
+      requestBytes: null,
+      stablePrefixBytes: null,
+      cacheRead: null,
+      uncachedInput: null,
+    },
+    "a",
+  );
+  expect(settled.at(-1)).toMatchObject({
+    active: 13,
+    carried: 0,
+  });
+  expect(settled.at(-1)?.entries).toHaveLength(12);
+});

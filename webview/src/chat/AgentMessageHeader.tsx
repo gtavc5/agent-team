@@ -67,7 +67,10 @@ function ReplyContextPopover({
   const trigger = useRef<HTMLButtonElement>(null);
   const sync = useManagedPopover(panel, trigger, { restoreFocusOnEscape: true });
   const activeThisTurn = memory?.entries.filter((entry) => entry.action !== "revoked").length ?? 0;
-  const carried = Math.max(0, (memory?.active ?? 0) - activeThisTurn);
+  const carried =
+    memory?.carried !== undefined
+      ? memory.carried
+      : Math.max(0, (memory?.active ?? 0) - activeThisTurn);
   return (
     <>
       <button
@@ -122,7 +125,7 @@ function ReplyContextPopover({
             )}
             {carried > 0 && (
               <p>
-                Carried: {memory.entries.length === 12 && "up to "}
+                Carried: {memory.carried === undefined && memory.entries.length === 12 && "up to "}
                 {carried} {carried === 1 ? "card" : "cards"}
               </p>
             )}

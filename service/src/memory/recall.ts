@@ -278,17 +278,20 @@ export class SessionRecall {
       }
       // Pi rebuilds the full projection on each request. Stateful providers
       // send only deltas, so count their acknowledged ledger before truncation.
+      const activeThisTurn = [...entries.values()].filter((e) => e.action !== "revoked").length;
       const active = turnEpoch
         ? state.memoryDelivery?.epoch === turnEpoch
           ? state.memoryDelivery.cards.length
           : 0
-        : [...entries.values()].filter((e) => e.action !== "revoked").length;
+        : activeThisTurn;
+      const carried = Math.max(0, active - activeThisTurn);
       this.options.onTurnSettled(
         workspaceId,
         agentId,
         {
           traceId: turn.id,
           active,
+          carried,
           entries: [...entries.values()].slice(-12),
           ...(turn.vectorFallback && { fallback: turn.vectorFallback }),
           ...(turn.vectorMs !== undefined && { vectorMs: turn.vectorMs }),

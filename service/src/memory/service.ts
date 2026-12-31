@@ -534,7 +534,14 @@ export class MemoryService {
       } finally {
         if (this.activeEmbedJob?.id === job.id) {
           this.activeEmbedJob = null;
-          if (this.store.getJob(job.id)?.status !== "completed") this.queuedBackfillEntries.clear();
+          const finalStatus = this.store.getJob(job.id)?.status;
+          if (finalStatus === "cancelled") {
+            this.queuedBackfillEntries.clear();
+          } else if (this.autoIndexSuspended) {
+            for (const [id, entry] of this.queuedBackfillEntries) {
+              if (entry.automatic) this.queuedBackfillEntries.delete(id);
+            }
+          }
           if (this.queuedBackfillEntries.size > 0) {
             const target = this.embedder.getStatusSync();
             const expectedSnapshots = new Map<string, CardSnapshot>();

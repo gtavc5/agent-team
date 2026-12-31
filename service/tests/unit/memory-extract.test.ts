@@ -38,11 +38,16 @@ it("keeps multiline paths eligible without admitting injected messages", () => {
 });
 
 it("blocks multiline credential values within three nonempty lines without blocking hardware-key prose", () => {
-  expect(cleanMemoryText("登录凭据如下：\r\n\r\n请查看下面一行\r\n用户名示例\r\nmask")).toBe(false);
-  expect(cleanMemoryText("账户密码：\n这里只讨论政策\n另有一行说明\n请咨询管理员\nmask")).toBe(
-    true,
-  );
-  expect(cleanMemoryText("登录信息\n这里只讨论政策\n请咨询管理员")).toBe(true);
+  expect(
+    cleanMemoryText("登录凭据如下：\r\n\r\n请查看下面一行，仅用于测试。\r\n用户名示例：\r\nmask"),
+  ).toBe(false);
+  expect(cleanMemoryText("账户密码：\n管理员\n春风又绿江南岸")).toBe(false);
+  expect(
+    cleanMemoryText(
+      "账户密码：\n这里只讨论政策，不附带凭据。\n另有一行说明。\n请咨询管理员。\nmask",
+    ),
+  ).toBe(true);
+  expect(cleanMemoryText("登录信息\n这里只讨论政策，不附带凭据。\n请咨询管理员。")).toBe(true);
   expect(cleanMemoryText("Retain this secret: “YubiKey kept offline”.")).toBe(true);
   expect(cleanMemoryText("Recovery token: YubiKey kept offline.")).toBe(true);
   expect(cleanMemoryText("Recovery token: masked-value")).toBe(false);

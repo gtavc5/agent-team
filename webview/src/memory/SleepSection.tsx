@@ -339,15 +339,19 @@ export function SleepSection({
   const indexing =
     !!embeddingJob && embeddingJob.detail.modelId === activeModelId && isJobActive(embeddingJob);
   const unindexed = currentPreview?.unindexedBehaviors ?? 0;
+  const unindexedNotice =
+    unindexed > 0
+      ? `${unindexed.toLocaleString()} unindexed Behavior ${unindexed === 1 ? "card" : "cards"}.`
+      : undefined;
   const paidDraftBlocked = previewStale
     ? "Vector coverage changed. Run a fresh local preview."
     : checkingCoverage && currentPreview
       ? "Checking vector coverage…"
-      : unindexed > 0
-        ? `${unindexed.toLocaleString()} unindexed Behavior ${unindexed === 1 ? "card" : "cards"}. Index them, then preview again.`
-        : currentPreview?.clustersFound === 0
-          ? `No Behavior clusters at ${cosineThreshold}.`
-          : undefined;
+      : currentPreview?.clustersFound === 0
+        ? unindexed > 0
+          ? `${unindexedNotice} Index them, then preview again.`
+          : `No Behavior clusters at ${cosineThreshold}.`
+        : undefined;
   const nearMiss = new Map(
     currentPreview?.nearMiss
       ?.filter(({ pairs }) => pairs > 0)
@@ -627,6 +631,11 @@ export function SleepSection({
           {(remote || previewStale) && paidDraftBlocked && (
             <span className="mem-muted" role="status">
               {paidDraftBlocked}
+            </span>
+          )}
+          {remote && !previewStale && !paidDraftBlocked && unindexed > 0 && (
+            <span className="mem-muted" role="status">
+              {unindexedNotice} Excluded from this preview; draft covers indexed cards only.
             </span>
           )}
           {remote && !previewStale && currentPreview.clustersFound === 0 && nearMiss.size > 0 && (

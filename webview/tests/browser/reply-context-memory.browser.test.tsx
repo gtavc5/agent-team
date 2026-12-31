@@ -99,3 +99,35 @@ it.each([
     await expect.poll(() => summaryRequests.at(-1)).toBe("b");
   },
 );
+
+it("omits Carried when 13 cold-injected cards are truncated to 12 with carried: 0", async () => {
+  await themedViewport(1280, 800, "light");
+  const ws = workspace("Cold", { agents: [agent("a")] });
+  const { sock } = mountSocketApp(ws.id, initFrame([ws]));
+  const receive = socketReceiver(sock);
+  receive.historyPage(ws.id, [
+    message("q", { kind: "user", content: "Check all rules." }),
+    message("r", {
+      agentId: "a",
+      context: { tokens: 10_000, window: 200_000 },
+      content: "Applied all 13 rules.",
+      memory: {
+        traceId: "trace-cold-13",
+        active: 13,
+        carried: 0,
+        entries: Array.from({ length: 12 }, (_, idx) => ({
+          cardId: `c-${idx + 1}`,
+          version: 1,
+          title: `Rule ${idx + 1}`,
+          action: "injected" as const,
+        })),
+      },
+    }),
+  ]);
+  const chip = button("Context: 10,000 / 200,000 tokens (exact), Active memories: 13");
+  await expect.element(chip).toHaveTextContent("5% / 200k13");
+  await chip.click();
+  const popover = page.getByRole("dialog", { name: "Reply context and memory" });
+  await expect.element(popover.getByText("This turn (latest 12)", { exact: true })).toBeVisible();
+  expect(popover.element().textContent).not.toContain("Carried:");
+});

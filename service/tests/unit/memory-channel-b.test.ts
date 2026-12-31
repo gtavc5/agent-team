@@ -1125,6 +1125,7 @@ it("quarantines a malformed response without watermarking it, retries a 503, and
 it("filters credential sources and completes with retryable provider validation failures", async () => {
   const { manager, baseDir, store } = setup();
   const sourceBlock = "The deployment login below:\n\noperator-mask\npassword-mask";
+  const cjkSourceBlock = "账户密码：\n管理员\n春风又绿江南岸";
   const cardBlock =
     "Use these credentials:\n\nThe first line selects the account.\n\noperator-mask\npassword-mask";
   const keyProse = "Recovery secret: YubiKey kept offline.";
@@ -1168,14 +1169,16 @@ it("filters credential sources and completes with retryable provider validation 
       distiller: { mode: "openai-compatible", baseUrl: `http://127.0.0.1:${port}`, model: "test" },
     },
   });
-  const req = users(sourceBlock, fact, preference, keyProse);
+  const req = users(sourceBlock, cjkSourceBlock, fact, preference, keyProse);
   expect(await manager.dryRun(req)).toMatchObject({
     newChunks: 3,
-    filteredReasons: { credential: 1 },
+    filteredReasons: { credential: 2 },
   });
   const job = await manager.waitForJob(manager.startRun(req).id);
   expect(requests.map((texts) => texts.at(-1))).toEqual([fact, preference, keyProse]);
   expect(requests.flat()).not.toContain(sourceBlock);
+  expect(requests.flat()).not.toContain(cjkSourceBlock);
+  expect(JSON.stringify(requests)).not.toContain("春风又绿江南岸");
   expect(job).toMatchObject({
     status: "completed",
     error: null,

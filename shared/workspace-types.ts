@@ -144,6 +144,8 @@ export interface MessageMemorySummary {
   traceId: string;
   /** All active cards in this reply's context, including earlier deliveries. */
   active: number;
+  /** Active cards carried unchanged from earlier turns, computed before display truncation. */
+  carried?: number;
   entries: MessageMemoryEntry[];
   fallback?: "timeout" | "unavailable";
   vectorMs?: number;
