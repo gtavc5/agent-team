@@ -9,6 +9,7 @@ import { searchMemories } from "../../src/memory/retrieval";
 import { MemoryService } from "../../src/memory/service";
 import { DEFAULT_RETRIEVAL_SETTINGS, saveMemorySettings } from "../../src/memory/settings";
 import {
+  OfflineSleepSynthesizer,
   SleepManager,
   validateBehaviorSynthesis,
   type SleepSynthesizer,
@@ -17,7 +18,10 @@ import { MemoryStore, type VectorSlab } from "../../src/memory/store";
 import { closeLoopback, listenOnLoopback } from "./helpers/http-test-scenarios";
 import { testDirectory } from "./helpers/temp-directory";
 
-function setup(synthesizer?: SleepSynthesizer) {
+function setup(
+  synthesizer?: SleepSynthesizer,
+  getRetrieval?: () => typeof DEFAULT_RETRIEVAL_SETTINGS,
+) {
   const baseDir = testDirectory("memory-sleep-");
   const store = new MemoryStore(baseDir);
   const events: MemoryWsEvent[] = [];
@@ -25,6 +29,7 @@ function setup(synthesizer?: SleepSynthesizer) {
     baseDir,
     getActiveModelId: () => null,
     synthesizer,
+    getRetrieval,
     onEvent: (e) => events.push(e),
   });
   onTestFinished(async () => {
@@ -241,9 +246,9 @@ it("previews without writes, bounds equal edges by ID, leaves singletons untouch
 
 it("rolls back the entire commit if a source becomes protected during synthesis", async () => {
   const { store, manager, fact, rule } = setup({
-    synthesize() {
+    synthesize(cards) {
       store.patchCard("b", { protected: true });
-      return { title: "invalid", content: "", scopeCondition: "" };
+      return new OfflineSleepSynthesizer().synthesize(cards);
     },
   });
   fact("old", "GPU: A", "2025-01-01");
@@ -257,8 +262,8 @@ it("rolls back the entire commit if a source becomes protected during synthesis"
   expect(store.getStats()).toMatchObject({ activeCards: 4, lineageEdges: 0, protectedCards: 1 });
 });
 
-it("uses chat completions without sending lineage, then falls back on malformed responses and HTTP errors", async () => {
-  const { baseDir, manager, rule, lineage } = setup();
+it("previews locally, reviews paid drafts once, and never applies malformed, rejected or failed remote synthesis", async () => {
+  const { baseDir, manager, rule, lineage, events, store } = setup();
   const cards = [rule("a"), rule("b")];
   lineage("a", "private-receipt");
   const requests: { url?: string; method?: string; key?: string; body: string }[] = [];
@@ -276,11 +281,25 @@ it("uses chat completions without sending lineage, then falls back on malformed 
     });
     req.on("end", () => {
       requests.push({ url: req.url, method: req.method, key: req.headers.authorization, body });
-      if (requests.length === 3) res.statusCode = 500;
+      if (requests.length === 1) {
+        res.writeHead(429, { "retry-after": "0" });
+        res.end();
+        return;
+      }
+      if (requests.length === 5) res.statusCode = 401;
       res.end(
         JSON.stringify({
           choices: [
-            { message: { content: requests.length === 2 ? "bad json" : JSON.stringify(draft) } },
+            {
+              message: {
+                content:
+                  requests.length === 3
+                    ? "bad private JSON"
+                    : requests.length === 4
+                      ? JSON.stringify({ ...draft, content: "invented" })
+                      : "```json\n" + JSON.stringify(draft) + "\n```",
+              },
+            },
           ],
         }),
       );
@@ -298,7 +317,36 @@ it("uses chat completions without sending lineage, then falls back on malformed 
       },
     },
   });
-  const merge = (await manager.dryRun()).behaviorMerges[0];
+  const preview = await manager.dryRun();
+  expect(requests).toHaveLength(0);
+  expect(preview.planId).toBeUndefined();
+  expect(preview.candidates?.[0].sources.map((c) => c.content)).toEqual(
+    cards.map((c) => c.content),
+  );
+  expect(() =>
+    manager.startRun({ expectedTarget: { ...preview.target!, model: "other" } }),
+  ).toThrow(/target changed/);
+  expect(() => manager.startRun({ dryRun: true } as never)).toThrow();
+  const review = manager.startRun({ reviewOnly: true, expectedTarget: preview.target });
+  await manager.waitForActiveRun();
+  const summary = manager.getStatus().history.find((s) => s.jobId === review.id)!;
+  expect(summary).toMatchObject({
+    dryRun: true,
+    planId: review.id,
+    status: "completed",
+    target: preview.target,
+    candidates: preview.candidates,
+  });
+  expect(events).toContainEqual({
+    kind: "job_progress",
+    job: expect.objectContaining({
+      total: 1,
+      processed: 1,
+      detail: expect.objectContaining({ stage: "synthesizing" }) as unknown,
+    }) as unknown,
+  });
+  expect(store.listAllCards()).toHaveLength(2);
+  const merge = summary.behaviorMerges[0];
   expect(merge).toMatchObject(draft);
   expect(requests[0]).toMatchObject({
     url: "/v1/chat/completions",
@@ -306,6 +354,7 @@ it("uses chat completions without sending lineage, then falls back on malformed 
     key: "Bearer loopback",
   });
   expect(requests[0].body).not.toContain("private-receipt");
+  expect(requests[0].body).not.toContain("temperature");
   expect(JSON.stringify(manager.getStatus())).not.toContain("loopback");
   expect(validateBehaviorSynthesis({ ...merge, lineageSources: ["a"] }, cards)).toBe(false);
   expect(
@@ -314,13 +363,199 @@ it("uses chat completions without sending lineage, then falls back on malformed 
       cards,
     ),
   ).toBe(false);
-  for (let i = 0; i < 2; i++) {
-    const fallback = (await manager.dryRun()).behaviorMerges[0];
-    expect(fallback.title).not.toBe(draft.title);
-    expect(fallback.content).toContain(cards[0].content);
-    expect(validateBehaviorSynthesis(fallback, cards)).toBe(true);
+  for (const error of [/JSON/, /review/, /401/]) {
+    const job = manager.startRun();
+    await manager.waitForActiveRun();
+    expect(store.getJob(job.id)).toMatchObject({
+      status: "failed",
+      failed: 1,
+      total: 1,
+      processed: 0,
+    });
+    expect(store.getJob(job.id)?.error).toMatch(error);
+    expect(store.listAllCards({ status: "active" })).toHaveLength(2);
   }
-  expect(requests).toHaveLength(3);
+  expect(requests).toHaveLength(5);
+  expect(JSON.stringify(events)).not.toContain("private");
+  manager.startRun({ planId: summary.planId });
+  await manager.waitForActiveRun();
+  expect(requests).toHaveLength(5);
+  expect(store.getCard(merge.synthesizedId)).toMatchObject(draft);
+  expect(() => manager.startRun({ planId: summary.planId })).toThrow(/expired/);
+});
+
+it("applies only the exact current preview; uncommitted drafts are not pending conflicts", async () => {
+  const { manager, rule, store } = setup();
+  rule("a", true);
+  rule("b");
+  const preview = await manager.dryRun();
+  store.patchCard("b", {
+    content: "Never deploy without approval. Review logs before deployment!",
+  });
+  expect(() => manager.startRun({ planId: preview.planId })).toThrow(/changed/);
+  manager.startRun({ reviewOnly: true });
+  await manager.waitForActiveRun();
+  expect(manager.getStatus().pendingConflicts).toEqual([]);
+  const draft = manager.getStatus().history[0];
+  expect(draft.conflictsQueued).toBe(1);
+  manager.startRun({ planId: draft.planId });
+  await manager.waitForActiveRun();
+  expect(manager.getStatus().pendingConflicts[0].proposedCardId).toBe(
+    draft.conflictProposals[0].proposedCardId,
+  );
+  await expect(manager.dryRun({}, { signal: AbortSignal.abort() })).rejects.toThrow();
+});
+
+it("rejects changes in clustering settings, embedding identity or effective budget even just before commit", async () => {
+  const { baseDir, store, rule } = setup();
+  rule("a");
+  rule("b");
+  let modelId = "one",
+    budgetChars = 2400;
+  const manager = new SleepManager(store, {
+    baseDir,
+    getActiveModelId: () => modelId,
+    getRetrieval: () => ({ ...DEFAULT_RETRIEVAL_SETTINGS, budgetChars }),
+  });
+  const { planId } = await manager.dryRun();
+  modelId = "two";
+  expect(() => manager.startRun({ planId })).toThrow(/settings changed/);
+  modelId = "one";
+  budgetChars = 2200;
+  expect(() => manager.startRun({ planId })).toThrow(/settings changed/);
+  budgetChars = 2400;
+  const apply = manager.startRun({ planId });
+  saveMemorySettings(baseDir, { sleep: { maxClusterSize: 3 } });
+  await manager.waitForActiveRun();
+  expect(store.getJob(apply.id)?.status).toBe("failed");
+  expect(store.listAllCards({ status: "active" })).toHaveLength(2);
+  await manager.close();
+});
+
+it("consults pending and rejected source versions before synthesis and rechecks effective approval budgets", async () => {
+  let calls = 0,
+    budgetChars = 2400;
+  const { manager, rule, store } = setup(
+    {
+      synthesize(cards) {
+        calls++;
+        return new OfflineSleepSynthesizer().synthesize(cards);
+      },
+    },
+    () => ({ ...DEFAULT_RETRIEVAL_SETTINGS, budgetChars }),
+  );
+  rule("a", true);
+  rule("b");
+  const run = async () => {
+    manager.startRun();
+    await manager.waitForActiveRun();
+  };
+  await run();
+  await run();
+  const proposal = manager.getStatus().pendingConflicts[0];
+  budgetChars = 90;
+  expect(() => manager.resolveConflict(proposal.id, "accept")).toThrow(/budget/);
+  manager.resolveConflict(proposal.id, "reject");
+  await run();
+  expect(calls).toBe(1);
+  store.patchCard("a", { protected: false });
+  expect(await manager.dryRun()).toMatchObject({ clustersFound: 1, behaviorCardsCreated: 0 });
+  budgetChars = 2400;
+  const preview = await manager.dryRun();
+  manager.startRun({ planId: preview.planId });
+  await manager.waitForActiveRun();
+  expect(store.getCard(preview.behaviorMerges[0].synthesizedId)?.status).toBe("active");
+  expect(calls).toBe(1);
+});
+
+it("does not retire pinned facts or coexisting server values, and honors category-slot migrations", async () => {
+  const { manager, store, fact } = setup();
+  fact("s1", "Server: staging", "2025-01-01");
+  fact("s2", "Server: production", "2026-01-01");
+  store.createCard({
+    track: "fact",
+    content: "Host OS: macOS",
+    protected: false,
+    asOf: "2025-01-01",
+    alwaysOnCore: true,
+  });
+  fact("os", "Host OS: Linux", "2026-01-01");
+  for (const [id, content, asOf] of [
+    ["old", "Database: Alpha", "2025-01-01"],
+    ["new", "Database: switched to Beta", "2026-01-01"],
+  ])
+    store.createCard({ id, track: "fact", category: "Database", content, asOf, protected: false });
+  expect((await manager.dryRun({ cosineThreshold: 0 })).factDiffs).toMatchObject([
+    { supersededId: "old", winnerId: "new" },
+  ]);
+});
+
+it("checks other Core deliveries again when approving a protected draft", async () => {
+  const { manager, store } = setup();
+  for (const id of ["a", "b"])
+    store.createCard({
+      id,
+      track: "behavior",
+      content: "Always use short examples.",
+      alwaysOnCore: true,
+      protected: true,
+    });
+  manager.startRun();
+  await manager.waitForActiveRun();
+  const proposal = manager.getStatus().pendingConflicts[0];
+  store.createCard({ track: "fact", content: "Z".repeat(230), alwaysOnCore: true });
+  expect(() => manager.resolveConflict(proposal.id, "accept")).toThrow(/budget/);
+  expect(store.getCard("a")?.status).toBe("active");
+});
+
+it("can cancel a paid review during synthesis without writing or publishing proposals", async () => {
+  const { manager, baseDir, rule, store } = setup();
+  rule("a", true);
+  rule("b");
+  let ready!: () => void;
+  const started = new Promise<void>((resolve) => {
+    ready = resolve;
+  });
+  const server = createServer((req) => {
+    req.resume();
+    ready();
+  });
+  const port = await listenOnLoopback(server);
+  onTestFinished(() => closeLoopback(server));
+  const target = {
+    mode: "openai-compatible" as const,
+    baseUrl: `http://127.0.0.1:${port}`,
+    model: "first",
+  };
+  saveMemorySettings(baseDir, { sleep: { synthesizer: target } });
+  const job = manager.startRun({ reviewOnly: true, expectedTarget: target });
+  saveMemorySettings(baseDir, { sleep: { synthesizer: { mode: "offline" } } });
+  await started;
+  expect(manager.getStatus().activeJob).toMatchObject({
+    total: 1,
+    processed: 0,
+    detail: { target, stage: "synthesizing" },
+  });
+  manager.cancelRun(job.id);
+  await manager.waitForActiveRun();
+  expect(store.getJob(job.id)).toMatchObject({ status: "cancelled", detail: { target } });
+  expect(manager.getStatus().pendingConflicts).toEqual([]);
+  expect(store.listAllCards({ status: "active" })).toHaveLength(2);
+});
+
+it("flattens nested source IDs on a synthesized replacement", async () => {
+  const { manager, store, rule, lineage } = setup();
+  rule("a");
+  rule("b");
+  rule("ancestor", false, "another");
+  lineage("a", "ancestor");
+  lineage("ancestor", "receipt");
+  manager.startRun();
+  await manager.waitForActiveRun();
+  const active = store.listAllCards({ status: "active" }).find((c) => c.origin === "synthesized")!;
+  const edges = store.getCardDetail(active.id)!.lineage;
+  expect(edges.map((e) => e.sourceId)).toEqual(["a", "ancestor", "b", "receipt"]);
+  expect(edges.every((e) => e.relation === "derived_from")).toBe(true);
 });
 
 const fixture = "/Users/amagi/.yaat/projects/proj-1795450732131-n7li/fixtures/memory-bench/layer2";

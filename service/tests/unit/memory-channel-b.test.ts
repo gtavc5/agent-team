@@ -129,7 +129,7 @@ for (const sourceType of Object.keys(archives) as ChannelBSourceType[]) {
         mode === "inline" ? { sourceType, content, fileName } : { sourceType, sourcePath: root };
       const changes = () => store.db.prepare("SELECT total_changes() AS n").get();
       const initial = changes();
-      expect(manager.dryRun(req)).toMatchObject({
+      expect(await manager.dryRun(req)).toMatchObject({
         filesScanned: 1,
         sessionsFound: 1,
         eligibleChunks: 2,
@@ -167,7 +167,7 @@ for (const sourceType of Object.keys(archives) as ChannelBSourceType[]) {
           if (sourceType !== "markdown") expect(card.sourceSentAt).toBe(timestamp);
         } else expect(card).toMatchObject({ track: "behavior", scopeCondition: "For reviews" });
       }
-      expect(manager.dryRun(req)).toMatchObject({
+      expect(await manager.dryRun(req)).toMatchObject({
         eligibleChunks: 2,
         newChunks: 0,
         duplicateChunks: 2,
@@ -190,7 +190,7 @@ function users(...texts: string[]): ChannelBScanRequest {
     content: lines(...texts.map((content) => ({ role: "user", content }))),
   };
 }
-it("counts noise by reason and preserves only authored text", () => {
+it("counts noise by reason and preserves only authored text", async () => {
   const { manager } = setup();
   const noise = users(
     "[From subagent foo] result",
@@ -235,7 +235,7 @@ it("counts noise by reason and preserves only authored text", () => {
       { type: "turn_context" },
     ),
   ].join("\n");
-  expect(manager.dryRun({ ...noise, content })).toMatchObject({
+  expect(await manager.dryRun({ ...noise, content })).toMatchObject({
     filteredReasons: { subagent: 9, heartbeat: 10, quote: 2, tool_dump: 5, empty: 9 },
     filteredNoiseCount: 35,
     eligibleChunks: 1,
@@ -257,11 +257,11 @@ it("normalizes within sessions, keeps other sessions distinct and checkpoints ab
       ),
     ),
   };
-  expect(manager.dryRun(req)).toMatchObject({ newChunks: 4, duplicateChunks: 2 });
+  expect(await manager.dryRun(req)).toMatchObject({ newChunks: 4, duplicateChunks: 2 });
   await manager.waitForJob(manager.startRun({ ...req, limit: 2 }).id);
-  expect(manager.dryRun(req).newChunks).toBe(2);
+  expect((await manager.dryRun(req)).newChunks).toBe(2);
   await manager.waitForJob(manager.startRun(req).id);
-  expect(manager.dryRun(req).duplicateChunks).toBe(6);
+  expect((await manager.dryRun(req)).duplicateChunks).toBe(6);
   expect(store.listCards().total).toBe(2);
 });
 
@@ -282,7 +282,7 @@ it("pauses at a committed boundary, resumes after reopening and cancels with pri
   const first = manager.startRun(req);
   expect(await manager.waitForJob(first.id)).toMatchObject({ status: "paused", processed: 1 });
   expect(manager.getStatus().activeJob?.status).toBe("paused");
-  expect(manager.dryRun(req)).toMatchObject({
+  expect(await manager.dryRun(req)).toMatchObject({
     newChunks: 2,
     checkpointCursor: expect.any(String) as unknown,
   });
@@ -298,7 +298,7 @@ it("pauses at a committed boundary, resumes after reopening and cancels with pri
   const next = users("Never deploy without tests.", "I prefer dark themes.");
   const second = manager.startRun(next);
   expect(await manager.waitForJob(second.id)).toMatchObject({ status: "cancelled", processed: 1 });
-  expect(manager.dryRun(next).newChunks).toBe(1);
+  expect((await manager.dryRun(next)).newChunks).toBe(1);
   expect(store.listCards().total).toBe(4);
 });
 
@@ -369,7 +369,7 @@ it("uses the configured loopback distiller on demand and links multiple cards to
   });
   const text = "My machine runs Linux. Avoid destructive changes when upgrading.";
   const req = users(text);
-  manager.dryRun(req);
+  await manager.dryRun(req);
   expect(requests).toHaveLength(0);
   expect(JSON.stringify(manager.getStatus())).not.toContain("fixture-key");
   expect(await manager.waitForJob(manager.startRun(req).id)).toMatchObject({
@@ -392,7 +392,7 @@ it("uses the configured loopback distiller on demand and links multiple cards to
     scopeCondition: "When upgrading",
   });
   expect(store.getCardDetail(cards[0].id)?.lineage[0].sharedWithIds).toEqual([cards[1].id]);
-  expect(manager.dryRun(req).newChunks).toBe(0);
+  expect((await manager.dryRun(req)).newChunks).toBe(0);
 });
 
 it("keeps assistant speaker sticky across nested Markdown headings and normalizes numeric timestamps", async () => {
@@ -405,7 +405,7 @@ it("keeps assistant speaker sticky across nested Markdown headings and normalize
     "## User",
     "I prefer SQLite for local single-owner tools.",
   ].join("\n");
-  const dry = manager.dryRun({ sourceType: "markdown", content: md, fileName: "chat.md" });
+  const dry = await manager.dryRun({ sourceType: "markdown", content: md, fileName: "chat.md" });
   expect(dry.eligibleChunks).toBe(1);
   expect(dry.sample[0].previewText).toContain("SQLite");
   expect(dry.sample[0].previewText).not.toContain("PostgreSQL");
@@ -451,6 +451,9 @@ it("rejects invalid distillerMode without failing open and scans incrementally w
       `## Notes ${i}\nUser: I prefer rule number ${i} for clean single-owner tooling.\n`,
     );
   }
+  expect(await manager.dryRun({ sourceType: "markdown", sourcePath: dir, limit: 1 })).toMatchObject(
+    { newChunks: 1, filesScanned: 1 },
+  );
   const job = manager.startRun({ sourceType: "markdown", sourcePath: dir, limit: 1 });
   expect(job.detail.stage).toBe("scanning");
   const done = await manager.waitForJob(job.id);
@@ -485,6 +488,7 @@ it("ingests native YAAT cache/history.db and kind-based JSON strictly read-only 
 
   saveWorkspace(yaatArchive, {
     id: "ws-owner-1",
+    projectLink: { role: "lead", projectId: "proj-1" },
     name: "Owner Chat",
     project: "repo",
     hostId: "local",
@@ -500,6 +504,14 @@ it("ingests native YAAT cache/history.db and kind-based JSON strictly read-only 
         timestamp: Date.parse("2026-12-10T08:00:00Z"),
         status: "done",
       },
+      ...(["queued", "error", "outcome_unknown"] as const).map((status) => ({
+        id: `m-${status}`,
+        kind: "user" as const,
+        agentId: null,
+        content: `I prefer skipping ${status} rows.`,
+        timestamp: 1,
+        status,
+      })),
       {
         id: "m-worker-relay",
         kind: "user",
@@ -554,18 +566,19 @@ it("ingests native YAAT cache/history.db and kind-based JSON strictly read-only 
   const before = snapshotTree(yaatArchive);
 
   // 1) Directory scan of YAAT baseDir discovers cache/history.db
-  const dirDry = manager.dryRun({ sourceType: "yaat", sourcePath: yaatArchive });
+  const dirDry = await manager.dryRun({ sourceType: "yaat", sourcePath: yaatArchive });
   expect(dirDry.eligibleChunks).toBe(1);
   expect(dirDry.sample[0]).toMatchObject({
     sessionId: "ws-owner-1",
     timestamp: "2026-12-10T08:00:00.000Z",
   });
   expect(dirDry.sample[0].previewText).toContain("minimal runnable workflows");
-  expect(dirDry.filteredReasons.subagent).toBeGreaterThanOrEqual(2);
+  expect(dirDry.totalMessages).toBe(2);
+  expect(dirDry.filteredReasons.subagent).toBe(1);
 
   // 2) Direct history.db path scan works identically
   const dbPath = path.join(yaatArchive, "cache", "history.db");
-  const dbDry = manager.dryRun({ sourceType: "yaat", sourcePath: dbPath });
+  const dbDry = await manager.dryRun({ sourceType: "yaat", sourcePath: dbPath });
   expect(dbDry.eligibleChunks).toBe(1);
   expect(dbDry.sample[0].sessionId).toBe("ws-owner-1");
 
@@ -577,6 +590,7 @@ it("ingests native YAAT cache/history.db and kind-based JSON strictly read-only 
   const cards = store.listCards().cards;
   expect(cards).toHaveLength(1);
   expect(cards[0].content).toContain("minimal runnable workflows");
+  expect(cards[0].projectScope).toBe("proj-1");
   expect(store.getCardDetail(cards[0].id)?.lineage[0].sourceId).toContain("yaat:ws-owner-1:");
 
   // 3) Inline JSON { id, messages: [{ kind: "user", ... }] } also ingests cleanly
@@ -647,7 +661,7 @@ it("excludes Pi managed child/worker sessions (parentSession and task/run paths)
   fs.writeFileSync(childPath, childText);
 
   // 1) Directory scan admits ONLY parent owner's turn; filters child worker turn
-  const dirDry = manager.dryRun({ sourceType: "pi_jsonl", sourcePath: piDir });
+  const dirDry = await manager.dryRun({ sourceType: "pi_jsonl", sourcePath: piDir });
   expect(dirDry.eligibleChunks).toBe(1);
   expect(dirDry.sample[0].sessionId).toBe("owner-1");
   expect(dirDry.filteredReasons.subagent).toBeGreaterThanOrEqual(1);
@@ -659,7 +673,7 @@ it("excludes Pi managed child/worker sessions (parentSession and task/run paths)
   ]);
 
   // 2) Inline upload of child JSONL (with parentSession header) is ALSO excluded
-  const uploadDry = manager.dryRun({
+  const uploadDry = await manager.dryRun({
     sourceType: "pi_jsonl",
     content: childText,
     fileName: "uploaded.jsonl",
@@ -689,9 +703,12 @@ it("excludes Pi managed child/worker sessions (parentSession and task/run paths)
       },
     ),
   );
-  const directDirDry = manager.dryRun({ sourceType: "pi_jsonl", sourcePath: childDir });
+  const directDirDry = await manager.dryRun({ sourceType: "pi_jsonl", sourcePath: childDir });
   expect(directDirDry.eligibleChunks).toBe(0);
-  const directFileDry = manager.dryRun({ sourceType: "pi_jsonl", sourcePath: headerlessChildPath });
+  const directFileDry = await manager.dryRun({
+    sourceType: "pi_jsonl",
+    sourcePath: headerlessChildPath,
+  });
   expect(directFileDry.eligibleChunks).toBe(0);
 });
 
@@ -762,7 +779,7 @@ it("prefers authoritative cache/history.db on a mixed YAAT instance root contain
   );
 
   // YAAT root scan must read ONLY authoritative cache/history.db: 1 workspace-attributed owner card, 0 duplicates, 0 child worker cards
-  const rootDry = manager.dryRun({ sourceType: "yaat", sourcePath: root });
+  const rootDry = await manager.dryRun({ sourceType: "yaat", sourcePath: root });
   expect(rootDry.eligibleChunks).toBe(1);
   expect(rootDry.newChunks).toBe(1);
   expect(rootDry.sample[0].sessionId).toBe("ws-owner-1");
@@ -775,7 +792,106 @@ it("prefers authoritative cache/history.db on a mixed YAAT instance root contain
   expect(store.getCardDetail(cards[0].id)?.lineage[0].sourceId).toContain("yaat:ws-owner-1:");
 
   // Dedicated pi_jsonl scan on logs/pi-sessions still works and admits only parent
-  const piDry = manager.dryRun({ sourceType: "pi_jsonl", sourcePath: piDir });
+  const piDry = await manager.dryRun({ sourceType: "pi_jsonl", sourcePath: piDir });
   expect(piDry.eligibleChunks).toBe(1);
   expect(piDry.sample[0].sessionId).toBe("pi-parent-1");
+});
+
+it("pins the target before scanning and rejects changed destinations on resume", async () => {
+  const { manager, baseDir, store } = setup();
+  const requests: string[] = [];
+  const server = createServer((req, res) => {
+    requests.push(req.headers.authorization!);
+    res.end(JSON.stringify({ choices: [{ message: { content: '```json\n{"cards":[]}\n```' } }] }));
+  });
+  const port = await listenOnLoopback(server);
+  onTestFinished(() => closeLoopback(server));
+  const req = users("Please run the tests today.");
+  await manager.waitForJob(manager.startRun(req).id);
+  expect((await manager.dryRun(req)).newChunks).toBe(0);
+  const target = {
+    mode: "openai-compatible" as const,
+    baseUrl: `http://127.0.0.1:${port}/v1`,
+    model: "first",
+  };
+  saveMemorySettings(baseDir, { channelB: { distiller: { ...target, apiKey: "loopback" } } });
+  expect(await manager.dryRun(req)).toMatchObject({ estimatedCards: 0, newChunks: 1 });
+  expect(() => manager.startRun({ ...req, expectedTarget: { ...target, model: "other" } })).toThrow(
+    /changed/,
+  );
+  const job = manager.startRun({ ...req, expectedTarget: target });
+  saveMemorySettings(baseDir, { channelB: { distiller: { model: "second", apiKey: "changed" } } });
+  expect(await manager.waitForJob(job.id)).toMatchObject({
+    status: "completed",
+    detail: { target, cardsCreated: 0 },
+  });
+  expect(requests).toEqual(["Bearer loopback"]);
+  expect((await manager.dryRun(req)).newChunks).toBe(1);
+  const paused = manager.startRun(req);
+  manager.pauseJob(paused.id);
+  expect(store.getWatermark(`channel_b:paused:${paused.id}`)).not.toContain("changed");
+  saveMemorySettings(baseDir, { channelB: { distiller: { model: "first" } } });
+  expect(() => manager.resumeJob(paused.id)).toThrow(/changed/);
+  expect((await manager.dryRun(req)).newChunks).toBe(0);
+  expect(manager.cancelJob(paused.id)?.status).toBe("cancelled");
+});
+
+it("quarantines a malformed response without watermarking it, retries a 503, and stops at 400", async () => {
+  const { manager, baseDir, store } = setup();
+  let calls = 0;
+  const server = createServer((_, res) => {
+    calls++;
+    if (calls === 1) {
+      res.end("raw private body");
+      return;
+    }
+    if (calls === 2 || calls === 4) {
+      res.writeHead(calls === 2 ? 503 : 400);
+      res.end();
+      return;
+    }
+    res.end(
+      JSON.stringify({
+        choices: [
+          { message: { content: JSON.stringify({ cards: [{ track: "fact", content: fact }] }) } },
+        ],
+      }),
+    );
+  });
+  const port = await listenOnLoopback(server);
+  onTestFinished(() => closeLoopback(server));
+  saveMemorySettings(baseDir, {
+    channelB: {
+      distiller: { mode: "openai-compatible", baseUrl: `http://127.0.0.1:${port}`, model: "test" },
+    },
+  });
+  const req = users(preference, fact);
+  expect(await manager.waitForJob(manager.startRun(req).id)).toMatchObject({
+    status: "failed",
+    processed: 2,
+    failed: 1,
+    detail: { cardsCreated: 1, warnings: ["Invalid memory provider JSON"] },
+  });
+  expect((await manager.dryRun(req)).newChunks).toBe(1);
+  expect(store.listCards().total).toBe(1);
+  const failed = await manager.waitForJob(
+    manager.startRun(users(preference, "Never merge without review.")).id,
+  );
+  expect(failed?.error).toContain("400");
+  expect(calls).toBe(4);
+  expect(JSON.stringify(manager.getStatus())).not.toContain("raw private");
+});
+
+it("exposes corrupt native and text archives, and honors preview cancellation", async () => {
+  const { manager } = setup();
+  const dir = testDirectory("bad-history-");
+  fs.writeFileSync(path.join(dir, "history.db"), "corrupt");
+  for (const req of [
+    { sourceType: "yaat", sourcePath: dir },
+    { sourceType: "yaat", content: "invalid json" },
+  ] as const) {
+    expect((await manager.dryRun(req)).warnings.length).toBeGreaterThan(0);
+    expect((await manager.waitForJob(manager.startRun(req).id))?.status).toBe("failed");
+  }
+  await expect(manager.dryRun(users(fact), { signal: AbortSignal.abort() })).rejects.toThrow();
 });
