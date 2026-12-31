@@ -38,13 +38,17 @@ function Version({ label, title, content }: { label: string; title: string; cont
   );
 }
 function Counts({ run }: { run: SleepRunSummary }) {
-  if (run.processedClusters !== undefined)
+  if (run.processedClusters !== undefined) {
+    const scanned = run.scannedFacts + run.scannedBehaviors;
     return (
       <p className="mem-muted">
-        Scanned {run.scannedFacts} Facts and {run.scannedBehaviors} Behaviors. Processed{" "}
-        {run.processedClusters} / {run.clustersFound} clusters. No changes applied.
+        {scanned > 0 && `Scanned ${run.scannedFacts} Facts and ${run.scannedBehaviors} Behaviors. `}
+        {run.clustersFound > 0 &&
+          `Processed ${run.processedClusters} / ${run.clustersFound} clusters. `}
+        No changes applied.
       </p>
     );
+  }
   return (
     <div className="mem-sleep-counts">
       <Metric label="Candidate clusters" value={run.clustersFound} />

@@ -208,9 +208,10 @@ function environmentExtract(url: string, model: string): StoredMemorySettings["e
 }
 
 function extractError(extract: StoredMemorySettings["extract"]) {
-  return extract.source === "environment" && !extract.baseUrl
+  if (extract.mode === "offline" || (extract.baseUrl && extract.model)) return null;
+  return extract.source === "environment"
     ? "Invalid YAAT_MEMORY_EXTRACT_BASE_URL. Use an HTTP(S) URL without credentials, query or fragment."
-    : null;
+    : "Extraction endpoint or model is missing.";
 }
 
 function merge(patch: MemorySettingsPatch, current?: StoredMemorySettings): StoredMemorySettings {
@@ -351,8 +352,10 @@ export function resolveChannelBDistillerApiKey(stored: StoredMemorySettings): st
 
 export function resolveExtractTarget(baseDir: string): MemoryTarget & { apiKey: string | null } {
   const { extract } = loadStoredMemorySettings(baseDir);
-  const error = extractError(extract);
-  if (error) throw new RangeError(error);
+  if (extract.source === "environment") {
+    const error = extractError(extract);
+    if (error) throw new RangeError(error);
+  }
   return {
     mode: extract.mode,
     baseUrl: extract.baseUrl,

@@ -1362,6 +1362,10 @@ it("isolates an invalid Extract environment URL and lets settings opt out", asyn
   expect(JSON.stringify(settings)).not.toMatch(/secret|memory-settings\.json/);
   expect(fs.readFileSync(yaatLayout(dir).memorySettingsFile, "utf8")).not.toContain("extract");
   expect(() => resolveExtractTarget(dir)).toThrow(/YAAT_MEMORY_EXTRACT_BASE_URL/);
+  const edited = saveMemorySettings(testDirectory("memory-incomplete-"), {
+    extract: { model: "other" },
+  });
+  expect(edited.extract.lastError).toContain("endpoint or model is missing");
   await svc.updateSettings({ extract: { mode: "offline" } });
   expect(svc.getSettings().settings.extract).toMatchObject({
     source: "settings",

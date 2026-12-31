@@ -232,15 +232,19 @@ it("previews and applies the original archive's inferred project restrictions se
       await library.getByText("Zero writes").waitFor();
       await library.getByRole("button", { name: "Settings" }).click();
       expect(await shared.getByLabel("Endpoint Base URL").inputValue()).toBe("http://127.0.0.1/v1");
-      await library.getByRole("button", { name: "Save settings" }).click();
+      const sleepRefresh = () =>
+        page.waitForResponse((res) => res.url().endsWith("/api/memory/sleep/status"));
+      await Promise.all([
+        sleepRefresh(),
+        library.getByRole("button", { name: "Save settings" }).click(),
+      ]);
       await library.getByText("Settings saved.").waitFor();
       expect(memory.getSettings().settings.shared.baseUrl).toBe("http://127.0.0.1/v1");
       // Exercise a second client updating settings, not a simulated event.
-      const refreshed = page.waitForResponse((res) =>
-        res.url().endsWith("/api/memory/sleep/status"),
-      );
-      await memory.updateSettings({ shared: { baseUrl: "http://127.0.0.1/v1" } });
-      await refreshed;
+      await Promise.all([
+        sleepRefresh(),
+        memory.updateSettings({ shared: { baseUrl: "http://127.0.0.1/v1" } }),
+      ]);
       expect(await library.getByText("Settings saved.").isVisible()).toBe(true);
       await library.getByRole("button", { name: "Sandbox" }).click();
       await library.getByRole("button", { name: "Local preview" }).click();
