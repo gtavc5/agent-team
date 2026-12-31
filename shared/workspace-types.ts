@@ -133,6 +133,22 @@ export interface MessageQuote {
   anchorStale?: boolean;
 }
 
+export interface MessageMemoryEntry {
+  cardId: string;
+  version: number;
+  title: string;
+  action: "injected" | "updated" | "revoked";
+}
+
+export interface MessageMemorySummary {
+  traceId: string;
+  /** All active cards in this reply's context, including earlier deliveries. */
+  active: number;
+  entries: MessageMemoryEntry[];
+  fallback?: "timeout" | "unavailable";
+  vectorMs?: number;
+}
+
 export interface WireMessage {
   reviewProxy?: {
     projectId: string;
@@ -175,6 +191,7 @@ export interface WireMessage {
   fast?: boolean;
   model?: string;
   context?: ContextUsage | null;
+  memory?: MessageMemorySummary;
   thinking?: ThinkingStats;
   detail?: "summary";
   liveThinking?: string;

@@ -18,6 +18,7 @@ import type { ServerWsMessage } from "../../../shared/ws-protocol";
 import { nativeTape, summary } from "./native-tools";
 import { closeHistory, saveWorkspace, saveIndex, loadAll } from "../../src/workspace/state";
 import { PiSession } from "../../src/session/pi";
+import { testDirectory } from "../unit/helpers/temp-directory";
 import { join } from "node:path";
 import { messageSegments } from "../../../webview/src/chat/messageSegments";
 import { splitEvents } from "../../../webview/src/chat/events";
@@ -55,7 +56,12 @@ async function replayBroadcast(backend: Backend, name: string) {
   return captureBroadcast(backend, rec, await loadFixture(backend, name));
 }
 
-async function captureBroadcast(backend: Backend, rec: Recording, fixture: Fixture) {
+async function captureBroadcast(
+  backend: Backend,
+  rec: Recording,
+  fixture: Fixture,
+  onQuestion?: (ws: Workspace) => void,
+) {
   const frames: Frame[] = [];
   const liveAgents = new Map<string, AgentRuntimeInfo>();
   const at = () => Date.now();
@@ -108,6 +114,7 @@ async function captureBroadcast(backend: Backend, rec: Recording, fixture: Fixtu
   };
   const replayed = await replaySnap(backend, rec, fixture, cb, undefined, undefined, (name, ws) => {
     if (name !== "afterStop" && name !== "questionOpen") return;
+    if (name === "questionOpen") onQuestion?.(ws);
     heldParity = { live: clone(frames), reopened: reconnectFrames(ws) };
   });
   return {
@@ -244,6 +251,59 @@ describe("broadcast parity", () => {
     const clear = live.at(-1)!;
     expect(clear).toMatchObject({ kind: "system", systemKind: "context_cleared" });
     expect(isContextClearedMessage(clear)).toBe(true);
+  });
+
+  it("merges streaming and late recall plans across live delivery, reconnect and history.db", async () => {
+    const first = { cardId: "one", version: 1, title: "First", action: "injected" as const };
+    const second = { ...first, cardId: "two", title: "Second" };
+    const initial = {
+      traceId: "plan1",
+      active: 2,
+      entries: [first, second],
+      fallback: "timeout" as const,
+      vectorMs: 1801,
+    };
+    const name = "panel-question-roundtrip";
+    const { frames, workspace, workspaceState } = await captureBroadcast(
+      "pi",
+      readRecording(recordingPath("pi", name)),
+      await loadFixture("pi", name),
+      (ws) => {
+        const streaming = ws.messages.find((m) => m.kind === "agent" && m.status === "streaming")!;
+        ws.recordMemory(streaming.agentId!, initial, undefined);
+        expect(streaming.memory).toBeUndefined();
+        ws.recordMemory(streaming.agentId!, initial, ws.agentInput(streaming.agentId!));
+      },
+    );
+    const reply = workspace.messages.filter((m) => m.kind === "agent").at(-1)!;
+    expect(reply.status).toBe("done");
+    expect(clientFold(frames, "each").msgs.find((m) => m.id === reply.id)?.memory).toEqual(initial);
+    const update = { ...first, version: 2, action: "updated" as const };
+    workspace.recordMemory(
+      reply.agentId!,
+      {
+        traceId: "plan2",
+        active: 3,
+        entries: [update],
+        vectorMs: 2,
+      },
+      workspace.agentInput(reply.agentId!),
+    );
+    const expected = { traceId: "plan2", active: 3, entries: [second, update], vectorMs: 2 };
+    for (const batch of [frames, reconnectFrames(workspace)]) {
+      expect(clientFold(batch, "each").msgs.find((m) => m.id === reply.id)?.memory).toEqual(
+        expected,
+      );
+    }
+    const dir = testDirectory("memory-history-");
+    onTestFinished(() => closeHistory(dir));
+    saveWorkspace(dir, { ...workspaceState, messages: workspace.messages });
+    saveIndex(dir, [workspaceState.id]);
+    closeHistory(dir);
+    const [reloaded] = loadAll(dir);
+    expect(summarizeMessages(reloaded.messages!).find((m) => m.id === reply.id)?.memory).toEqual(
+      expected,
+    );
   });
 
   it("keeps native cards and media warnings identical on the wire and in reopened history", async () => {

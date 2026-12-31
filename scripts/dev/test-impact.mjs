@@ -88,6 +88,7 @@ export const domains = {
     /\/memory\//i,
     "service/tests/unit/memory-store.test.ts",
     "webview/tests/memory-panel.test.tsx",
+    browser("reply-context-memory"),
     e2e("journey-memory"),
   ],
   reader: [

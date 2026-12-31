@@ -160,6 +160,8 @@ export class Server {
         config: this.config.memory,
         sessionState: (workspaceId, agentId) => this.registry.any(workspaceId)?.agents.get(agentId),
         persistSession: (workspaceId) => this.residency.schedule(workspaceId),
+        onTurnSettled: (workspaceId, agentId, summary, owner) =>
+          this.registry.any(workspaceId)?.recordMemory(agentId, summary, owner),
         onEvent: (event) => this.wsHub.broadcastUI({ type: "memory_event", event }),
       });
     applyRuntimeEnvironment(this.config.server.proxy);

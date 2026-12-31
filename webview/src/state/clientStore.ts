@@ -1427,6 +1427,7 @@ export class ClientStore {
                 ...(m.kind === "user" && { pendingDelivery }),
                 ...(events && { events }),
                 ...(context !== undefined && { context }),
+                ...(msg.memory && { memory: msg.memory }),
                 ...(effort && { effort }),
                 ...(thinking && { thinking }),
               }),

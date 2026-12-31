@@ -754,31 +754,36 @@ it("compares consecutive SDK request payload bytes and reports recorded usage vi
   const [user, reply] = recordedMessages("extension-ui-dialog");
   if (user.role !== "user" || reply.role !== "assistant") throw Error("Missing recorded exchange");
   vi.stubEnv("YAAT_MEMORY_EMBED_API_KEY", undefined);
-  // The first vector lookup fails immediately. The next stalls beyond the panel deadline.
+  // The second request outlives the vector wait but not the turn memo.
   let requests = 0;
-  let cancelled = false;
+  let completeLate!: () => void;
+  let completed = false;
   const endpoint = createHttpServer((req, res) => {
     req.resume();
     if (++requests === 1) res.writeHead(400).end();
-    else
-      res.on("close", () => {
-        cancelled = true;
-      });
+    else if (requests === 2) {
+      completeLate = () => {
+        res.once("finish", () => {
+          completed = true;
+        });
+        res.end(JSON.stringify({ data: [{ embedding: [1, 0] }] }));
+      };
+    } else res.writeHead(400).end();
   });
   const embedPort = await listenOnLoopback(endpoint);
   onTestFinished(() => {
     endpoint.closeAllConnections();
     return closeLoopback(endpoint);
   });
-  await memory.updateSettings({
-    embedderMode: "openai-compatible",
-    openaiCompatible: { baseUrl: `http://127.0.0.1:${embedPort}/v1`, model: "test" },
-  });
   memory.createCard({ track: "behavior", content: "长期记忆", alwaysOnCore: true });
   const indexed = memory.createCard({
     track: "behavior",
     title: contentText(user.content),
     content: "Compute the answer and return a number.",
+  });
+  await memory.updateSettings({
+    embedderMode: "openai-compatible",
+    openaiCompatible: { baseUrl: `http://127.0.0.1:${embedPort}/v1`, model: "test" },
   });
   memory.store.upsertEmbeddingsBatch([
     {
@@ -841,7 +846,10 @@ it("compares consecutive SDK request payload bytes and reports recorded usage vi
   }
   const turns = () => memory.recall.trace("room", "owner").turns;
   await vi.waitFor(() => expect(turns()).toHaveLength(2));
-  await vi.waitFor(() => expect(cancelled).toBe(true));
+  completeLate();
+  await vi.waitFor(() => expect(completed).toBe(true));
+  await runner.emitContext(sessionManager.buildSessionProjection().messages);
+  expect(requests).toBe(2);
   const [a, b] = payloads;
   const stable = a.findIndex((byte, i) => byte !== b[i]);
   expect(stable).toBeGreaterThan(0);

@@ -337,6 +337,7 @@ export type AgentDispatchPhase =
       readonly input?: Message;
       writeClaimed: boolean;
       replied: boolean;
+      memory?: Message["memory"];
       deliveryTimer?: ReturnType<typeof setTimeout>;
     }
   | { readonly kind: "probing_recovery" };

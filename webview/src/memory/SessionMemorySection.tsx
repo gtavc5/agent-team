@@ -479,11 +479,13 @@ export function SessionMemorySection({
                   )}
                   {turn.vectorFallback && (
                     <p className="mem-muted">
-                      {turn.vectorFallback === "timeout"
-                        ? "Semantic search timed out."
-                        : "Semantic search unavailable."}{" "}
-                      Used text search.
+                      Text search only — semantic search{" "}
+                      {turn.vectorFallback === "timeout" ? "timed out" : "unavailable"}
+                      {turn.vectorMs != null && ` (${turn.vectorMs} ms)`}.
                     </p>
+                  )}
+                  {!turn.vectorFallback && turn.vectorMs != null && (
+                    <p className="mem-muted tnum">Semantic lookup: {turn.vectorMs} ms</p>
                   )}
                   {turn.entries.map(renderEntry)}
                 </Disclosure>

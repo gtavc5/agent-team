@@ -1,4 +1,4 @@
-import type { AgentState, DeliveredMemory } from "../workspace/types";
+import type { AgentState, DeliveredMemory, TurnInput } from "../workspace/types";
 import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
 import type {
@@ -10,6 +10,7 @@ import type {
   MemoryTraceTurn,
   SessionMemoryTrace,
 } from "../../../shared/memory";
+import type { MessageMemoryEntry, MessageMemorySummary } from "../../../shared/workspace-types";
 import type { PanelToolset, MemoryPlan } from "../session/panel-tools";
 import { replayTextTokens } from "../session/pi-token-estimate";
 import { resolveMemoryCandidate, type MemoryCandidateSearch } from "./candidate-resolution";
@@ -26,12 +27,14 @@ import type { MemoryStore } from "./store";
 interface RecallHost {
   readonly retrieval: MemoryRetrievalSettings;
   store: MemoryStore;
-  embedder: QueryEmbedder;
+  embedder: QueryEmbedder & { getStatusSync?(): { mode: string } };
   createCard(input: MemoryCardCreate): MemoryCard;
   deleteCard(id: string): boolean;
 }
 
-type SessionState = Pick<AgentState, "memoryBlockedIds" | "memoryDelivery" | "clearCount">;
+type SessionState = Pick<AgentState, "memoryBlockedIds" | "memoryDelivery" | "clearCount"> & {
+  turns?: { input?: TurnInput };
+};
 type Changes = Map<string, DeliveredMemory | null>;
 // Hard deletion and reimport can reuse even an explicit ID and version.
 // Compare the rendered projection without persisting the private text.
@@ -46,10 +49,16 @@ export interface RecallOptions {
   onEvent?: (event: MemoryWsEvent) => void;
   sessionState?: (workspaceId: string, agentId: string) => SessionState | undefined;
   persistSession?: (workspaceId: string) => void;
+  onTurnSettled?: (
+    workspaceId: string,
+    agentId: string,
+    summary: MessageMemorySummary,
+    owner?: TurnInput,
+  ) => void;
 }
 
 interface History {
-  pending?: { turn: MemoryTraceTurn; changes: Changes };
+  pending?: { turn: MemoryTraceTurn; changes: Changes; owner?: TurnInput };
   epoch?: string;
   clearCount?: number;
   core?: MemoryTraceEntry[];
@@ -254,6 +263,37 @@ export class SessionRecall {
       state.memoryDelivery = { epoch, cards: [...cards] };
       this.options.persistSession?.(workspaceId);
     };
+    const settle = (
+      state: SessionState,
+      { turn, owner }: NonNullable<History["pending"]>,
+      turnEpoch?: string,
+    ) => {
+      if (!this.options.onTurnSettled) return;
+      const entries = new Map<string, MessageMemoryEntry>();
+      for (const { cardId, version, title, action } of turn.entries) {
+        if (action === "skipped") continue;
+        entries.set(cardId, { cardId, version, title: title.slice(0, 80), action });
+      }
+      // Pi rebuilds the full projection on each request. Stateful providers
+      // send only deltas, so count their acknowledged ledger before truncation.
+      const active = turnEpoch
+        ? state.memoryDelivery?.epoch === turnEpoch
+          ? state.memoryDelivery.cards.length
+          : 0
+        : [...entries.values()].filter((e) => e.action !== "revoked").length;
+      this.options.onTurnSettled(
+        workspaceId,
+        agentId,
+        {
+          traceId: turn.id,
+          active,
+          entries: [...entries.values()].slice(-12),
+          ...(turn.vectorFallback && { fallback: turn.vectorFallback }),
+          ...(turn.vectorMs !== undefined && { vectorMs: turn.vectorMs }),
+        },
+        owner,
+      );
+    };
     return {
       memory: async (request, target) => {
         if (target !== agentId) return;
@@ -309,6 +349,7 @@ export class SessionRecall {
               history.epoch = request.epoch;
               history.core = turn.entries;
               history.pending = undefined;
+              settle(state, pending, history.epoch);
               return;
             }
           }
@@ -321,6 +362,12 @@ export class SessionRecall {
             history.core = undefined;
           }
           history.turns.unshift(turn);
+          settle(state, pending, history.epoch);
+          // Only the detailed, session-local trace may use card prose as a title.
+          for (const row of turn.entries) {
+            if (row.action === "revoked" && !row.title)
+              row.title = row.content.split("\n")[0] || "Previous memory";
+          }
           history.turns.length = Math.min(history.turns.length, 20);
           this.options.onEvent?.({ kind: "trace_changed", workspaceId, agentId });
           return;
@@ -334,7 +381,9 @@ export class SessionRecall {
           stablePrefixBytes: null,
         };
         const changes: Changes = new Map();
-        history.pending = { turn, changes };
+        // The receipt can cross into another dispatch. Retain the input whose
+        // reply list will be filled when the provider accepts this prompt.
+        history.pending = { turn, changes, owner: state.turns?.input };
         const epoch = request.kind === "plan" ? request.epoch : undefined;
         if (history.epoch !== epoch) history.core = undefined;
         history.epoch = epoch;
@@ -530,7 +579,12 @@ export class SessionRecall {
               skipped,
               // Share one budget across query views. Leave room inside Pi's 2500 ms
               // panel request for lexical ranking, Core and the bridge round trip.
-              vectorDeadline: AbortSignal.timeout(1000),
+              vectorDeadline: AbortSignal.timeout(
+                this.service.embedder.getStatusSync?.().mode === "openai-compatible" ? 1800 : 1000,
+              ),
+              onVectorTime: (ms) => {
+                turn.vectorMs = ms;
+              },
               vectorMemo,
               onVectorFallback: (reason) => {
                 turn.vectorFallback = reason;
@@ -589,7 +643,7 @@ export class SessionRecall {
         version,
         action: "revoked",
         reason,
-        title: prior?.title || prior?.content.split("\n")[0] || "Previous memory",
+        title: prior?.title ?? "",
         content: prior?.content ?? "",
       });
     };

@@ -1,13 +1,19 @@
 import { createServer } from "node:http";
 import { expect, it, onTestFinished, vi } from "vitest";
-import { MemoryService } from "../../src/memory/service";
+import { MemoryService, type MemoryServiceOptions } from "../../src/memory/service";
+import type { MessageMemorySummary } from "../../../shared/workspace-types";
+import { searchMemories, type QueryVectorMemo } from "../../src/memory/retrieval";
 import { cardContentHash } from "../../src/memory/render";
 import { closeLoopback, listenOnLoopback } from "./helpers/http-test-scenarios";
+import { deferred } from "./helpers/async";
 import { testDirectory } from "./helpers/temp-directory";
 
-function setup() {
+function setup(onTurnSettled?: MemoryServiceOptions["onTurnSettled"]) {
   const state = {};
-  const service = new MemoryService(testDirectory("memory-recall-"), { sessionState: () => state });
+  const service = new MemoryService(testDirectory("memory-recall-"), {
+    sessionState: () => state,
+    onTurnSettled,
+  });
   onTestFinished(() => service.close());
   return service;
 }
@@ -68,17 +74,56 @@ it("projects scoped Core usage with the same framing, omissions and overflow as 
   expect(trace().coreUsage).toMatchObject({ usedChars: 0, overflowIds: [] });
 });
 
-it("uses the completed vector view when the other times out, and re-ranks without resending unchanged prose", async () => {
-  const service = setup();
-  const queries: string[] = [];
+it("keeps the plan's reply owner when an acknowledgement arrives after the next dispatch", async () => {
+  const input = { id: "first", replies: ["reply-1"] };
+  const state = { turns: { input } };
+  const settled = vi.fn<NonNullable<MemoryServiceOptions["onTurnSettled"]>>();
+  const service = new MemoryService(testDirectory("memory-owner-"), {
+    sessionState: () => state,
+    onTurnSettled: settled,
+  });
+  onTestFinished(() => service.close());
+  await service.updateSettings({ embedderMode: "fts-only" });
+  service.createCard({
+    track: "behavior",
+    title: "t".repeat(90),
+    content: "Private text",
+    alwaysOnCore: true,
+  });
+  const request = service.recall.tools("w", "a", undefined, () => true).memory!;
+  const result = (await request({ ...plan, epoch: "acp" }, "a"))!;
+  state.turns.input = { id: "second", replies: [] };
+  await request({ kind: "delivered", epoch: "acp", traceId: result.traceId, injected: true }, "a");
+  const [, , summary, owner] = settled.mock.calls[0];
+  expect(owner).toBe(input);
+  expect(summary.entries[0].title).toBe("t".repeat(80));
+  expect(JSON.stringify(summary)).not.toContain("Private text");
+});
+
+it("batches both views, serves lexical results on timeout, and reuses a late HTTP response", async () => {
+  const settled: MessageMemorySummary[] = [];
+  const service = setup((_, __, summary) => settled.push(summary));
+  const queries: string[][] = [];
+  const received = deferred();
+  const release = deferred();
+  const deadline = new AbortController();
+  const timeout = AbortSignal.timeout.bind(AbortSignal);
+  const deadlines = vi
+    .spyOn(AbortSignal, "timeout")
+    .mockImplementation((ms) => (ms === 1800 ? deadline.signal : timeout(ms)));
+  onTestFinished(() => {
+    deadlines.mockRestore();
+  });
   const server = createServer((req, res) => {
     let body = "";
     req.setEncoding("utf8").on("data", (chunk) => (body += chunk));
     req.on("end", () => {
       const { input } = JSON.parse(body) as { input: string[] };
-      queries.push(...input);
-      if (input[0] === "violet") return;
-      res.end(JSON.stringify({ data: [{ embedding: [1, 0] }] }));
+      queries.push(input);
+      received.resolve();
+      void release.promise.then(() =>
+        res.end(JSON.stringify({ data: input.map(() => ({ embedding: [1, 0] })) })),
+      );
     });
   });
   const port = await listenOnLoopback(server);
@@ -97,8 +142,12 @@ it("uses the completed vector view when the other times out, and re-ranks withou
       model: "test",
     },
   });
-  const semantic = service.createCard({ track: "behavior", content: "Amethyst guidance" });
-  service.createCard({ track: "behavior", content: "violet" });
+  // Seed directly so automatic card indexing cannot masquerade as a query.
+  const semantic = service.store.createCard(
+    { track: "behavior", content: "Amethyst guidance" },
+    null,
+  );
+  service.store.createCard({ track: "behavior", content: "violet" }, null);
   service.store.upsertEmbeddingsBatch([
     {
       memoryId: semantic.id,
@@ -120,9 +169,14 @@ it("uses the completed vector view when the other times out, and re-ranks withou
   expect((await recall())?.tail).toBe("");
   expect(queries).toEqual([]);
   query = { id: "first", recentTurns: ["color", "violet"] };
-  const result = (await recall())!;
-  expect(queries.sort()).toEqual(["color\nviolet", "violet"]);
-  expect(result.tail).toContain(semantic.content);
+  const waiting = recall();
+  await received.promise;
+  expect(deadlines).toHaveBeenCalledWith(1800);
+  expect(queries).toEqual([["violet", "color\nviolet"]]);
+  deadline.abort();
+  deadlines.mockRestore();
+  const result = (await waiting)!;
+  expect(result.tail).not.toContain(semantic.content);
   expect(result.tail).toContain("violet");
   await tools.memory!(
     {
@@ -136,13 +190,60 @@ it("uses the completed vector view when the other times out, and re-ranks withou
     },
     "a",
   );
-  expect(service.recall.trace("w", "a").turns[0].vectorFallback).toBe("timeout");
+  const turn = service.recall.trace("w", "a").turns[0];
+  expect(turn.vectorFallback).toBe("timeout");
+  expect(Number.isInteger(turn.vectorMs)).toBe(true);
+  expect(settled).toMatchObject([
+    { active: 1, traceId: result.traceId, fallback: "timeout", vectorMs: turn.vectorMs },
+  ]);
+  release.resolve();
+  expect((await recall())?.tail).toContain(semantic.content);
   service.recall.block("w", "a", semantic.id);
   expect((await recall())?.tail).not.toContain(semantic.content);
-  expect(queries).toHaveLength(2);
+  expect(queries).toHaveLength(1);
   query = { id: "next", recentTurns: ["color"] };
   await recall();
-  expect(queries).toHaveLength(3);
+  expect(queries).toHaveLength(2);
+});
+
+it("keeps the local budget and retries only a failed custom embedding view", async () => {
+  const service = setup();
+  await service.updateSettings({ embedderMode: "local-onnx" });
+  const deadlines = vi.spyOn(AbortSignal, "timeout");
+  onTestFinished(() => {
+    deadlines.mockRestore();
+  });
+  const memory = service.recall.tools("w", "a", undefined, () => true).memory!;
+  await memory(plan, "a");
+  expect(deadlines).toHaveBeenCalledWith(1000);
+  const modelId = service.embedder.getActiveModelId()!;
+  const card = service.createCard({ track: "behavior", content: "Amethyst guidance" });
+  const vector = Float32Array.of(1, 0);
+  service.store.upsertEmbeddingsBatch([
+    { memoryId: card.id, modelId, dimensions: 2, vector, contentHash: cardContentHash(card) },
+  ]);
+  const vectorMemo: QueryVectorMemo = new Map();
+  const queries: string[] = [];
+  const embedder = {
+    getActiveModelId: () => modelId,
+    embedQuery(text: string) {
+      queries.push(text);
+      return queries.length === 1
+        ? Promise.reject(new Error("offline"))
+        : Promise.resolve({ modelId, vector });
+    },
+  };
+  const search = () =>
+    searchMemories(
+      service.store,
+      embedder,
+      service.retrieval,
+      { lastUserTurn: "violet", recentTurns: ["color", "violet"] },
+      { vectorMemo },
+    );
+  expect((await search()).hits.map((hit) => hit.card.id)).toContain(card.id);
+  await search();
+  expect(queries).toEqual(["violet", "color\nviolet", "violet"]);
 });
 
 it("rechecks inherited blocks after vector I/O across Core, ranked results and explicit history", async () => {
@@ -157,13 +258,6 @@ it("rechecks inherited blocks after vector I/O across Core, ranked results and e
   vi.stubEnv("YAAT_MEMORY_EMBED_API_KEY", undefined);
   onTestFinished(() => {
     vi.unstubAllEnvs();
-  });
-  await service.updateSettings({
-    embedderMode: "openai-compatible",
-    openaiCompatible: {
-      baseUrl: `http://127.0.0.1:${port}/v1`,
-      model: "test",
-    },
   });
   const { db } = service.store;
   service.createCard({ id: "source", track: "behavior", content: "review source" });
@@ -184,6 +278,13 @@ it("rechecks inherited blocks after vector I/O across Core, ranked results and e
   derivative("pinned", "source", true);
   const next = derivative("ranked", "pinned", false);
   service.createCard({ id: "other", track: "behavior", content: "review unrelated" });
+  await service.updateSettings({
+    embedderMode: "openai-compatible",
+    openaiCompatible: {
+      baseUrl: `http://127.0.0.1:${port}/v1`,
+      model: "test",
+    },
+  });
   service.store.upsertEmbeddingsBatch([
     {
       memoryId: next.id,
@@ -272,7 +373,9 @@ it.each(["codex", "acp"])(
       clearCount: number;
       memoryDelivery?: import("../../src/workspace/types").AgentState["memoryDelivery"];
     } = { clearCount: 0 };
+    const settled: MessageMemorySummary[] = [];
     const service = new MemoryService(testDirectory("memory-epoch-"), {
+      onTurnSettled: (_, __, summary) => settled.push(summary),
       sessionState: () => state,
     });
     onTestFinished(() => service.close());
@@ -298,9 +401,19 @@ it.each(["codex", "acp"])(
       await request({ kind: "delivered", epoch: context, traceId: delta.traceId, injected }, "a");
       return delta.prefix + delta.tail;
     }
+    if (backend === "codex") {
+      const core = (await request({ kind: "core" }, "a"))!;
+      expect(core.prefix).toContain("[Memory #core v1]");
+      await request({ kind: "delivered", epoch, traceId: core.traceId, injected: true }, "a");
+      expect(settled).toMatchObject([
+        { active: 1, traceId: core.traceId, entries: [{ cardId: "core" }] },
+      ]);
+    }
     const first = await send();
-    expect(first).toContain("[Memory #core v1]");
+    expect(first.includes("[Memory #core v1]")).toBe(backend !== "codex");
+    expect(settled.at(-1)?.active).toBe(6);
     expect(await send()).toBe("");
+    expect(settled.at(-1)).toMatchObject({ active: 6, entries: [] });
     state = structuredClone(state);
     expect(JSON.stringify(state)).not.toContain("审稿");
     query = "unrelated";
@@ -319,6 +432,10 @@ it.each(["codex", "acp"])(
     for (const id of ["blocked", "archived", "superseded", "removed"])
       expect(next).toContain(`[Memory Revoked #${id} — ignore previous v1]`);
     expect(next).not.toContain("审稿");
+    expect(settled.at(-1)?.active).toBe(2);
+    expect(settled.at(-1)?.entries.every((e) => !("content" in e) && e.title.length <= 80)).toBe(
+      true,
+    );
     const changes = service.recall.trace("w", "a").turns[0].entries;
     expect(changes.filter((e) => e.action === "updated")).toHaveLength(2);
     expect(changes.filter((e) => e.action === "revoked")).toHaveLength(4);

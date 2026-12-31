@@ -16,6 +16,10 @@ export interface QueryEmbedder {
     text: string,
     signal?: AbortSignal,
   ): Promise<{ modelId: string; vector: Float32Array } | null>;
+  embedTexts?(
+    texts: readonly string[],
+    options?: { isQuery?: boolean; signal?: AbortSignal },
+  ): Promise<{ modelId: string; vectors: Float32Array[] } | { error: string } | null>;
   getActiveModelId(): string | null;
 }
 
@@ -270,7 +274,7 @@ interface ViewCandidate {
   matchedTerms: string[];
 }
 
-type VectorResult = Float32Array | "timeout" | "unavailable";
+type VectorResult = Float32Array | null;
 // Only the two automatic query views, scoped by SessionRecall to one owner input.
 export type QueryVectorMemo = Map<
   RetrievalViewName,
@@ -282,24 +286,54 @@ export type QueryVectorMemo = Map<
   }
 >;
 
-async function lookupVector(
+async function lookupVectors(
   embedder: QueryEmbedder,
-  text: string,
-  modelId: string,
-  dimensions: number,
-  signal?: AbortSignal,
-): Promise<VectorResult> {
-  if (signal?.aborted) return "timeout";
-  try {
-    // Native inference must drain on its worker queue even after the live deadline.
-    const expired = signal && once(signal, "abort").then(() => null);
-    const query = embedder.embedQuery(text, signal);
-    const value = await (expired ? Promise.race([query, expired]) : query);
-    if (value?.modelId === modelId && value.vector.length === dimensions) return value.vector;
-  } catch {
-    // Do not expose provider responses or request details in diagnostics.
-  }
-  return signal?.aborted ? "timeout" : "unavailable";
+  views: { name: RetrievalViewName; text: string }[],
+  { modelId, dimensions }: VectorSlab,
+  { vectorMemo, vectorDeadline: deadline }: SearchScope,
+) {
+  const memo: QueryVectorMemo = vectorMemo ?? new Map();
+  const missing = views.filter(({ name, text }) => {
+    const cached = memo.get(name);
+    return cached?.modelId !== modelId || cached.dimensions !== dimensions || cached.text !== text;
+  });
+  // The deadline bounds this plan's wait, not the worker or HTTP request. A tool
+  // loop can use the same in-flight work even after a lexical-only first step.
+  const batch =
+    missing.length && embedder.embedTexts
+      ? Promise.resolve().then(() =>
+          embedder.embedTexts!(
+            missing.map((view) => view.text),
+            { isQuery: true },
+          ),
+        )
+      : undefined;
+  missing.forEach(({ name, text }, index) => {
+    const lookup = async () => {
+      if (batch) {
+        const value = await batch;
+        if (value && "vectors" in value && value.modelId === modelId) return value.vectors[index];
+      } else {
+        const value = await embedder.embedQuery(text);
+        if (value?.modelId === modelId) return value.vector;
+      }
+    };
+    const result = lookup()
+      .catch(() => undefined)
+      .then((vector) => {
+        if (vector?.length === dimensions) return vector;
+        if (memo.get(name)?.result === result) memo.delete(name);
+        return null;
+      });
+    memo.set(name, { modelId, dimensions, text, result });
+  });
+  const expired = deadline && once(deadline, "abort").then(() => "timeout" as const);
+  return Promise.all(
+    views.map(({ name }) => {
+      const { result } = memo.get(name)!;
+      return expired ? Promise.race([result, expired]) : result;
+    }),
+  );
 }
 
 // FTS5 supplies long-term matches. Rank all terms (including two-character
@@ -308,6 +342,7 @@ async function lookupVector(
 interface SearchScope {
   vectorDeadline?: AbortSignal;
   vectorMemo?: QueryVectorMemo;
+  onVectorTime?: (ms: number) => void;
   onVectorFallback?: (reason: "timeout" | "unavailable") => void;
   projectId?: string | null;
   archived?: boolean;
@@ -542,23 +577,13 @@ export async function searchMemories(
         "No active embeddings indexed for the current model yet; using offline text search.";
       scope.onVectorFallback?.("unavailable");
     } else {
-      const { modelId, dimensions } = slab;
-      const results = await Promise.all(
-        views.map(({ name, text }) => {
-          const cached = scope.vectorMemo?.get(name);
-          if (
-            cached?.modelId === modelId &&
-            cached.dimensions === dimensions &&
-            cached.text === text
-          )
-            return cached.result;
-          const result = lookupVector(embedder, text, modelId, dimensions, scope.vectorDeadline);
-          scope.vectorMemo?.set(name, { modelId, dimensions, text, result });
-          return result;
-        }),
-      );
+      const start = performance.now();
+      const results = scope.vectorDeadline?.aborted
+        ? views.map(() => "timeout" as const)
+        : await lookupVectors(embedder, views, slab, scope);
+      scope.onVectorTime?.(Math.round(performance.now() - start));
       results.forEach((result, index) => {
-        if (typeof result !== "string") viewVectors.set(views[index].name, result);
+        if (result && result !== "timeout") viewVectors.set(views[index].name, result);
       });
       if (viewVectors.size < views.length) {
         const timeout = results.includes("timeout");

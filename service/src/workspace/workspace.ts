@@ -164,7 +164,9 @@ export interface WorkspaceCallbacks extends DispatchCallbacks {
     status: MessageStatus,
     content: string,
     events?: StreamEvent[],
-    patch?: Partial<Pick<Message, "context" | "effort" | "fast" | "thinking" | "interrupted">> & {
+    patch?: Partial<
+      Pick<Message, "context" | "memory" | "effort" | "fast" | "thinking" | "interrupted">
+    > & {
       to?: string | null;
       queuedFor?: string | null;
       quote?: MessageQuote | null;
@@ -578,6 +580,36 @@ export class Workspace {
     return this.agents.get(agentId)?.turns.input;
   }
 
+  recordMemory(
+    agentId: string,
+    summary: NonNullable<Message["memory"]>,
+    owner: TurnInput | undefined,
+  ): void {
+    const entry = this.agents.get(agentId);
+    if (!owner || !entry || this.sealed || this.disposed) return;
+    // Codex can deliver Core before the prompt write creates a reply. Keep it
+    // on that opening so cancellation cannot leak it to a later dispatch.
+    const current = owner === entry.turns.input;
+    const opening = current && this.dispatcher.opening(entry);
+    const pending = opening && !opening.replied ? opening : undefined;
+    let message = current ? entry.live.currentMsg : undefined;
+    if (!pending && !message) {
+      const id = owner.replies.at(-1);
+      if (!id || (!this.messagesLoaded && !this.cb?.ensureLoaded?.(this))) return;
+      message = this.hydrateMessage(id);
+    }
+    const target = pending ?? message;
+    if (!target) return;
+    const entries = new Map((target.memory?.entries ?? []).map((e) => [e.cardId, e]));
+    for (const item of summary.entries) {
+      entries.delete(item.cardId);
+      entries.set(item.cardId, item);
+    }
+    target.memory = { ...summary, entries: [...entries.values()].slice(-12) };
+    if (!pending && message && message.status !== "streaming")
+      this.finishMessage(message, message.status);
+  }
+
   memoryQuery(agentId: string): { id: string; recentTurns: string[] } | undefined {
     const entry = this.agents.get(agentId);
     const id = entry?.turns.input?.id;
@@ -744,7 +776,11 @@ export class Workspace {
             ...(msg.pendingDelivery && { pendingDelivery: msg.pendingDelivery }),
           }
         : undefined;
-    this.cb?.onMessageDone(this.id, id, status, content, events, { ...patch, ...queue });
+    this.cb?.onMessageDone(this.id, id, status, content, events, {
+      ...patch,
+      ...queue,
+      ...(message.memory && { memory: message.memory }),
+    });
   }
 
   private finishMessage(
@@ -912,6 +948,7 @@ export class Workspace {
     if (!entry.live.currentMsg) {
       const opening = this.dispatcher.replyOpened(entry);
       entry.live.currentMsg = this.makeAgentMsg(entry.info.id, entry.live.turnFast);
+      if (opening?.memory) entry.live.currentMsg.memory = opening.memory;
       if (opening?.input) entry.live.currentMsg.replyTo = opening.input.id;
       else if (opening?.envelope.inputId) {
         // Automatic replay re-sends the original envelope with no input row

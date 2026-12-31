@@ -314,6 +314,7 @@ export interface MessageDoneFrame extends SessionPreview {
   quote?: MessageQuote | null;
   pendingDelivery?: WireMessage["pendingDelivery"];
   aside?: WireMessage["aside"];
+  memory?: WireMessage["memory"];
   context?: ContextUsage | null;
   effort?: string;
   fast?: boolean;

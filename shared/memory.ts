@@ -444,6 +444,7 @@ export interface MemoryTraceTurn {
   cacheRead: number | null;
   input: number | null;
   vectorFallback?: "timeout" | "unavailable";
+  vectorMs?: number;
   stateful?: boolean;
   entries: MemoryTraceEntry[];
 }
