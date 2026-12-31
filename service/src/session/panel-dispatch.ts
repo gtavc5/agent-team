@@ -63,10 +63,27 @@ export function childStarted(value: unknown) {
   };
 }
 
+export function foregroundCompletion(value: unknown) {
+  const { runId, state, summary, sessionFile, taskIndex } = row(value);
+  if (typeof runId !== "string" || !runId || typeof state !== "string") return;
+  const output = string(summary);
+  const limit = 120 * 1024;
+  return {
+    runId,
+    state,
+    taskIndex: typeof taskIndex === "number" ? taskIndex : undefined,
+    sessionFile: string(sessionFile),
+    summary:
+      output && output.length > limit ? output.slice(0, limit) + "\n[output truncated]" : output,
+  };
+}
+
 export type PanelEvent =
   | { kind: "quota"; snapshot: QuotaSnapshot }
   | {
       kind: "jobs_changed";
+      id?: string;
+      foreground?: ReturnType<typeof foregroundCompletion>;
       completion?: ReturnType<typeof childCompletion>;
       started?: ReturnType<typeof childStarted>;
     };

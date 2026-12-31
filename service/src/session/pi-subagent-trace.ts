@@ -59,6 +59,7 @@ export class PiChildTrace {
   tokens?: number;
   private changed = false;
   finalText?: string;
+  blocker?: string;
   lastTool?: string;
 
   get toolUses() {
@@ -180,6 +181,10 @@ export class PiChildTrace {
 
   private message(message: Row) {
     if (message.role === "toolResult") {
+      if (message.toolName === "contact_supervisor" && message.isError) {
+        const reason = extractPiToolResultText(message.content);
+        if (reason.startsWith("Supervisor unavailable:")) this.blocker = clip(reason);
+      }
       const id = string(message.toolCallId);
       const index = id && this.calls.get(id);
       if (typeof index !== "number") return;

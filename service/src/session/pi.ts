@@ -137,7 +137,7 @@ class Turn {
   refusal = "";
   attempt?: host.DispatchAttempt;
   modelStep = "";
-  wakeAnnounced = false;
+  wakePending = false;
   nextTrigger = "";
   compacting?: { startedAt: number; floor?: number; failure?: string; deferred?: host.StreamEvent };
   thresholdBlocked = false;
@@ -340,7 +340,7 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
 
   get runState(): host.RunState {
     if (this.isRunning) return "working";
-    return this.children.targets.length ? "waiting" : "idle";
+    return this.children.hasBackgroundWork ? "waiting" : "idle";
   }
 
   get isRunning() {
@@ -878,6 +878,7 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
         if (op.kind === "quota") this.emit("piQuota", op.snapshot);
         if (op.kind === "steer") await this.steerBoundary(op.open);
         if (op.kind === "jobs_changed") {
+          if (op.foreground) return children.onForegroundComplete(op.foreground);
           if (op.started) children.onAsyncStarted(op.started);
           if (op.completion) children.onAsyncComplete(op.completion);
           await children.refresh();
@@ -1454,12 +1455,9 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
     }
   }
 
-  private announceWake(turn: Turn) {
-    // An idle agent_start and the custom messages consumed before its first
-    // model step are one wake. A later followUp in the same turn is another.
-    if (turn.wakeAnnounced) return;
-    turn.wakeAnnounced = true;
-    this.event({ kind: "notice", level: "wakeup", content: "Pi carried on" });
+  private announceWake(turn: Turn, content?: string) {
+    turn.wakePending = false;
+    this.event({ kind: "notice", level: "wakeup", content: content || "Pi carried on" });
   }
 
   private frame(f: Row) {
@@ -1485,7 +1483,8 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
       this.set({ phase: "running", engine, turn });
       if (!opening?.attempt) {
         this.beginProviderTurn();
-        this.announceWake(turn);
+        // Wait for the triggering custom message before falling back to a generic wake.
+        turn.wakePending = true;
       }
     }
 
@@ -1584,7 +1583,7 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
         turn.provider = provider;
         this.syncSteerTurn();
       }
-      turn.wakeAnnounced = false;
+      if (turn.wakePending) this.announceWake(turn);
       turn.reply.nextMessage();
       turn.stoppedMessage = undefined;
       turn.failure = undefined;
@@ -1626,7 +1625,10 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
         if (turn.steer && input === turn.steer.wire) turn.steer.observed = true;
         if (this.opening !== turn && input) this.acknowledge(turn, input);
       }
-      if (msg.role === "custom" && msg.customType === "subagent-notify") this.announceWake(turn);
+      if (msg.role === "custom") {
+        const content = msg.display !== false ? userText(msg.content) : "";
+        if (content || msg.customType === "subagent-notify") this.announceWake(turn, content);
+      }
       if (msg.role === "assistant") this.assistant(turn, msg);
       this.acknowledge(turn);
     } else if (f.type === "turn_start" || f.type === "turn_end") this.acknowledge(turn);
@@ -1823,12 +1825,11 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
 
     const content = done ? extractPiToolResultText(result.content) : undefined;
     if (SUBAGENT_RUN_TOOLS.has(name)) {
-      this.children.tool(
-        id,
-        result.details,
-        done,
-        done ? { isError: f.isError === true, content } : undefined,
-      );
+      this.children.tool(id, result.details, done, {
+        isError: done && f.isError === true,
+        content,
+        userStop: this.interruptPending,
+      });
     }
     if (f.type === "tool_execution_update" && turn.tools.has(id)) this.emit("stream_progress");
     if (done) {
@@ -1869,7 +1870,7 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
     this.uncertain(turn, "Pi settled without confirming the input");
     this.cancelDialogs();
     // Synchronous foreground subagent calls cannot outlive turn settlement.
-    this.children.endForeground();
+    this.children.endForeground({ userStop: this.interruptPending });
     if (!turn.envelope || turn.accepted)
       this.emit("agent_settled", { inputId: turn.envelope?.inputId });
 
@@ -2075,7 +2076,7 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
     this.mediaContext = undefined;
     this.context = null;
     // Old runners belong to the retired conversation, not the next session file.
-    this.children.endForeground();
+    this.children.endForeground({ processExit: true, userStop: this.interruptPending });
     this.children.endAsync();
     this.children = this.makeSubagents();
   }
@@ -2111,7 +2112,7 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
     const starting = this.life.phase === "starting" ? this.life : undefined;
     const engine = this.engine,
       turn = this.turn;
-    this.children.endForeground();
+    this.children.endForeground({ processExit: true, userStop: this.interruptPending });
     if (this.opening && this.opening !== turn) this.uncertain(this.opening, reason);
     if (turn && !isolate && this.life.phase !== "precompacting") {
       turn.steerCycleId = undefined;
@@ -2166,6 +2167,7 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
     this.clearIdleTimer();
     if (this.isolationHold?.kind === "tracked") clearTimeout(this.isolationHold.timer);
     if (this.idleRetirement) await this.idleRetirement;
+    this.children.endForeground({ processExit: true });
     this.children.closed = true;
     // Detached package runners have their own control inbox, outside the parent process group.
     await Promise.allSettled(this.children.targets.map((t) => this.stopTask(t.taskId)));

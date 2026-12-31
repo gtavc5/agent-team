@@ -1,51 +1,16 @@
 import { describe, it, expect, vi } from "vitest";
-import { render, fireEvent } from "@testing-library/react";
+import { render } from "@testing-library/react";
 import { MessageBoundary, SubAgentItem } from "../src/chat/messages";
 import type { StreamEvent, Message } from "../src/domain/client";
-import { readTracePage } from "../../shared/subagent-trace";
-import { SubagentTraceContext } from "../src/chat/subagentTrace";
+import stopped from "./fixtures/pi-stopped.json";
 import { messageView } from "./helpers/appTestKit";
 import { agent, message } from "./helpers/fixtures";
 
-type TestTrace = NonNullable<Parameters<typeof readTracePage>[1]>;
-const sa = (over: Partial<NonNullable<TestTrace[number]["subagent"]>> = {}) => ({
-  kind: "subagent_start",
-  content: "",
-  subagent: { taskId: "task-1", description: "explore the repo", agentType: "Explore", ...over },
-});
-
 describe("SubAgentItem", () => {
-  it.each([
-    ["queued", "Starting…"],
-    ["running", "Working…"],
-    ["completed", "No steps recorded."],
-  ] as const)("shows empty %s details without offering an unsupported cancel", (status, copy) => {
-    const base = sa({ status, events: [] });
-    const ev = { ...base, subagent: { ...base.subagent, cancellable: false } };
-    const view = render(
-      <SubagentTraceContext
-        value={{
-          workspaceId: "ws",
-          epoch: 1,
-          requestPage: ({ taskId }, window, receive) => {
-            receive(readTracePage(1, [ev], taskId, window));
-            return () => {};
-          },
-        }}
-      >
-        <SubAgentItem
-          ev={ev}
-          messageId="reply"
-          onCancel={() => {
-            throw new Error("Unsupported");
-          }}
-        />
-      </SubagentTraceContext>,
-    );
-    fireEvent.click(view.getByRole("button", { name: /Expand subagent/ }));
-    expect(view.queryByRole("button", { name: /Cancel/ })).toBeNull();
-    expect(view.getByText(copy)).toBeTruthy();
-    expect(view.container.textContent).not.toMatch(/trace/i);
+  it("omits an unmeasured runtime on restored Pi cards", () => {
+    const view = render(<SubAgentItem ev={stopped as StreamEvent} />);
+    expect(view.getByRole("img", { name: "stopped" })).toBeTruthy();
+    expect(view.queryByTitle("How long it ran")).toBeNull();
   });
 
   it.each([

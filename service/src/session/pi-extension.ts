@@ -42,7 +42,7 @@ import {
 
 import type * as Wire from "./panel-dispatch";
 import { row as object } from "./lf-json";
-import { childCompletion, childStarted } from "./panel-dispatch";
+import { childCompletion, childStarted, foregroundCompletion } from "./panel-dispatch";
 import { futureReset, headerReset, isRateLimitError, notRecoverable } from "../quota/reset";
 import * as recovery from "./pi-recovery";
 import { GOOGLE_AI_ULTRA, piUltraLimit } from "./pi-ultra-limit";
@@ -303,6 +303,18 @@ export default function piExtension(pi: ExtensionAPI) {
 
   let toolset: Wire.PanelToolsetFrame | undefined;
   let connected = false;
+  // The async snapshot cannot recover foreground completions. Keep only
+  // unacknowledged notifications, scoped to this extension instance.
+  type Completion = NonNullable<ReturnType<typeof foregroundCompletion>>;
+  const pendingForeground = new Set<Completion>();
+  const deliverForeground = (socket: PanelSocket, foreground: Completion) => {
+    void socket.request({ kind: "jobs_changed", foreground }).then(
+      () => pendingForeground.delete(foreground),
+      () => {
+        /* A replacement socket retries after toolset negotiation. */
+      },
+    );
+  };
   const owned = new Map<string, { signature: string; definition: Tool }>();
   const names = () => toolset?.tools.map((t) => t.name).filter((name) => owned.has(name)) ?? [];
   // A role or model can select a tool eagerly. Only search activations survive a demotion.
@@ -819,6 +831,7 @@ export default function piExtension(pi: ExtensionAPI) {
           if (frame.kind === "auth_error") return life.abort();
           if (!connected && frame.kind !== "toolset") return socket.close();
           if (frame.kind === "toolset") {
+            const first = !connected;
             apply(frame, restore, ctx.model);
             connected = true;
             toolMode = toolModeFor(ctx.model);
@@ -827,6 +840,7 @@ export default function piExtension(pi: ExtensionAPI) {
             restore = [];
             report.ownerToolNames = names();
             socket.send({ kind: "ready", report });
+            if (first) for (const result of pendingForeground) deliverForeground(socket, result);
           } else if (frame.kind === "call_reply") socket.resolve(frame);
           else if (frame.kind === "subagents" || frame.kind === "replay_check")
             void answer(socket, frame, ctx);
@@ -864,12 +878,18 @@ export default function piExtension(pi: ExtensionAPI) {
     "subagent:jobs-changed",
     "subagent:child-status",
     "subagent:async-complete",
+    "subagent:foreground-complete",
     "subagent:process-terminal",
   ]) {
     const off = pi.events.on(event, (value) => {
       const completion = event === "subagent:async-complete" ? childCompletion(value) : undefined;
       const started = event === "subagent:async-started" ? childStarted(value) : undefined;
-      void note({ kind: "jobs_changed", completion, started });
+      const foreground =
+        event === "subagent:foreground-complete" ? foregroundCompletion(value) : undefined;
+      if (foreground) {
+        pendingForeground.add(foreground);
+        if (peer && connected) deliverForeground(peer, foreground);
+      } else note({ kind: "jobs_changed", completion, started });
     });
     signal.addEventListener("abort", off, { once: true });
   }

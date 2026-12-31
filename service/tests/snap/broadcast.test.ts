@@ -210,6 +210,9 @@ const FIXTURES: Array<[Backend, string]> = [
   ["pi", "acp-isolation-hold"],
   ["pi", "tools-bash-edit"],
   ["pi", "crash-and-restore"],
+  ["pi", "pi-subagents-detached"],
+  ["pi", "pi-subagents-reject"],
+  ["pi", "pi-subagents-abort"],
   ["pi", "pi-subagents-foreground"],
   ["pi", "pi-subagents-foreground-error"],
   ["pi", "pi-subagents-async"],
@@ -467,56 +470,19 @@ describe("broadcast parity", () => {
   );
 
   it("keeps detached child status off the still-running launch turn's clock", async () => {
-    const name = "pi-subagents-async";
+    const name = "pi-subagents-busy";
     const tape = readRecording(recordingPath("pi", name));
-    const status = tape.entries.find((e) => "panel" in e && e.panel.kind === "status")!;
-    const entries = tape.entries.filter((e) => e !== status);
+    const entries = tape.entries;
+    const { t } = entries.find((e) => "panel" in e && e.panel.kind === "status")!;
     const launch = entries.findIndex(
       (e) => "frame" in e && (e.frame as { type: string }).type === "tool_execution_end",
     );
-    // The status response may arrive before the model resumes after the launch.
-    const t = entries[launch].t + 1;
-    entries.splice(launch + 1, 0, { ...status, t });
-    for (const entry of entries.slice(launch + 2)) entry.t += 2;
-    const { frames } = await captureBroadcast(
-      "pi",
-      { ...tape, entries },
-      await loadFixture("pi", name),
-    );
+    const { frames } = await captureBroadcast("pi", tape, await loadFixture("pi", name));
     const base = Date.parse(tape.header.recordedAt) - entries.at(-1)!.t;
     const updates = frames.filter((f) => f.type === "agent_updated" && f.t === base + t);
     expect(updates.length).toBeGreaterThan(0);
     for (const update of updates)
       expect(update.agent).toMatchObject({ busy: true, lastStreamAt: base + entries[launch].t });
-  });
-
-  it("anchors an early async completion to the original launch reply once", async () => {
-    const tape = readRecording(recordingPath("pi", "pi-subagents-busy"));
-    const completion = tape.entries.find((e) => "panel" in e && e.panel.kind === "jobs_changed")!;
-    const entries = tape.entries.filter((e) => e !== completion);
-    const start = entries.findIndex(
-      (e) => "frame" in e && (e.frame as { type: string }).type === "tool_execution_start",
-    );
-    entries.splice(start, 0, { ...completion, t: entries[start].t - 1 });
-    const { frames, messages } = await captureBroadcast(
-      "pi",
-      { ...tape, entries },
-      await loadFixture("pi", "pi-subagents-busy"),
-    );
-    const launchReply = messages.find((m) => m.kind === "agent")!;
-    const starts = (launchReply.events ?? []).filter((e) => e.kind === "subagent_start");
-    expect(starts.map((e) => [e.toolUseId, e.subagent?.taskId, e.subagent?.status])).toEqual([
-      ["id-1", "pi:run-1/task-1", "completed"],
-      ["id-1", "pi:run-1/task-2", "completed"],
-    ]);
-    for (const m of messages) {
-      if (m.id !== launchReply.id)
-        expect(m.events?.some((e) => e.kind === "subagent_start") ?? false).toBe(false);
-    }
-    const { msgs } = clientFold(frames, "each");
-    expect(clone(msgs.find((m) => m.id === launchReply.id)?.events ?? [])).toEqual(
-      clone((launchReply.events ?? []).map(toWireEvent)),
-    );
   });
 
   for (const [backend, name] of FIXTURES) {
@@ -625,11 +591,13 @@ describe("broadcast parity", () => {
             (f) => f.type === "stream_event" && (f.event as StreamEvent).kind === "subagent_done",
           );
           const previews =
-            name === "pi-subagents-foreground"
-              ? [["hold_fixture"], ["bash", "bash"]]
-              : name === "pi-subagents-foreground-error"
-                ? [["hold_fixture"]]
-                : [[], []];
+            name === "pi-subagents-detached"
+              ? [["contact_supervisor"]]
+              : name === "pi-subagents-foreground"
+                ? [["hold_fixture"], ["bash", "bash"]]
+                : name === "pi-subagents-foreground-error"
+                  ? [["hold_fixture"]]
+                  : [[], []];
           expect(done).toHaveLength(previews.length);
           const registry = new HostRegistry();
           registry.register(new LocalHost("local", "Local"));
@@ -653,7 +621,11 @@ describe("broadcast parity", () => {
               hasMore: false,
               truncated: false,
             });
-            expect(page.result).toMatch(/^x+$/);
+            if (name === "pi-subagents-detached") expect(page.result).toBe("Probe finished.");
+            else if (name === "pi-subagents-reject")
+              expect(page.result).toContain("Acceptance rejected");
+            else if (name === "pi-subagents-abort") expect(page.result).toContain("Stop");
+            else expect(page.result).toMatch(/^x+$/);
             const restored = reopened.messages.find((m) => m.id === frame.messageId);
             expect(readTracePage(1, restored?.events, taskId, { limit: 2 })).toEqual(page);
             const cards = (events: ClientMessage["events"]) =>

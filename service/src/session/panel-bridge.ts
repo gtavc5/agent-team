@@ -243,6 +243,9 @@ export class PanelBridge {
       route.bus.emit("ready", ready);
     } else if (op.kind === "quota")
       await route.onOp?.({ ...op, snapshot: quota.parse(op.snapshot) });
-    else if (op.kind === "jobs_changed") await route.onOp?.(op);
+    else if (op.kind === "jobs_changed") {
+      await route.onOp?.(op);
+      if (op.foreground && op.id) peer.send({ kind: "call_reply", id: op.id });
+    }
   }
 }

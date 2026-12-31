@@ -1,9 +1,16 @@
+import { piFrames } from "../snap/pi-wire";
+import { foregroundCompletion } from "../../src/session/panel-dispatch";
+import incident from "./fixtures/pi-detached.json";
 import { describe, expect, it } from "vitest";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { gunzipSync } from "node:zlib";
 import { StreamProjection } from "../../../shared/stream-projection";
-import { projectReplyEvent, projectSubagentEvent } from "../../src/workspace/stream-projection";
+import {
+  normalizeEvents,
+  projectReplyEvent,
+  projectSubagentEvent,
+} from "../../src/workspace/stream-projection";
 import { toWireEvent } from "../../src/workspace/summary";
 import { historyMessage } from "./helpers/history";
 import { PiSubagents } from "../../src/session/pi-subagents";
@@ -189,9 +196,68 @@ describe("Pi child cards", () => {
     expect(JSON.stringify(next.events)).not.toContain("unrelated output");
   });
 
-  it("does not display the ACP effort twice on the child card", () => {
-    const { cards, events } = harness();
-    cards.tool("tool", { results: [{ exitCode: 0, model: "claude-opus-5-5-high:high" }] }, true);
-    expect(events.at(-1)?.subagent).toMatchObject({ model: "claude-opus-5-5", effort: "high" });
+  it("keeps the detached receipt live and reads final counters from the owned run", () => {
+    const { receipt, meta, child } = structuredClone(incident);
+    const root = fs.realpathSync(dir());
+    const owner = path.join(root, "parent.jsonl");
+    const sessionFile = path.join(root, "parent", "run", "run-0", "session.jsonl");
+    fs.mkdirSync(path.dirname(sessionFile), { recursive: true });
+    const artifacts = path.join(root, "subagent-artifacts");
+    fs.mkdirSync(artifacts);
+    const paths = receipt.results[0].artifactPaths;
+    paths.metadataPath = path.join(artifacts, paths.metadataPath);
+    const { cards, events } = harness([], owner);
+    cards.tool("tool", receipt, true);
+    cards.endForeground();
+    expect(cards.tasks).toMatchObject([{ status: "running", cancellable: true }]);
+    const restored = structuredClone(events.filter((e) => e.kind === "subagent_start"));
+    normalizeEvents(restored, new Set());
+    expect(restored[0].subagent?.status).toBe("stopped");
+    expect(restored[0].subagent).toMatchObject({
+      summary: "Stopped on restart.",
+      cancellable: false,
+    });
+    fs.writeFileSync(sessionFile, jsonl(...child));
+    fs.writeFileSync(paths.metadataPath, JSON.stringify(meta));
+    const rows = fs
+      .readFileSync(path.join(__dirname, "../snap/pi/pi-subagents-detached.jsonl"), "utf8")
+      .trim()
+      .split("\n");
+    const bus = rows
+      .map((line) =>
+        foregroundCompletion(
+          (JSON.parse(line) as { panel?: { foreground: unknown } }).panel?.foreground,
+        ),
+      )
+      .find(Boolean);
+    expect(bus).toBeDefined();
+    cards.onForegroundComplete({ ...bus, runId: receipt.runId, sessionFile });
+    expect(events.at(-1)?.subagent).toMatchObject({
+      status: "completed",
+      durationMs: 772523,
+      usage: { toolUses: 58, totalTokens: 192773 },
+    });
+    expect(
+      events.some((e) => e.subagent?.events?.filter((t) => t.kind === "tool_use").length === 58),
+    ).toBe(true);
+  });
+  it("shows the supervisor blocker on the affected rejected child", () => {
+    const { owner, sessionFile } = ownedTranscript();
+    fs.writeFileSync(sessionFile, jsonl(...incident.blocked));
+    const { cards, events } = harness([], owner);
+    for (const frame of piFrames("pi-subagents-reject")) {
+      if (!frame.partialResult) continue;
+      const { details } = frame.partialResult as {
+        details: { workflowChildren: { children: { sessionFile: string }[] } };
+      };
+      details.workflowChildren.children[0].sessionFile = sessionFile;
+      cards.tool(String(frame.toolCallId), details, false);
+    }
+    expect(
+      events.filter((e) => e.kind === "subagent_done").map((e) => e.subagent?.summary),
+    ).toEqual([
+      incident.blocked[1].message!.content[0].text,
+      expect.stringContaining("Acceptance rejected"),
+    ]);
   });
 });

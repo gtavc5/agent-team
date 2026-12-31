@@ -1,0 +1,15 @@
+{
+  "kind": "subagent_start",
+  "content": "sample",
+  "subagent": {
+    "taskId": "pi:run-1/task-1",
+    "description": "sample",
+    "status": "stopped",
+    "cancellable": false,
+    "usage": {
+      "totalTokens": 83063,
+      "toolUses": 17,
+      "durationMs": 0
+    }
+  }
+}

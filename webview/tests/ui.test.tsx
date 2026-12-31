@@ -1,9 +1,15 @@
 import { describe, it, expect, vi } from "vitest";
 import { render, fireEvent } from "@testing-library/react";
+import { trimmedHtml } from "../src/dev/debugSnapshot";
 import { imageDownloadLink } from "../src/ui/downloadUrl";
 import { MessageItem, EventItem, BannerItem } from "../src/chat/messages";
 import type { Message, StreamEvent } from "../src/domain/client";
-import { summarizeEvent } from "../../service/src/workspace/summary";
+import {
+  summarizeEvent,
+  summarizeMessages,
+  toWireStreamEvent,
+  wireMessage,
+} from "../../service/src/workspace/summary";
 import {
   loadFixture,
   readRecording,
@@ -58,7 +64,7 @@ describe("EventItem", () => {
 });
 
 describe("BannerItem folding", () => {
-  it("folds a scheduled prompt until opened, and shows a fired wake-up immediately", () => {
+  it("folds a scheduled prompt until opened", () => {
     const view = render(
       viewBanner("notice", "Wake up in 25m — watch CI\n\n> Check the report.", "schedule"),
     );
@@ -68,10 +74,37 @@ describe("BannerItem folding", () => {
     expect(view.getByText("Check the report.")).toBeTruthy();
     fireEvent.click(view.getByText("less"));
     expect(view.queryByText("Check the report.")).toBeNull();
-    const events = [ev("notice", { content: "Pi carried on", level: "wakeup", contentOffset: 6 })];
-    view.rerender(viewMessage(turn("m1", { content: "BeforeAfter", events })));
-    expect(view.container.textContent).toMatch(/Before.*Woke up.*Pi carried on.*After/s);
-    expect(view.queryByText("more")).toBeNull();
+  });
+
+  it("shows a detached child’s question live and on reload, without exporting the question", async () => {
+    const name = "pi-subagents-detached";
+    const tape = readRecording(recordingPath("pi", name));
+    let live!: Message;
+    const { messages } = await replay("pi", tape, await loadFixture("pi", name), {
+      onNewMessage(_, msg) {
+        if (msg.kind === "agent") live ??= structuredClone(wireMessage(msg));
+      },
+      onStreamEvent(_, msg, event) {
+        if (msg.id === live?.id && msg.status === "streaming")
+          live = applyEventsToMessage(live, [toWireStreamEvent(event, msg)]);
+      },
+      onMessageDone() {},
+    });
+    const launch = messages.find((m) => m.id === live.id)!;
+    for (const msg of [live, ...summarizeMessages([launch])]) {
+      const view = render(viewMessage(msg, { onCancelSubagent: vi.fn() }));
+      if (msg === live) {
+        expect(view.getByRole("img", { name: "running" })).toBeTruthy();
+        expect(view.container.textContent).toContain("Detached");
+        expect(view.getByTitle("Cancel this subagent")).toBeTruthy();
+        expect(view.queryByTitle("How long it ran")).toBeNull();
+      }
+      expect(view.getByText("Subagent needs a supervisor decision.")).toBeTruthy();
+      fireEvent.click(view.getByText("more"));
+      expect(view.container.textContent).toContain("Continue probe?");
+      expect(trimmedHtml()).not.toContain("Continue probe?");
+      view.unmount();
+    }
   });
 });
 

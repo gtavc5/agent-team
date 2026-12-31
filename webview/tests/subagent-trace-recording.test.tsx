@@ -54,7 +54,7 @@ it("keeps running Pi subagents on their launch reply after a status request", as
           const start = Promise.resolve().then(() => {
             fireEvent.change(input, { target: { value: tape.prompt } });
             fireEvent.keyDown(input, { key: "Enter" });
-            tape.writeTrace(true);
+            tape.writeTrace();
             return tape.start();
           });
           await Promise.all([...starts, start]);
