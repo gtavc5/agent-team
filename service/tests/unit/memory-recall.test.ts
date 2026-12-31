@@ -135,6 +135,10 @@ it("batches both views, serves lexical results on timeout, and reuses a late HTT
   onTestFinished(() => {
     vi.unstubAllEnvs();
   });
+  // Seed cards before enabling the remote embedder so automatic card indexing
+  // clears on engine switch and cannot race with query assertions.
+  const semantic = service.createCard({ track: "behavior", content: "Amethyst guidance" });
+  service.createCard({ track: "behavior", content: "violet" });
   await service.updateSettings({
     embedderMode: "openai-compatible",
     openaiCompatible: {
@@ -142,12 +146,6 @@ it("batches both views, serves lexical results on timeout, and reuses a late HTT
       model: "test",
     },
   });
-  // Seed directly so automatic card indexing cannot masquerade as a query.
-  const semantic = service.store.createCard(
-    { track: "behavior", content: "Amethyst guidance" },
-    null,
-  );
-  service.store.createCard({ track: "behavior", content: "violet" }, null);
   service.store.upsertEmbeddingsBatch([
     {
       memoryId: semantic.id,

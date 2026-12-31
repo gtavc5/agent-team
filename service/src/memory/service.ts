@@ -191,6 +191,8 @@ export class MemoryService {
       !isDeepStrictEqual(prevStored.openaiCompatible, nextStored.openaiCompatible);
     if (engineChanged) {
       this.autoIndexSuspended = false;
+      clearTimeout(this.localFlush);
+      this.localFlush = undefined;
       this.pendingLocal.clear();
       this.queuedBackfillEntries.clear();
       const active = this.activeEmbedJob;
