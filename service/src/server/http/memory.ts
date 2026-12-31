@@ -73,6 +73,19 @@ async function readOptionalJson(
   return { ok: true, value: parsed.value };
 }
 
+function previewSignal(req: http.IncomingMessage, res: http.ServerResponse): AbortSignal {
+  const controller = new AbortController();
+  // Modern Node closes the request after reading its body, not just on disconnect.
+  req.once("close", () => {
+    if (!req.complete) controller.abort();
+  });
+  res.once("close", () => {
+    if (!res.writableEnded) controller.abort();
+  });
+  if (res.destroyed || (req.destroyed && !req.complete)) controller.abort();
+  return controller.signal;
+}
+
 function parseTrack(raw: string | null): "all" | MemoryTrack {
   if (raw === "fact" || raw === "behavior") return raw;
   return "all";
@@ -156,7 +169,14 @@ export async function handleMemoryHttp(
         json(
           res,
           200,
-          agent.recallSupported === false ? { ...result, core: [], unsupported: true } : result,
+          agent.recallSupported === false
+            ? {
+                ...result,
+                core: [],
+                coreUsage: { usedChars: 0, budgetChars: 0, overflowIds: [] },
+                unsupported: true,
+              }
+            : result,
         );
         return true;
       }
@@ -334,7 +354,7 @@ export async function handleMemoryHttp(
       const parsed = await readOptionalJson(req, res, MAX_JSON_BODY_BYTES);
       if (!parsed.ok) return true;
       const body = (parsed.value as SleepRunRequest | undefined) ?? {};
-      const summary = await deps.memory.sleep.dryRun(body);
+      const summary = await deps.memory.sleep.dryRun(body, { signal: previewSignal(req, res) });
       json(res, 200, summary);
       return true;
     }
@@ -423,7 +443,7 @@ export async function handleMemoryHttp(
         json(res, 400, { error: "distillerMode must be offline or openai-compatible" });
         return true;
       }
-      const preview = deps.memory.channelB.dryRun(body);
+      const preview = await deps.memory.channelB.dryRun(body, { signal: previewSignal(req, res) });
       json(res, 200, preview);
       return true;
     }
@@ -566,16 +586,23 @@ export async function handleMemoryHttp(
         expectedMode?: EmbedderMode;
         expectedModelId?: string | null;
       };
-      let body: RebuildRequest | null = null;
-      if (req.headers["content-type"]?.toLowerCase().includes("application/json")) {
-        const parsed = await readJson(req, res, MAX_JSON_BODY_BYTES);
-        if (!parsed) return true;
-        body = parsed.value as RebuildRequest | null;
+      if (
+        req.headers["content-type"]?.split(";", 1)[0]?.trim().toLowerCase() !== "application/json"
+      ) {
+        req.resume();
+        json(res, 400, { error: "Send a JSON embedding mode." });
+        return true;
       }
-      const mode = body?.mode === "backfill" ? "backfill" : "rebuild";
-      const job = deps.memory.startEmbeddingJob(mode, {
-        expectedMode: body?.expectedMode,
-        expectedModelId: body?.expectedModelId,
+      const parsed = await readJson(req, res, MAX_JSON_BODY_BYTES);
+      if (!parsed) return true;
+      const body = parsed.value as RebuildRequest | null;
+      if (body?.mode !== "backfill" && body?.mode !== "rebuild") {
+        json(res, 400, { error: "Expected mode: backfill | rebuild" });
+        return true;
+      }
+      const job = deps.memory.startEmbeddingJob(body.mode, {
+        expectedMode: body.expectedMode,
+        expectedModelId: body.expectedModelId,
       });
       json(res, 202, { job });
       return true;

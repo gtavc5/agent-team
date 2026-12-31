@@ -10,6 +10,7 @@ import type { UsageObservation } from "../../../shared/usage";
 import { MemoryService } from "../../src/memory/service";
 import { Auth } from "../../src/server/auth";
 import { HttpHandler } from "../../src/server/http";
+import { yaatLayout } from "../../src/storage/layout";
 import { emptyUsage } from "../../src/session/types";
 import { insertObservation, withLedger } from "../../src/usage/ledger";
 import type { LiveWorkspaceSummarySource } from "../../src/usage/session-summary";
@@ -85,7 +86,7 @@ it("switches a cold ONNX rebuild to FTS without aborting the Node process", () =
       const url = 'http://127.0.0.1:' + server.address().port + '/api/memory/';
       const start = await fetch(url + 'embedder/rebuild', {
         method: 'POST',
-        headers: { Connection: 'close' },
+        headers: { 'Content-Type': 'application/json', Connection: 'close' }, body: JSON.stringify({mode:'rebuild'}),
       });
       assert.equal(start.status, 202);
       const { job: next } = await start.json();
@@ -313,6 +314,7 @@ it("cancels a rebuild on the first completed batch and broadcasts the persisted 
   expect(progress[1]).toMatchObject({ id: job.id, status: "running", processed: 32 });
   expect(progress.at(-1)).toEqual(cancelled);
   expect(events).toContainEqual({ kind: "cards_changed", reason: "create" });
+  expect(events.at(-1)).toEqual({ kind: "cards_changed", reason: "embeddings_updated" });
   expect(
     events.some(
       (e) =>
@@ -367,15 +369,13 @@ it("serves live per-agent session-summary totals across reconnect, clear and sha
   const pi = agent("alpha", "pi", "pi-old");
   const codex = agent("beta", "codex", "thread");
   const liveContext = { tokens: 5000, window: 100_000, estimated: true } as const;
+  const unsupported = { state: codex, liveContext: null, recallSupported: false };
   const live: LiveWorkspaceSummarySource = {
     id: workspaceId,
     name: "Room",
     archived: false,
     defaultAgentId: pi.id,
-    agents: [
-      { state: pi, liveContext },
-      { state: codex, liveContext: null },
-    ],
+    agents: [{ state: pi, liveContext }, unsupported],
   };
   const row: UsageObservation = {
     source: "pi",
@@ -459,6 +459,12 @@ it("serves live per-agent session-summary totals across reconnect, clear and sha
   });
   const reconnect = await memoryHttp(svc, live);
   expect(await reconnect(route)).toEqual(summary);
+  svc.createCard({ track: "behavior", content: "Concise answers", alwaysOnCore: true });
+  expect(await reconnect(`sessions/${workspaceId}/trace?agentId=beta`)).toMatchObject({
+    unsupported: true,
+    core: [],
+    coreUsage: { usedChars: 0, budgetChars: 0, overflowIds: [] },
+  });
 
   // Clear rotates only Alpha's session; the old ledger rows remain intact.
   pi.session.sessionId = "pi-new";
@@ -612,7 +618,18 @@ it.each(["opt-out", "retrieval save"])(
       expect(commit("B", "private revision", false).backfillJobId).toBeNull();
     } else {
       await svc.updateSettings({ retrieval: { budgetChars: 2600 } });
-      await svc.updateSettings({ ...settings, retrieval: { budgetChars: 2800 } });
+      const { connection, baseUrl, model, apiKeyEnv, dimensions } = settings.openaiCompatible;
+      await svc.updateSettings({
+        embedderMode: settings.embedderMode,
+        openaiCompatible: { connection, baseUrl, model, apiKeyEnv, dimensions },
+        sleep: {
+          synthesizer: {
+            connection: settings.sleep.synthesizer.connection,
+            mode: settings.sleep.synthesizer.mode,
+          },
+        },
+        retrieval: { budgetChars: 2800 },
+      });
       await svc.updateSettings({ localOnnx: { idleUnloadMs: 30000 } });
     }
     release();
@@ -650,7 +667,7 @@ it("rejects stale rebuild targets before sending any remote requests", async () 
     { expectedModelId: "old" },
     { expectedModelId: null },
   ]) {
-    expect(await request("embedder/rebuild", "POST", body, 400)).toEqual({
+    expect(await request("embedder/rebuild", "POST", { mode: "rebuild", ...body }, 400)).toEqual({
       error: "Embedding target changed on the server; refresh settings and try again.",
     });
   }
@@ -805,4 +822,189 @@ it("accounts for skipped stale snapshots so completed scoped jobs report process
   expect(job.failed).toBe(0);
   expect(job.detail.skipped).toBe(1);
   expect(received).not.toContain("Mutated locally before batch 2");
+});
+
+it("never echoes invalid credentials or overwrites unreadable or malformed settings", async () => {
+  const svc = new MemoryService(testDirectory("memory-settings-error-"));
+  onTestFinished(() => svc.close());
+  const request = await memoryHttp(svc);
+  const file = yaatLayout(svc.baseDir).memorySettingsFile;
+  for (const baseUrl of [
+    "https://user:secret@host.invalid/v1",
+    "https://host.invalid/v1?apiKey=secret",
+  ]) {
+    const response = await request("settings", "PATCH", { shared: { baseUrl } }, 400);
+    expect(JSON.stringify(response)).not.toContain("secret");
+  }
+  for (const contents of [
+    '{"shared":{"apiKey":"secret"',
+    '{"shared":{"apiKey":["secret"]}}',
+    "null",
+  ]) {
+    fs.writeFileSync(file, contents);
+    expect(JSON.stringify(await request("settings", "GET", undefined, 500))).not.toContain(
+      "secret",
+    );
+    const failed = await request("settings", "PATCH", { retrieval: { maxCards: 10 } }, 500);
+    expect(JSON.stringify(failed)).not.toContain("secret");
+    expect(fs.readFileSync(file, "utf8")).toBe(contents);
+  }
+  fs.unlinkSync(file);
+  fs.mkdirSync(file);
+  await request("settings", "PATCH", { embedderMode: "fts-only" }, 500);
+  expect(fs.statSync(file).isDirectory()).toBe(true);
+});
+
+it("preserves coverage across rejected rebuilds and only replaces validated vectors for a new width", async () => {
+  const events: MemoryWsEvent[] = [];
+  const svc = new MemoryService(testDirectory("memory-width-"), { onEvent: (e) => events.push(e) });
+  onTestFinished(() => svc.close());
+  let status = 200;
+  let data: unknown[] = [
+    { index: 1, embedding: [0, 1] },
+    { index: 0, embedding: [1, 0] },
+  ];
+  const server = http.createServer((req, res) => {
+    req.resume();
+    res.writeHead(status).end(JSON.stringify({ data }));
+  });
+  const port = await listenOnLoopback(server);
+  onTestFinished(() => closeLoopback(server));
+  const baseUrl = `http://127.0.0.1:${port}/v1`;
+  await svc.updateSettings({
+    embedderMode: "openai-compatible",
+    openaiCompatible: { baseUrl, model: "test" },
+  });
+  const legacy = `openai:${baseUrl}:test`;
+  expect(svc.getStats().activeModelId).toBe(legacy);
+  for (const id of ["A", "B"]) svc.createCard({ id, track: "fact", content: id });
+  const run = async (mode: "backfill" | "rebuild" = "rebuild") => {
+    const job = svc.startEmbeddingJob(mode)!;
+    await svc.waitForActiveEmbedJob();
+    expect(events.at(-1)).toEqual({ kind: "cards_changed", reason: "embeddings_updated" });
+    return svc.getJob(job.id)!;
+  };
+  expect((await run()).status).toBe("completed");
+  expect(svc.getStats()).toMatchObject({ pendingEmbeddings: 0, embeddedForActiveModel: 2 });
+  status = 401;
+  expect((await run()).error).toContain("HTTP 401");
+  expect(svc.getStats()).toMatchObject({ pendingEmbeddings: 0, embeddedForActiveModel: 2 });
+  await svc.updateSettings({ openaiCompatible: { dimensions: 1 } });
+  expect(svc.getStats().activeModelId).not.toBe(legacy);
+  expect(svc.getStats()).toMatchObject({
+    pendingEmbeddings: 2,
+    embeddedForActiveModel: 0,
+    staleEmbeddingsOtherModels: 2,
+  });
+  expect((await run("backfill")).status).toBe("failed");
+  status = 200;
+  for (const invalid of [
+    data,
+    [{ embedding: [1] }, { embedding: [1, 0] }],
+    [{ embedding: [1] }, { embedding: ["1"] }],
+    [
+      { index: 1, embedding: [1] },
+      { index: 1, embedding: [1] },
+    ],
+  ]) {
+    data = invalid;
+    expect((await run()).status).toBe("failed");
+    expect(svc.getStats()).toMatchObject({ pendingEmbeddings: 2, staleEmbeddingsOtherModels: 2 });
+  }
+  await svc.updateSettings({ openaiCompatible: { dimensions: null } });
+  expect(svc.getStats()).toMatchObject({ activeModelId: legacy, embeddedForActiveModel: 2 });
+  await svc.updateSettings({ openaiCompatible: { dimensions: 1 } });
+  data = [{ embedding: [1] }, { embedding: [1] }];
+  expect((await run("backfill")).status).toBe("completed");
+  expect(svc.getStats()).toMatchObject({
+    pendingEmbeddings: 0,
+    embeddedForActiveModel: 2,
+    staleEmbeddingsOtherModels: 0,
+  });
+  svc.patchCard("A", { content: "changed" });
+  expect(svc.getStats().pendingEmbeddings).toBe(1);
+});
+
+it("bounds transient retries and isolates a rejected input without losing the rest of the batch", async () => {
+  const svc = new MemoryService(testDirectory("memory-retry-"));
+  onTestFinished(() => svc.close());
+  const requests: string[][] = [];
+  let outage = false;
+  const server = http.createServer((req, res) => {
+    let body = "";
+    req.setEncoding("utf8").on("data", (chunk) => (body += chunk));
+    req.on("end", () => {
+      const { input } = JSON.parse(body) as { input: string[] };
+      requests.push(input);
+      if (outage || requests.length <= 2)
+        res.writeHead(requests.length === 1 ? 429 : 503, { "Retry-After": "0" }).end();
+      else if (input.includes("B")) res.writeHead(413).end();
+      else res.end(JSON.stringify({ data: input.map(() => ({ embedding: [1] })) }));
+    });
+  });
+  const port = await listenOnLoopback(server);
+  onTestFinished(() => closeLoopback(server));
+  await svc.updateSettings({
+    embedderMode: "openai-compatible",
+    openaiCompatible: { baseUrl: `http://127.0.0.1:${port}/v1`, model: "test" },
+  });
+  for (const id of ["A", "B", "C"]) svc.createCard({ id, track: "fact", content: id });
+  const job = svc.startEmbeddingJob("backfill")!;
+  await svc.waitForActiveEmbedJob();
+  expect(requests.slice(0, 3)).toEqual(Array(3).fill(["A", "B", "C"]));
+  expect(svc.getJob(job.id)).toMatchObject({
+    status: "failed",
+    failed: 1,
+    processed: 3,
+  });
+  expect(svc.getJob(job.id)?.error).toContain("413");
+  expect(svc.getStats()).toMatchObject({ pendingEmbeddings: 1, embeddedForActiveModel: 2 });
+  expect(svc.getCardDetail("B")?.hasActiveEmbedding).toBe(false);
+  outage = true;
+  requests.length = 0;
+  const backfill = svc.startEmbeddingJob("backfill")!;
+  await svc.waitForActiveEmbedJob();
+  expect(requests).toEqual([["B"], ["B"], ["B"]]);
+  expect(svc.getJob(backfill.id)).toMatchObject({
+    status: "failed",
+    failed: 1,
+  });
+  expect(svc.getJob(backfill.id)?.error).toContain("503");
+});
+
+it("stops a systemic 400 after opposite-end probes but reuses successful probes for bad input isolation", async () => {
+  const svc = new MemoryService(testDirectory("memory-config-error-"));
+  onTestFinished(() => svc.close());
+  const requests: string[][] = [];
+  let broken = true;
+  const server = http.createServer((req, res) => {
+    let body = "";
+    req.setEncoding("utf8").on("data", (chunk) => (body += chunk));
+    req.on("end", () => {
+      const { input } = JSON.parse(body) as { input: string[] };
+      requests.push(input);
+      if (broken || input.includes("A")) res.writeHead(400).end("provider-secret");
+      else res.end(JSON.stringify({ data: input.map(() => ({ embedding: [1] })) }));
+    });
+  });
+  const port = await listenOnLoopback(server);
+  onTestFinished(() => closeLoopback(server));
+  await svc.updateSettings({
+    embedderMode: "openai-compatible",
+    openaiCompatible: { baseUrl: `http://127.0.0.1:${port}/v1`, model: "test" },
+  });
+  const all = ["A", "B", "C", "D"];
+  for (const id of all) svc.createCard({ id, track: "fact", content: id });
+  const failed = svc.startEmbeddingJob("rebuild")!;
+  await svc.waitForActiveEmbedJob();
+  expect(svc.getJob(failed.id)?.error).toContain("HTTP 400");
+  expect(JSON.stringify(svc.listJobs())).not.toContain("provider-secret");
+  expect(requests).toEqual([all, ["A"], ["D"]]);
+  requests.length = 0;
+  broken = false;
+  const partial = svc.startEmbeddingJob("backfill")!;
+  await svc.waitForActiveEmbedJob();
+  expect(requests).toEqual([all, ["A"], ["D"], ["B", "C"]]);
+  expect(svc.getJob(partial.id)).toMatchObject({ status: "failed", processed: 4, failed: 1 });
+  expect(svc.getStats()).toMatchObject({ pendingEmbeddings: 1, embeddedForActiveModel: 3 });
 });

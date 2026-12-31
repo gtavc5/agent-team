@@ -1,5 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { setTimeout as wait } from "node:timers/promises";
 import { Worker } from "node:worker_threads";
 import type { EmbedderDownloadProgress, EmbedderRuntimeStatus } from "../../../shared/memory";
 import {
@@ -14,7 +15,11 @@ import {
   type EmbedWorkerResponse,
 } from "./embed-worker";
 import type { QueryEmbedder } from "./retrieval";
-import { loadStoredMemorySettings, resolveOpenAiApiKey } from "./settings";
+import {
+  loadStoredMemorySettings,
+  resolveOpenAiApiKey,
+  type StoredMemorySettings,
+} from "./settings";
 
 const WORKER_TIMEOUT_MS = 120_000;
 
@@ -22,6 +27,29 @@ export interface EmbedBatchResult {
   modelId: string;
   dimensions: number;
   vectors: Float32Array[];
+}
+
+interface EmbeddingFailure {
+  error: string;
+  status: number | null;
+}
+
+function modelIdentity(stored: StoredMemorySettings): string | null {
+  if (stored.embedderMode === "fts-only") return null;
+  if (stored.embedderMode === "local-onnx") return `local-onnx:${stored.localOnnx.modelId}`;
+  const { baseUrl, model, dimensions } = stored.openaiCompatible;
+  if (!baseUrl || !model) return null;
+  return `openai:${dimensions === null ? "" : `${dimensions}:`}${baseUrl}:${model}`;
+}
+
+function retryDelay(response: Response, attempt: number): number {
+  const value = response.headers.get("retry-after")?.trim();
+  if (value) {
+    if (/^\d+(?:\.\d+)?$/.test(value)) return Number(value) * 1000;
+    const at = Date.parse(value);
+    if (Number.isFinite(at)) return Math.max(0, at - Date.now());
+  }
+  return 250 * 2 ** attempt;
 }
 
 export interface MemoryEmbedderOptions {
@@ -106,13 +134,7 @@ export class MemoryEmbedder implements QueryEmbedder {
   }
 
   getActiveModelId(): string | null {
-    const stored = loadStoredMemorySettings(this.baseDir);
-    if (stored.embedderMode === "fts-only") return null;
-    if (stored.embedderMode === "local-onnx") {
-      return `local-onnx:${stored.localOnnx.modelId}`;
-    }
-    if (!stored.openaiCompatible.baseUrl || !stored.openaiCompatible.model) return null;
-    return `openai:${stored.openaiCompatible.baseUrl}:${stored.openaiCompatible.model}`;
+    return modelIdentity(loadStoredMemorySettings(this.baseDir));
   }
 
   getFallbackReason(): string | null {
@@ -126,7 +148,7 @@ export class MemoryEmbedder implements QueryEmbedder {
 
   getStatusSync(): EmbedderRuntimeStatus {
     const stored = loadStoredMemorySettings(this.baseDir);
-    const activeModelId = this.getActiveModelId();
+    const activeModelId = modelIdentity(stored);
     if (stored.embedderMode === "fts-only") {
       return {
         mode: "fts-only",
@@ -270,12 +292,14 @@ export class MemoryEmbedder implements QueryEmbedder {
     const stored = loadStoredMemorySettings(this.baseDir);
     if (stored.embedderMode !== "local-onnx" || stored.localOnnx.idleUnloadMs <= 0) return;
     this.idleTimer = setTimeout(() => {
-      void this.unload();
+      void this.unload().catch(() =>
+        console.warn("[memory] Could not finish idle embedder unload"),
+      );
     }, stored.localOnnx.idleUnloadMs);
     this.idleTimer.unref?.();
   }
 
-  async unload(): Promise<void> {
+  async unload(notify = true): Promise<void> {
     await this.enqueueWorker(async () => {
       if (this.idleTimer) {
         clearTimeout(this.idleTimer);
@@ -290,7 +314,8 @@ export class MemoryEmbedder implements QueryEmbedder {
       this.worker = null;
       this.loadedModelId = null;
       this.loadedDimensions = null;
-      this.emitStatus();
+      this.lastFallbackReason = null;
+      if (notify) this.emitStatus();
     });
   }
 
@@ -414,10 +439,10 @@ export class MemoryEmbedder implements QueryEmbedder {
   async embedTexts(
     texts: readonly string[],
     options?: { isQuery?: boolean; signal?: AbortSignal },
-  ): Promise<EmbedBatchResult | null> {
+  ): Promise<EmbedBatchResult | EmbeddingFailure | null> {
     if (options?.signal?.aborted || !texts.length) return null;
     const stored = loadStoredMemorySettings(this.baseDir);
-    const activeModelId = this.getActiveModelId();
+    const activeModelId = modelIdentity(stored);
     if (!activeModelId || stored.embedderMode === "fts-only") {
       this.lastFallbackReason = null;
       return null;
@@ -480,55 +505,78 @@ export class MemoryEmbedder implements QueryEmbedder {
       body.dimensions = stored.openaiCompatible.dimensions;
     }
 
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 30_000);
-    if (options?.signal) {
-      if (options.signal.aborted) controller.abort();
-      else options.signal.addEventListener("abort", () => controller.abort(), { once: true });
-    }
-
+    const deadline = AbortSignal.timeout(30_000);
+    const signal = options?.signal ? AbortSignal.any([options.signal, deadline]) : deadline;
     let failure = "request failed";
+    let status: number | null = null;
     try {
-      const response = await fetch(endpoint, {
-        method: "POST",
-        headers,
-        body: JSON.stringify(body),
-        signal: controller.signal,
-      });
-      if (!response.ok) {
-        failure = `HTTP ${response.status}`;
-        void response.body?.cancel().catch(() => undefined);
-        throw new Error(failure);
-      }
-      failure = "invalid embeddings response";
-      const payload = (await response.json()) as {
-        data?: Array<{ index?: number; embedding?: number[] }>;
-      };
-      if (options?.signal?.aborted) return null;
-      if (!Array.isArray(payload.data) || payload.data.length !== texts.length) {
-        throw new Error("Unexpected embeddings response shape");
-      }
-      const ordered = [...payload.data].sort((a, b) => (a.index ?? 0) - (b.index ?? 0));
-      const vectors = ordered.map((item) => {
-        if (!Array.isArray(item.embedding) || !item.embedding.length) {
-          throw new Error("Empty embedding vector in response");
+      const serialized = JSON.stringify(body);
+      for (let attempt = 0; ; attempt++) {
+        const response = await fetch(endpoint, {
+          method: "POST",
+          headers,
+          body: serialized,
+          signal,
+          redirect: "error",
+        });
+        if (!response.ok) {
+          status = response.status;
+          failure = `HTTP ${status}`;
+          void response.body?.cancel().catch(() => undefined);
+          if (attempt < 2 && (status === 429 || status >= 500)) {
+            const delay = retryDelay(response, attempt);
+            // Don't retry earlier than requested, or hold the whole queue indefinitely.
+            if (delay <= 10_000) {
+              await wait(delay, undefined, { signal });
+              continue;
+            }
+          }
+          throw new Error(failure);
         }
-        return l2Normalize(Float32Array.from(item.embedding));
-      });
-      const dimensions = vectors[0].length;
-      this.loadedModelId = activeModelId;
-      this.loadedDimensions = dimensions;
-      this.lastFallbackReason = null;
-      this.emitStatus();
-      return { modelId: activeModelId, dimensions, vectors };
+        status = null;
+        failure = "invalid embeddings response";
+        const payload = (await response.json()) as {
+          data?: Array<{ index?: number; embedding?: number[] }>;
+        };
+        signal.throwIfAborted();
+        const data = payload.data;
+        if (!Array.isArray(data) || data.length !== texts.length) throw new Error(failure);
+        // Unindexed compatible responses may be ordered. Mixed, missing or
+        // duplicate indices in an indexed response cannot identify a card.
+        if (data.some((item) => item.index !== undefined)) {
+          data.sort((a, b) => Number(a.index) - Number(b.index));
+          if (data.some((item, index) => item.index !== index)) throw new Error(failure);
+        }
+        const dimensions =
+          stored.openaiCompatible.dimensions ??
+          (this.loadedModelId === activeModelId ? this.loadedDimensions : null) ??
+          data[0].embedding?.length;
+        if (!dimensions) throw new Error(failure);
+        const vectors = data.map(({ embedding }) => {
+          if (
+            !Array.isArray(embedding) ||
+            embedding.length !== dimensions ||
+            !embedding.every((n) => Number.isFinite(n) && Number.isFinite(Math.fround(n)))
+          )
+            throw new Error(failure);
+          const vector = Float32Array.from(embedding);
+          if (!vector.some((n) => n !== 0)) throw new Error(failure);
+          return l2Normalize(vector);
+        });
+        if (this.getActiveModelId() !== activeModelId) return null;
+        this.loadedModelId = activeModelId;
+        this.loadedDimensions = dimensions;
+        this.lastFallbackReason = null;
+        this.emitStatus();
+        return { modelId: activeModelId, dimensions, vectors };
+      }
     } catch {
       if (options?.signal?.aborted) return null;
       // Provider payloads and even fetch/JSON errors can echo authorization headers.
-      this.lastFallbackReason = `Embedding endpoint unreachable (${failure}); using offline text search.`;
+      const error = `Embedding request failed (${failure}); using offline text search.`;
+      this.lastFallbackReason = error;
       this.emitStatus();
-      return null;
-    } finally {
-      clearTimeout(timeout);
+      return { error, status };
     }
   }
 
@@ -537,12 +585,12 @@ export class MemoryEmbedder implements QueryEmbedder {
     signal?: AbortSignal,
   ): Promise<{ modelId: string; vector: Float32Array } | null> {
     const res = await this.embedTexts([text], { isQuery: true, signal });
-    if (!res || !res.vectors.length) return null;
+    if (!res || "error" in res || !res.vectors.length) return null;
     return { modelId: res.modelId, vector: res.vectors[0] };
   }
 
   async close(): Promise<void> {
     this.cancelDownload();
-    await this.unload();
+    await this.unload(false);
   }
 }

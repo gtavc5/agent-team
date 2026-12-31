@@ -34,6 +34,7 @@ export interface ListCardsQuery {
 export interface UpsertImportedCardInput {
   id: string;
   explicitId?: boolean;
+  nativeExport?: boolean;
   importRecordKey: string;
   track: MemoryTrack;
   category: string;
@@ -117,12 +118,39 @@ function isImportedCardUnchanged(existing: MemoryRow, rec: UpsertImportedCardInp
   );
 }
 
+// A native export can acknowledge its unchanged source, never adopt it under
+// a generated key or use a matching ID as authority to write (even lineage).
+export function matchesNativeExport(
+  existing: MemoryRow | undefined,
+  rec: UpsertImportedCardInput,
+): boolean {
+  return (
+    !!rec.nativeExport &&
+    existing?.import_record_key === null &&
+    existing.id === rec.id &&
+    rec.importRecordKey === `id:${rec.id}` &&
+    existing.origin === rec.origin &&
+    existing.version === rec.version &&
+    existing.status === rec.status &&
+    existing.project_scope === rec.projectScope &&
+    isImportedCardUnchanged(existing, rec)
+  );
+}
+
+function projectBinding(value: string | null | undefined): string | null {
+  if (value == null) return null;
+  if (typeof value !== "string" || !value.trim())
+    throw new RangeError("Expected a project ID or null.");
+  return value.trim();
+}
+
 export function importedCardAction(
   existing: MemoryRow | undefined,
   rec: UpsertImportedCardInput,
   overwriteProtected: boolean,
 ): ImportPreviewItem["action"] | "matching_guess" {
   if (!existing) return "create";
+  if (matchesNativeExport(existing, rec)) return "unchanged";
   if (existing.protected === 1 && !overwriteProtected) return "protected_skip";
   if (!isImportedCardUnchanged(existing, rec)) return "update";
   // Early imports stored an inferred label in the explicit project column.
@@ -618,7 +646,7 @@ export class MemoryStore {
         input.asOfRange ?? null,
         input.sourceSentAt ?? null,
         input.sourceTz ?? null,
-        input.projectScope ?? null,
+        projectBinding(input.projectScope),
         now,
         now,
       );
@@ -708,8 +736,16 @@ export class MemoryStore {
       const nextDurability =
         patch.durability !== undefined ? patch.durability.trim() : existing.durability;
       const nextStatus = patch.status ?? existing.status;
+      const nextProject =
+        patch.projectScope === undefined
+          ? existing.projectScope
+          : projectBinding(patch.projectScope);
       const nextSupersededBy =
-        patch.supersededBy !== undefined ? patch.supersededBy : existing.supersededBy;
+        nextStatus === "active"
+          ? null
+          : patch.supersededBy !== undefined
+            ? patch.supersededBy
+            : existing.supersededBy;
       const nextAsOf = patch.asOf !== undefined ? patch.asOf : existing.asOf;
       const nextAsOfRange = patch.asOfRange !== undefined ? patch.asOfRange : existing.asOfRange;
 
@@ -728,7 +764,7 @@ export class MemoryStore {
       const nextProtected =
         patch.protected !== undefined
           ? patch.protected
-          : substantiveEdit
+          : substantiveEdit || nextProject !== existing.projectScope
             ? true
             : existing.protected;
       const nextVersion = existing.version + 1;
@@ -739,7 +775,8 @@ export class MemoryStore {
           `UPDATE memories SET
             track = ?, category = ?, title = ?, content = ?, scope_condition = ?,
             durability = ?, status = ?, superseded_by = ?, always_on_core = ?,
-            protected = ?, version = ?, as_of = ?, as_of_range = ?, updated_at = ?
+            protected = ?, version = ?, as_of = ?, as_of_range = ?, updated_at = ?,
+            project_scope = ?, scope_unverified = CASE WHEN ? THEN 0 ELSE scope_unverified END
           WHERE id = ?`,
         )
         .run(
@@ -757,6 +794,8 @@ export class MemoryStore {
           nextAsOf,
           nextAsOfRange,
           now,
+          nextProject,
+          Number(patch.projectScope !== undefined),
           id,
         );
       if (substantiveEdit) {
@@ -831,7 +870,7 @@ export class MemoryStore {
     let protectedSkipped = 0;
     let lineageEdgesRecorded = 0;
 
-    const selectCard = `SELECT id, import_record_key, status, track, category, title, content, scope_condition,
+    const selectCard = `SELECT id, import_record_key, origin, status, track, category, title, content, scope_condition,
       durability, always_on_core, protected, version, as_of, as_of_range, source_sent_at, source_tz,
       confidence, project_scope, scope_unverified FROM memories`;
     const findByKey = this.db.prepare(`${selectCard} WHERE import_record_key = ?`);
@@ -873,6 +912,10 @@ export class MemoryStore {
       for (const rec of records) {
         const byKey = findByKey.get(rec.importRecordKey) as MemoryRow | undefined;
         const byId = findById.get(rec.id) as MemoryRow | undefined;
+        if (!byKey && matchesNativeExport(byId, rec)) {
+          unchanged++;
+          continue;
+        }
         if (
           (byKey && byId && byKey.id !== byId.id) ||
           (byKey && rec.explicitId && byKey.id !== rec.id) ||
@@ -1051,6 +1094,7 @@ export class MemoryStore {
       distinctLineageSources: Number(lin?.sources ?? 0),
       activeModelId,
       embeddedForActiveModel,
+      pendingEmbeddings: activeModelId ? Number(counts?.active ?? 0) - embeddedForActiveModel : 0,
       staleEmbeddingsOtherModels,
     };
   }
@@ -1097,14 +1141,6 @@ export class MemoryStore {
       scopeCondition: String(r.scope_condition),
       existingHash: mode === "backfill" && r.content_hash ? String(r.content_hash) : null,
     }));
-  }
-
-  deleteEmbeddingsExceptModel(modelId: string | null): number {
-    const res = modelId
-      ? this.db.prepare("DELETE FROM memory_embeddings WHERE model_id != ?").run(modelId)
-      : this.db.prepare("DELETE FROM memory_embeddings").run();
-    if (Number(res.changes) > 0) this.embeddingGeneration++;
-    return Number(res.changes);
   }
 
   upsertEmbeddingsBatch(
@@ -1231,6 +1267,20 @@ export class MemoryStore {
     return out;
   }
 
+  interruptRunningJobs(): void {
+    // No controller survived the server. Never replay a paid operation; an
+    // explicitly paused Channel B job still owns its resumable checkpoint.
+    const now = Date.now();
+    this.db
+      .prepare(
+        `UPDATE memory_jobs SET status='interrupted', updated_at=?, finished_at=?,
+      error='Interrupted by server restart',
+      detail_json=CASE WHEN kind='sleep' THEN json_set(detail_json,'$.stage','interrupted') ELSE detail_json END
+      WHERE status='running'`,
+      )
+      .run(now, now);
+  }
+
   createJob(
     kind: MemoryJobKind,
     total: number,
@@ -1266,7 +1316,10 @@ export class MemoryStore {
     const finishedAt =
       patch.finishedAt !== undefined
         ? patch.finishedAt
-        : status === "completed" || status === "cancelled" || status === "failed"
+        : status === "completed" ||
+            status === "cancelled" ||
+            status === "failed" ||
+            status === "interrupted"
           ? now
           : existing.finishedAt;
     this.db

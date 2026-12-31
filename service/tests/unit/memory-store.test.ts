@@ -9,6 +9,15 @@ import { initializePrivateStorage, yaatLayout } from "../../src/storage/layout";
 import { cardContentHash, renderCardForPrompt } from "../../src/memory/render";
 import { MemoryConflictError } from "../../src/memory/store";
 import { MemoryService } from "../../src/memory/service";
+import {
+  loadMemorySettings,
+  loadStoredMemorySettings,
+  resolveChannelBDistillerApiKey,
+  resolveExtractTarget,
+  resolveOpenAiApiKey,
+  resolveSleepSynthesizerApiKey,
+  saveMemorySettings,
+} from "../../src/memory/settings";
 import { closeLoopback, listenOnLoopback } from "./helpers/http-test-scenarios";
 import { loopbackRequest } from "./helpers/loopback-request";
 import { testDirectory } from "./helpers/temp-directory";
@@ -1117,4 +1126,234 @@ describe("state/memory.db, retrieval, Channel A import & dual-mode Embedder", ()
     };
     expect(searchData.hits[0].card.id).toBe(created.id);
   });
+});
+
+it("filters on inferred categories, normalizes epoch units and separates keyless scopes", () => {
+  const svc = new MemoryService(testDirectory("memory-keyless-"));
+  onTestFinished(() => svc.close());
+  const row = { track: "fact", content: "Use SSH", source_sent_at: 1700000000 };
+  const rows = [
+    { ...row, project_scope: "A" },
+    { ...row, project_scope: "B", source_sent_at: 1700000000000 },
+    { ...row, project_scope: "A", scope_condition: "on CI" },
+  ];
+  const req = {
+    content: JSON.stringify([...rows, { id: "L2-ENV-A", content: "system" }]),
+    options: { includeCategories: ["user_profile"] },
+  };
+  const preview = svc.dryRunImport(req);
+  expect(preview).toMatchObject({ newCount: 3, filteredOutRows: 1, missingSourceSentAtCount: 0 });
+  expect(svc.commitImport(req)).toMatchObject({ created: 3, intraBatchDuplicateCount: 0 });
+  for (const item of rows)
+    expect(svc.commitImport({ content: JSON.stringify(item) })).toMatchObject({ unchanged: 1 });
+  for (const card of svc.listCards().cards)
+    expect(card.sourceSentAt).toBe("2023-11-14T22:13:20.000Z");
+});
+
+it("recognizes unchanged native exports without granting write authority to ID-only imports", async () => {
+  const svc = new MemoryService(testDirectory("memory-export-native-"));
+  onTestFinished(() => svc.close());
+  const manual = svc.createCard({ track: "fact", content: "manual", alwaysOnCore: true });
+  svc.store.commitExtraction(
+    {
+      workspaceId: "one",
+      messageId: "source",
+      text: "collected",
+      timestamp: Date.now(),
+      timeZone: "UTC",
+    },
+    { track: "fact", content: "collected" },
+  );
+  for (const id of ["a", "b"])
+    svc.createCard({
+      id,
+      track: "behavior",
+      content: "Never deploy without approval. Review logs before deployment.",
+      scopeCondition: "Production",
+      protected: false,
+    });
+  svc.sleep.startRun({ tracks: "behavior" });
+  await svc.sleep.waitForActiveRun();
+  const content = svc.exportCardsJsonl({ status: "active" });
+  const rows = content
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line) as { id: string; origin: string });
+  expect(rows.map((row) => row.origin).sort()).toEqual(["extracted", "manual", "synthesized"]);
+  expect(svc.dryRunImport({ content })).toMatchObject({ unchangedCount: 3, invalidRows: [] });
+  expect(svc.commitImport({ content })).toMatchObject({
+    unchanged: 3,
+    created: 0,
+    updated: 0,
+    invalidRows: [],
+    lineageEdgesRecorded: 0,
+  });
+  const original = rows.find((row) => row.id === manual.id);
+  for (const change of [
+    { content: "changed" },
+    { import_record_key: "other" },
+    { import_record_key: `id:${manual.id}` },
+  ]) {
+    const result = svc.commitImport({
+      content: JSON.stringify({ ...original, ...change }),
+      options: { overwriteProtected: true },
+    });
+    expect(result.invalidRows).toHaveLength(1);
+  }
+  expect(svc.exportCardsJsonl({ status: "active" })).toBe(content);
+});
+
+it("marks orphaned jobs interrupted on service startup without replaying paused work", async () => {
+  const dir = testDirectory("memory-restart-");
+  const before = new MemoryService(dir);
+  const jobs = (["embed_rebuild", "embed_backfill", "channel_b", "sleep"] as const).map((kind) =>
+    before.store.createJob(kind, 5, { stage: "scanning" }),
+  );
+  const paused = before.store.createJob("channel_b", 10);
+  before.store.updateJob(paused.id, { status: "paused", processed: 1 });
+  await before.close();
+  const after = new MemoryService(dir);
+  onTestFinished(() => after.close());
+  for (const job of jobs) {
+    const interrupted = after.getJob(job.id);
+    expect(interrupted).toMatchObject({ status: "interrupted", processed: 0 });
+    expect(interrupted?.finishedAt).toBeTypeOf("number");
+  }
+  expect(after.getJob(paused.id)).toMatchObject({
+    status: "paused",
+    processed: 1,
+    finishedAt: null,
+  });
+  expect(after.sleep.getStatus().history[0]).toMatchObject({
+    status: "interrupted",
+    stage: "interrupted",
+  });
+  expect(after.listJobs()).toHaveLength(5);
+});
+
+it("keeps one private shared credential, independent role opt-ins and destination-bound overrides", () => {
+  vi.stubEnv("YAAT_MEMORY_EXTRACT_MODEL", undefined);
+  vi.stubEnv("MEMORY_SHARED_TOKEN", "env-secret");
+  onTestFinished(() => {
+    vi.unstubAllEnvs();
+  });
+  const dir = testDirectory("memory-connections-");
+  const file = yaatLayout(dir).memorySettingsFile;
+  const defaults = loadMemorySettings(dir);
+  expect(defaults.shared).toEqual({
+    baseUrl: "",
+    apiKeyEnv: "",
+    hasApiKey: false,
+    hasStoredApiKey: false,
+  });
+  const shared = {
+    baseUrl: "https://first.invalid/v1",
+    apiKey: "shared-secret",
+    apiKeyEnv: "MEMORY_SHARED_TOKEN",
+  };
+  const settings = saveMemorySettings(dir, {
+    shared,
+    openaiCompatible: { connection: "shared", model: "embed" },
+  });
+  for (const role of [settings.sleep.synthesizer, settings.channelB.distiller, settings.extract]) {
+    expect(role).toMatchObject({
+      mode: "offline",
+      connection: "shared",
+      baseUrl: shared.baseUrl,
+      hasStoredApiKey: true,
+      hasApiKey: true,
+    });
+  }
+  expect(settings.extract.source).toBe("settings");
+  expect(JSON.stringify(settings)).not.toContain("secret");
+  expect(fs.readFileSync(file, "utf8").split(shared.apiKey)).toHaveLength(2);
+  if (process.platform !== "win32") expect(fs.statSync(file).mode & 0o777).toBe(0o600);
+  saveMemorySettings(dir, {
+    sleep: { synthesizer: { mode: "openai-compatible", model: "sleep" } },
+    channelB: { distiller: { connection: "custom", baseUrl: "https://other.invalid/v1" } },
+  });
+  const stored = loadStoredMemorySettings(dir);
+  expect(resolveOpenAiApiKey(stored)).toBe(shared.apiKey);
+  expect(resolveSleepSynthesizerApiKey(stored)).toBe(shared.apiKey);
+  expect(resolveChannelBDistillerApiKey(stored)).toBeNull();
+  const moved = "https://new.invalid/v1";
+  expect(() => saveMemorySettings(dir, { shared: { baseUrl: moved } })).toThrow(/Destination/);
+  expect(() =>
+    saveMemorySettings(dir, { shared: { ...shared, baseUrl: moved, apiKey: "" } }),
+  ).toThrow(/Destination/);
+  saveMemorySettings(dir, { shared: { apiKey: "", baseUrl: "https://first.invalid/v2" } });
+  expect(resolveOpenAiApiKey(loadStoredMemorySettings(dir))).toBe("env-secret");
+  expect(saveMemorySettings(dir, { shared: { baseUrl: moved } }).shared).toMatchObject({
+    hasApiKey: false,
+    hasStoredApiKey: false,
+    apiKeyEnv: "",
+  });
+  saveMemorySettings(dir, {
+    shared: { apiKey: "new-secret" },
+    extract: { connection: "shared", mode: "openai-compatible", model: "classification" },
+  });
+  expect(resolveExtractTarget(dir)).toEqual({
+    mode: "openai-compatible",
+    model: "classification",
+    baseUrl: moved,
+    apiKey: "new-secret",
+  });
+  saveMemorySettings(dir, { extract: { connection: "custom" } });
+  expect(resolveExtractTarget(dir)).toMatchObject({ apiKey: null, baseUrl: "" });
+});
+
+it("migrates legacy custom roles without sharing keys or persisting an environment Extract opt-in", () => {
+  const dir = testDirectory("memory-legacy-");
+  const layout = yaatLayout(dir);
+  fs.mkdirSync(layout.stateDir, { recursive: true });
+  const old = {
+    embedderMode: "openai-compatible",
+    openaiCompatible: {
+      baseUrl: "https://embed.invalid/v1",
+      apiKey: "index-secret",
+      model: "index",
+    },
+    sleep: {
+      synthesizer: {
+        baseUrl: "https://sleep.invalid/v1",
+        apiKey: "sleep-secret",
+        model: "sleep",
+        mode: "openai-compatible",
+      },
+    },
+  };
+  fs.writeFileSync(layout.memorySettingsFile, JSON.stringify(old));
+  vi.stubEnv("YAAT_MEMORY_EXTRACT_BASE_URL", "https://extract.invalid/v1/");
+  vi.stubEnv("YAAT_MEMORY_EXTRACT_MODEL", "extract");
+  vi.stubEnv("YAAT_MEMORY_EXTRACT_API_KEY", "extract-secret");
+  onTestFinished(() => {
+    vi.unstubAllEnvs();
+  });
+  const settings = saveMemorySettings(dir, { retrieval: { maxCards: 3 } });
+  expect(settings.openaiCompatible).toMatchObject({ connection: "custom", model: "index" });
+  expect(settings.sleep.synthesizer).toMatchObject({
+    connection: "custom",
+    mode: "openai-compatible",
+    model: "sleep",
+  });
+  expect(settings.shared.hasApiKey).toBe(false);
+  expect(settings.extract).toMatchObject({
+    source: "environment",
+    hasApiKey: true,
+    hasStoredApiKey: false,
+  });
+  const stored = loadStoredMemorySettings(dir);
+  expect(resolveSleepSynthesizerApiKey(stored)).toBe("sleep-secret");
+  expect(resolveOpenAiApiKey(stored)).toBe("index-secret");
+  expect(resolveChannelBDistillerApiKey(stored)).toBeNull();
+  expect(resolveExtractTarget(dir)).toEqual({
+    mode: "openai-compatible",
+    model: "extract",
+    baseUrl: "https://extract.invalid/v1",
+    apiKey: "extract-secret",
+  });
+  expect(fs.readFileSync(layout.memorySettingsFile, "utf8")).not.toContain("extract");
+  saveMemorySettings(dir, { extract: { mode: "offline" } });
+  saveMemorySettings(dir, { retrieval: { maxCards: 5 } });
+  expect(resolveExtractTarget(dir)).toMatchObject({ mode: "offline", apiKey: null });
 });

@@ -353,3 +353,56 @@ describe("M3 HTTP routes: Archive Restore, JSONL Export round-trip, Sleep & Chan
     expect(badModeRes.status).toBe(400);
   });
 });
+
+it("rejects missing, non-JSON and unknown embedding commands before starting a job", async () => {
+  const { memory, port } = await startMemoryHttpServer();
+  await memory.updateSettings({
+    embedderMode: "openai-compatible",
+    openaiCompatible: { baseUrl: `http://127.0.0.1:${port}/v1`, model: "ready" },
+  });
+  expect(memory.getSettings().embedder.ready).toBe(true);
+  for (const [type, body] of [
+    ["", ""],
+    ["text/plain", '{"mode":"rebuild"}'],
+    ["application/json", "{"],
+    ["application/json", "null"],
+    ["application/json", "{}"],
+    ["application/json", '{"mode":"rebuid"}'],
+  ]) {
+    const response = await loopbackRequest(port, "/api/memory/embedder/rebuild", {
+      method: "POST",
+      headers: { "content-type": type },
+      body,
+    });
+    expect(response.status).toBe(400);
+  }
+  expect(memory.listJobs()).toEqual([]);
+});
+
+it("changes project binding independently of indexed text and clears supersession on PATCH restore", async () => {
+  const { memory, port } = await startMemoryHttpServer();
+  const card = memory.createCard({
+    track: "behavior",
+    content: "Install locally",
+    protected: false,
+  });
+  memory.patchCard(card.id, { status: "archived", supersededBy: "merged" });
+  const patch = async (body: unknown, status = 200) => {
+    const response = await loopbackRequest(port, `/api/memory/cards/${card.id}`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    expect(response.status).toBe(status);
+    return JSON.parse(response.body.toString("utf8")) as unknown;
+  };
+  expect(await patch({ status: "active", projectScope: " project-a " })).toMatchObject({
+    status: "active",
+    supersededBy: null,
+    projectScope: "project-a",
+    protected: true,
+  });
+  await patch({ projectScope: 42 }, 400);
+  expect(memory.getCardDetail(card.id)?.projectScope).toBe("project-a");
+  expect(await patch({ projectScope: null })).toMatchObject({ projectScope: null });
+});

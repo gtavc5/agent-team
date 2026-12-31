@@ -12,7 +12,12 @@ import type {
   MemoryStatus,
   MemoryTrack,
 } from "../../../shared/memory";
-import { importedCardAction, type MemoryStore, type UpsertImportedCardInput } from "./store";
+import {
+  importedCardAction,
+  matchesNativeExport,
+  type MemoryStore,
+  type UpsertImportedCardInput,
+} from "./store";
 
 const FACT_CATEGORIES = new Set([
   "user_profile",
@@ -49,6 +54,12 @@ function str(v: unknown): string {
 function optStr(v: unknown): string | null {
   const s = str(v);
   return s || null;
+}
+
+function messageTimestamp(value: unknown): string | null {
+  if (typeof value !== "number") return optStr(value);
+  const date = new Date(Math.abs(value) < 1e11 ? value * 1000 : value);
+  return Number.isFinite(date.getTime()) ? date.toISOString() : null;
 }
 
 function inferTrack(
@@ -180,11 +191,10 @@ function parseJsonlRows(text: string): { rows: ExtractedRawRow[]; invalid: Impor
       } else {
         rows.push({ row: i + 1, raw: parsed });
       }
-    } catch (err) {
+    } catch {
       invalid.push({
         row: i + 1,
-        reason: `Invalid JSON: ${err instanceof Error ? err.message : String(err)}`,
-        snippet: line.slice(0, 80),
+        reason: "Invalid JSON",
       });
     }
   }
@@ -195,13 +205,13 @@ function parseJsonRows(text: string): { rows: ExtractedRawRow[]; invalid: Import
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
-  } catch (err) {
+  } catch {
     return {
       rows: [],
       invalid: [
         {
           row: 1,
-          reason: `Invalid JSON document: ${err instanceof Error ? err.message : String(err)}`,
+          reason: "Invalid JSON document",
         },
       ],
     };
@@ -414,7 +424,13 @@ function parseImportPlan(store: MemoryStore, req: ImportRequest): ParsedImportPl
     const r = item.raw;
     const rawId = str(r.id) || str(r.l2_id);
     const rawCategory = str(r.category) || (item.envelopeCategory ?? "");
-    const lowerCat = rawCategory.toLowerCase();
+    const nativeExport =
+      !!rawId &&
+      r.import_record_key === null &&
+      (r.origin === "manual" || r.origin === "extracted" || r.origin === "synthesized");
+    const track = inferTrack(str(r.track), rawCategory, rawId, defaultTrack);
+    const category = nativeExport ? rawCategory : inferCategory(rawCategory, rawId, track);
+    const lowerCat = category.toLowerCase();
 
     if (includeCats && (!lowerCat || !includeCats.has(lowerCat))) {
       filteredOutRows++;
@@ -448,12 +464,11 @@ function parseImportPlan(store: MemoryStore, req: ImportRequest): ParsedImportPl
       continue;
     }
 
-    const track = inferTrack(str(r.track), rawCategory, rawId, defaultTrack);
-    const category = inferCategory(rawCategory, rawId, track);
-    const durability =
-      str(r.durability) || str(r.volatility) || (track === "fact" ? "stable" : "permanent");
+    const durability = nativeExport
+      ? str(r.durability)
+      : str(r.durability) || str(r.volatility) || (track === "fact" ? "stable" : "permanent");
     const asOf = optStr(r.as_of) ?? optStr(r.asOf);
-    const sourceSentAt = optStr(r.source_sent_at) ?? optStr(r.sourceSentAt);
+    const sourceSentAt = messageTimestamp(r.source_sent_at) ?? messageTimestamp(r.sourceSentAt);
     const sourceTz = optStr(r.source_tz) ?? optStr(r.sourceTz);
     const confidence = optStr(r.confidence);
     // An archive’s guessed label cannot identify a YAAT project. Only explicit scope binds recall.
@@ -477,20 +492,25 @@ function parseImportPlan(store: MemoryStore, req: ImportRequest): ParsedImportPl
     ];
 
     const rawOrigin = str(r.origin);
-    const origin: MemoryOrigin = alwaysOnCore
-      ? "core"
-      : rawOrigin === "synthesized"
-        ? "synthesized"
-        : rawOrigin === "manual"
-          ? "manual"
-          : rawOrigin === "extracted"
-            ? "extracted"
-            : "imported";
+    const origin: MemoryOrigin =
+      alwaysOnCore && !nativeExport
+        ? "core"
+        : rawOrigin === "synthesized"
+          ? "synthesized"
+          : rawOrigin === "manual"
+            ? "manual"
+            : rawOrigin === "extracted"
+              ? "extracted"
+              : "imported";
 
     // Separate import_record_key from memory_lineage so shared L1 sources never collapse cards.
     const explicitKey = str(r.import_record_key) || str(r.importRecordKey);
+    const scope =
+      scopeCondition || projectScope ? `\0${scopeCondition}\0${projectScope ?? ""}` : "";
     const digest = createHash("sha256")
-      .update(explicitKey ? `key\0${explicitKey}` : `${track}\0${category}\0${title}\0${content}`)
+      .update(
+        explicitKey ? `key\0${explicitKey}` : `${track}\0${category}\0${title}\0${content}${scope}`,
+      )
       .digest("hex")
       .slice(0, 16);
     const id = rawId || `imp-${digest}`;
@@ -500,6 +520,7 @@ function parseImportPlan(store: MemoryStore, req: ImportRequest): ParsedImportPl
       row: item.row,
       id,
       explicitId: !!rawId,
+      nativeExport: nativeExport && !explicitKey,
       importRecordKey,
       track,
       category,
@@ -534,16 +555,20 @@ function parseImportPlan(store: MemoryStore, req: ImportRequest): ParsedImportPl
   for (const rec of candidates) {
     const { id, importRecordKey, row } = rec;
     const duplicate = recordsByKey.get(importRecordKey);
-    const existingKeyId = existingKeys.get(importRecordKey)?.id;
+    const existing = existingIds.get(id);
+    const existingKey = existingKeys.get(importRecordKey);
+    const nativeMatch = matchesNativeExport(existing, rec);
+    const existingKeyId = existingKey?.id;
     if (
       (duplicate && rec.explicitId && duplicate.id !== id) ||
       (keysById.has(id) && keysById.get(id) !== importRecordKey) ||
       (existingKeyId !== undefined && rec.explicitId && existingKeyId !== id) ||
-      (existingIds.has(id) && existingKeyId !== id)
+      (existing && !nativeMatch && (existingKeyId !== id || existing.import_record_key === null))
     ) {
       invalidRows.push({ row, reason: `Conflicting identity mapping for id "${id}"` });
       continue;
     }
+    if (existing && nativeMatch) existingKeys.set(importRecordKey, existing);
     keysById.set(id, importRecordKey);
     if (duplicate) {
       intraBatchDuplicateCount++;

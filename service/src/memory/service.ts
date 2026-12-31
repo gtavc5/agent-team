@@ -83,6 +83,7 @@ export class MemoryService {
       this.overrides.factRecencyHalfLifeDays = config.fact_recency_half_life_days;
     this.onEvent = options?.onEvent;
     this.store = new MemoryStore(baseDir);
+    this.store.interruptRunningJobs();
     this.extractor = new MemoryExtractor(this.store, () =>
       this.emit({ kind: "cards_changed", reason: "extract" }),
     );
@@ -213,9 +214,8 @@ export class MemoryService {
   }
 
   commitImport(req: ImportRequest): ImportCommitResponse {
-    const { affectedIds, ...result } = commitImport(this.store, req);
-
     const embedStatus = this.embedder.getStatusSync();
+    const { affectedIds, ...result } = commitImport(this.store, req);
     const trigger = req.options?.triggerEmbeddingBackfill;
     const shouldBackfill =
       embedStatus.mode === "openai-compatible"
@@ -313,13 +313,8 @@ export class MemoryService {
     this.queuedBackfillEntries.clear();
     this.activeEmbedJob?.finalizeCancel();
 
-    if (mode === "rebuild" && options?.cardIds === undefined) {
-      // Never mix vectors from multiple models.
-      this.store.deleteEmbeddingsExceptModel(null);
-    } else {
-      this.store.deleteEmbeddingsExceptModel(activeModelId);
-    }
-
+    // One row per card. Replace it only after the new batch is validated;
+    // all readers already join on the selected model ID.
     const candidates = this.store.getActiveCardsForEmbedding(activeModelId, mode, options?.cardIds);
     const workItems = candidates
       .map((c) => ({
@@ -338,120 +333,124 @@ export class MemoryService {
       workItems.length,
       { modelId: activeModelId, mode },
     );
-    if (workItems.length === 0) {
-      this.emit({ kind: "job_progress", job });
-      const done = this.store.updateJob(job.id, { status: "completed", processed: 0 })!;
-      this.emit({ kind: "job_progress", job: done });
-      return done;
-    }
-
     const abort = new AbortController();
     let processed = 0;
     let skipped = 0;
     let failed = 0;
     let finalized = false;
+    let failure: string | null = null;
+    const report = (status: "running" | "completed" | "cancelled" | "failed") => {
+      const updated = this.store.updateJob(job.id, {
+        status,
+        processed,
+        failed,
+        ...(status === "failed" && { error: failure ?? "Embedding batch failed" }),
+        ...(skipped && { detail: { modelId: activeModelId, mode, skipped } }),
+      })!;
+      finalized = status !== "running";
+      this.emit({ kind: "job_progress", job: updated });
+      if (status !== "running") this.emit({ kind: "cards_changed", reason: "embeddings_updated" });
+      return updated;
+    };
+    if (!workItems.length) {
+      this.emit({ kind: "job_progress", job });
+      return report("completed");
+    }
     const finalizeCancel = () => {
       if (finalized) return this.store.getJob(job.id);
-      const cancelled = this.store.updateJob(job.id, { status: "cancelled", processed, failed })!;
-      finalized = true;
-      this.emit({ kind: "job_progress", job: cancelled });
       abort.abort();
-      return cancelled;
+      return report("cancelled");
+    };
+    let receivedVectors = false;
+    const runBatch = async (chunk: typeof workItems): Promise<number | undefined> => {
+      if (finalized) return;
+      if (this.embedder.getActiveModelId() !== activeModelId) {
+        finalizeCancel();
+        return;
+      }
+      const batch = chunk.filter((item) => {
+        const current = this.store.getCard(item.id);
+        return (
+          current?.status === "active" &&
+          current.version === item.version &&
+          cardContentHash(current) === item.hash
+        );
+      });
+      skipped += chunk.length - batch.length;
+      processed += chunk.length - batch.length;
+      if (!batch.length) {
+        report("running");
+        return;
+      }
+      const embedded = await this.embedder.embedTexts(
+        batch.map((item) => item.text),
+        {
+          isQuery: false,
+          signal: abort.signal,
+        },
+      );
+      if (finalized) return;
+      const rejection = embedded && "error" in embedded ? embedded : null;
+      if (!embedded || "error" in embedded || embedded.modelId !== activeModelId) {
+        failure = rejection?.error ?? this.embedder.getFallbackReason();
+        const code = rejection?.status;
+        if (code !== 400 && code !== 413 && code !== 422) {
+          failed += batch.length;
+          report("failed");
+          return;
+        }
+        if (batch.length > 1) {
+          if (code !== 413 && !receivedVectors) {
+            // An invalid model can also return 400/422. Before fanning out,
+            // try opposite ends of the batch and keep any successful vectors.
+            const first = await runBatch([batch[0]]);
+            let end = batch.length;
+            if (first === 400 || first === 422) {
+              const last = await runBatch([batch[--end]]);
+              if (first === last && !finalized) {
+                report("failed");
+                return;
+              }
+            }
+            if (end > 1) await runBatch(batch.slice(1, end));
+          } else {
+            const mid = Math.floor(batch.length / 2);
+            await runBatch(batch.slice(0, mid));
+            await runBatch(batch.slice(mid));
+          }
+          return;
+        }
+        failed++;
+      } else {
+        receivedVectors = true;
+        this.store.upsertEmbeddingsBatch(
+          batch.map((item, idx) => ({
+            memoryId: item.id,
+            modelId: activeModelId,
+            dimensions: embedded.dimensions,
+            vector: embedded.vectors[idx],
+            contentHash: item.hash,
+          })),
+        );
+      }
+      processed += batch.length;
+      report("running");
+      return rejection?.status ?? undefined;
     };
     const promise = Promise.resolve().then(async () => {
       try {
-        for (let i = 0; i < workItems.length; i += EMBED_BATCH_SIZE) {
-          if (finalized) return;
-          const target = this.embedder.getStatusSync();
-          if (target.mode !== status.mode || target.activeModelId !== activeModelId) {
-            finalizeCancel();
-            return;
-          }
-          const chunk = workItems.slice(i, i + EMBED_BATCH_SIZE);
-          const batch = chunk.filter((item) => {
-            if (!snapshots) return true;
-            const current = this.store.getCard(item.id);
-            return (
-              current?.status === "active" &&
-              current.version === item.version &&
-              cardContentHash(current) === item.hash
-            );
-          });
-          const skippedInChunk = chunk.length - batch.length;
-          if (skippedInChunk > 0) {
-            skipped += skippedInChunk;
-            processed += skippedInChunk;
-          }
-          if (!batch.length) {
-            if (skippedInChunk > 0) {
-              const progress = this.store.updateJob(job.id, {
-                processed,
-                failed,
-                detail: { modelId: activeModelId, mode, skipped },
-              })!;
-              this.emit({ kind: "job_progress", job: progress });
-            }
-            continue;
-          }
-          const embedded = await this.embedder.embedTexts(
-            batch.map((b) => b.text),
-            { isQuery: false, signal: abort.signal },
-          );
-          if (finalized) return;
-          if (!embedded || embedded.modelId !== activeModelId) {
-            failed += batch.length;
-            const errJob = this.store.updateJob(job.id, {
-              status: "failed",
-              processed,
-              failed,
-              error: this.embedder.getFallbackReason() ?? "Embedding batch failed",
-            })!;
-            finalized = true;
-            this.emit({ kind: "job_progress", job: errJob });
-            return;
-          }
-
-          this.store.upsertEmbeddingsBatch(
-            batch.map((item, idx) => ({
-              memoryId: item.id,
-              modelId: activeModelId,
-              dimensions: embedded.dimensions,
-              vector: embedded.vectors[idx],
-              contentHash: item.hash,
-            })),
-          );
-          processed += batch.length;
-          const progress = this.store.updateJob(job.id, {
-            processed,
-            failed,
-            ...(skipped > 0 ? { detail: { modelId: activeModelId, mode, skipped } } : {}),
-          })!;
-          this.emit({ kind: "job_progress", job: progress });
+        for (let i = 0; i < workItems.length && !finalized; i += EMBED_BATCH_SIZE) {
+          await runBatch(workItems.slice(i, i + EMBED_BATCH_SIZE));
         }
-
+        if (!finalized) report(failed ? "failed" : "completed");
+      } catch {
         if (finalized) return;
-        const done = this.store.updateJob(job.id, {
-          status: "completed",
-          processed,
-          failed,
-          ...(skipped > 0 ? { detail: { modelId: activeModelId, mode, skipped } } : {}),
-        })!;
-        finalized = true;
-        this.emit({ kind: "job_progress", job: done });
-        this.emit({ kind: "cards_changed", reason: "embeddings_updated" });
-      } catch (err) {
-        if (finalized) return;
-        const ended = this.store.updateJob(job.id, {
-          status: "failed",
-          processed,
-          failed,
-          error: err instanceof Error ? err.message : String(err),
-        })!;
-        finalized = true;
-        this.emit({ kind: "job_progress", job: ended });
+        failure = "Could not finish embedding batch.";
+        report("failed");
       } finally {
         if (this.activeEmbedJob?.id === job.id) {
           this.activeEmbedJob = null;
+          if (this.store.getJob(job.id)?.status !== "completed") this.queuedBackfillEntries.clear();
           if (this.queuedBackfillEntries.size > 0) {
             const target = this.embedder.getStatusSync();
             const expectedSnapshots = new Map<string, CardSnapshot>();
@@ -460,7 +459,7 @@ export class MemoryService {
                 expectedSnapshots.set(id, entry);
             }
             this.queuedBackfillEntries.clear();
-            if (expectedSnapshots.size && this.store.getJob(job.id)?.status === "completed") {
+            if (expectedSnapshots.size) {
               this.startEmbeddingJob("backfill", {
                 cardIds: [...expectedSnapshots.keys()],
                 expectedSnapshots,
