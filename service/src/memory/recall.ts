@@ -46,6 +46,12 @@ function revision(card: MemoryCard): DeliveredMemory {
   };
 }
 
+export interface MemoryTurnSettleDetail {
+  activeIds: ReadonlySet<string>;
+  touchedIds: ReadonlySet<string>;
+  revokedIds: ReadonlySet<string>;
+}
+
 export interface RecallOptions {
   onEvent?: (event: MemoryWsEvent) => void;
   sessionState?: (workspaceId: string, agentId: string) => SessionState | undefined;
@@ -55,6 +61,7 @@ export interface RecallOptions {
     agentId: string,
     summary: MessageMemorySummary,
     owner?: TurnInput,
+    detail?: MemoryTurnSettleDetail,
   ) => void;
   usageSink?: MemoryUsageSink;
 }
@@ -278,13 +285,22 @@ export class SessionRecall {
       }
       // Pi rebuilds the full projection on each request. Stateful providers
       // send only deltas, so count their acknowledged ledger before truncation.
-      const activeThisTurn = [...entries.values()].filter((e) => e.action !== "revoked").length;
-      const active = turnEpoch
-        ? state.memoryDelivery?.epoch === turnEpoch
-          ? state.memoryDelivery.cards.length
-          : 0
-        : activeThisTurn;
-      const carried = Math.max(0, active - activeThisTurn);
+      const touchedIds = new Set<string>();
+      const revokedIds = new Set<string>();
+      for (const { cardId, action } of entries.values()) {
+        if (action === "revoked") revokedIds.add(cardId);
+        else touchedIds.add(cardId);
+      }
+      const activeIds = turnEpoch
+        ? new Set(
+            state.memoryDelivery?.epoch === turnEpoch
+              ? state.memoryDelivery.cards.map(([id]) => id)
+              : [],
+          )
+        : touchedIds;
+      const active = activeIds.size;
+      let carried = 0;
+      for (const id of activeIds) if (!touchedIds.has(id)) carried++;
       this.options.onTurnSettled(
         workspaceId,
         agentId,
@@ -297,6 +313,7 @@ export class SessionRecall {
           ...(turn.vectorMs !== undefined && { vectorMs: turn.vectorMs }),
         },
         owner,
+        { activeIds, touchedIds, revokedIds },
       );
     };
     return {

@@ -238,6 +238,9 @@ export class Workspace {
   // Original prose is not recoverable from the assembled Pi messages. Keep only
   // this live agent's last three delivered submissions, never transcript copies.
   private readonly memorySubmissions = new WeakMap<AgentEntry, UserSubmission[]>();
+  // Track full touched active card IDs per reply so multi-plan carried counts stay
+  // exact even after persisted display entries are bounded to 12.
+  private readonly memoryReplyTouched = new WeakMap<TurnInput, Set<string>>();
   private hostRegistry: HostRegistry;
   private disposed = false;
   // Messages changed since the history was last saved; new and dropped
@@ -584,6 +587,11 @@ export class Workspace {
     agentId: string,
     summary: NonNullable<Message["memory"]>,
     owner: TurnInput | undefined,
+    detail?: {
+      activeIds: ReadonlySet<string>;
+      touchedIds: ReadonlySet<string>;
+      revokedIds: ReadonlySet<string>;
+    },
   ): void {
     const entry = this.agents.get(agentId);
     if (!owner || !entry || this.sealed || this.disposed) return;
@@ -602,24 +610,38 @@ export class Workspace {
     if (!target) return;
     const prev = target.memory;
     const entries = new Map((prev?.entries ?? []).map((e) => [e.cardId, e]));
-    const incomingIds = new Set(summary.entries.map((e) => e.cardId));
-    const priorTouchedActive = (prev?.entries ?? []).filter(
-      (e) => e.action !== "revoked" && !incomingIds.has(e.cardId),
-    ).length;
     for (const item of summary.entries) {
       entries.delete(item.cardId);
       entries.set(item.cardId, item);
     }
-    // Carried cards can only stay unchanged or be updated/revoked within a reply.
-    const carried =
-      summary.carried === undefined
-        ? undefined
-        : prev
-          ? Math.min(
-              prev.carried ?? summary.carried,
-              Math.max(0, summary.carried - priorTouchedActive),
-            )
-          : summary.carried;
+    const touched = this.memoryReplyTouched.get(owner) ?? new Set<string>();
+    this.memoryReplyTouched.set(owner, touched);
+    if (detail) {
+      for (const id of detail.touchedIds) touched.add(id);
+      for (const id of detail.revokedIds) touched.delete(id);
+    } else {
+      for (const item of summary.entries) {
+        if (item.action === "revoked") touched.delete(item.cardId);
+        else touched.add(item.cardId);
+      }
+    }
+    let carried: number | undefined;
+    if (detail) {
+      let unchanged = 0;
+      for (const id of detail.activeIds) if (!touched.has(id)) unchanged++;
+      carried = unchanged;
+    } else if (summary.carried !== undefined) {
+      const incomingIds = new Set(summary.entries.map((e) => e.cardId));
+      const priorTouchedActive = (prev?.entries ?? []).filter(
+        (e) => e.action !== "revoked" && !incomingIds.has(e.cardId),
+      ).length;
+      carried = prev
+        ? Math.min(
+            prev.carried ?? summary.carried,
+            Math.max(0, summary.carried - priorTouchedActive),
+          )
+        : summary.carried;
+    }
     target.memory = {
       ...summary,
       ...(carried !== undefined && { carried }),

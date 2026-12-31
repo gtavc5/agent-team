@@ -1126,6 +1126,7 @@ it("filters credential sources and completes with retryable provider validation 
   const { manager, baseDir, store } = setup();
   const sourceBlock = "The deployment login below:\n\noperator-mask\npassword-mask";
   const cjkSourceBlock = "账户密码：\n管理员\n春风又绿江南岸";
+  const punctuatedCjkSourceBlock = "账户密码：\n管理员.运维\n春风又绿江南岸！";
   const cardBlock =
     "Use these credentials:\n\nThe first line selects the account.\n\noperator-mask\npassword-mask";
   const keyProse = "Recovery secret: YubiKey kept offline.";
@@ -1169,16 +1170,25 @@ it("filters credential sources and completes with retryable provider validation 
       distiller: { mode: "openai-compatible", baseUrl: `http://127.0.0.1:${port}`, model: "test" },
     },
   });
-  const req = users(sourceBlock, cjkSourceBlock, fact, preference, keyProse);
+  const req = users(
+    sourceBlock,
+    cjkSourceBlock,
+    punctuatedCjkSourceBlock,
+    fact,
+    preference,
+    keyProse,
+  );
   expect(await manager.dryRun(req)).toMatchObject({
     newChunks: 3,
-    filteredReasons: { credential: 2 },
+    filteredReasons: { credential: 3 },
   });
   const job = await manager.waitForJob(manager.startRun(req).id);
   expect(requests.map((texts) => texts.at(-1))).toEqual([fact, preference, keyProse]);
   expect(requests.flat()).not.toContain(sourceBlock);
   expect(requests.flat()).not.toContain(cjkSourceBlock);
+  expect(requests.flat()).not.toContain(punctuatedCjkSourceBlock);
   expect(JSON.stringify(requests)).not.toContain("春风又绿江南岸");
+  expect(JSON.stringify(requests)).not.toContain("管理员.运维");
   expect(job).toMatchObject({
     status: "completed",
     error: null,

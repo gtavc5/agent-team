@@ -17,7 +17,7 @@ const ENVELOPE_OR_RECEIPT =
 const CREDENTIAL_CUE =
   /(?:账户密码|账号密码|账号和密码|用户名(?:和|及)?密码|登录(?:信息|凭据)|密码如下|\b(?:credentials?|username and password|login)\b)(?:\s*(?:如下|来看|below))?\s*[:：]?$/iu;
 const BARE_CREDENTIAL =
-  /^(?:(?!.*[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}])\S{4,64}|[^\s。，、？！；：,.?!;]{2,64})$/u;
+  /^(?:(?!.*[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}])\S{4,64}|[^\s。，、；]{2,64})$/u;
 
 function hasMultilineCredential(text: string): boolean {
   const lines = text

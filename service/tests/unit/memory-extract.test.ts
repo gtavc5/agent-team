@@ -42,6 +42,7 @@ it("blocks multiline credential values within three nonempty lines without block
     cleanMemoryText("登录凭据如下：\r\n\r\n请查看下面一行，仅用于测试。\r\n用户名示例：\r\nmask"),
   ).toBe(false);
   expect(cleanMemoryText("账户密码：\n管理员\n春风又绿江南岸")).toBe(false);
+  expect(cleanMemoryText("账户密码：\n管理员.运维\n春风又绿江南岸！")).toBe(false);
   expect(
     cleanMemoryText(
       "账户密码：\n这里只讨论政策，不附带凭据。\n另有一行说明。\n请咨询管理员。\nmask",

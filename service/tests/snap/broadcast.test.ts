@@ -306,6 +306,57 @@ describe("broadcast parity", () => {
     );
   });
 
+  it("keeps carried exact across multi-plan turns even when plan 1 injects more than 12 cards", async () => {
+    const name = "panel-question-roundtrip";
+    const { workspace } = await captureBroadcast(
+      "pi",
+      readRecording(recordingPath("pi", name)),
+      await loadFixture("pi", name),
+    );
+    const reply = workspace.messages.filter((m) => m.kind === "agent").at(-1)!;
+    const owner = workspace.agentInput(reply.agentId!)!;
+    const injectedIds = Array.from({ length: 13 }, (_, idx) => `new-${idx + 1}`);
+    const activeIds = new Set(["carried-1", "carried-2", ...injectedIds]);
+    // Plan 1: 2 carried cards + 13 newly injected cards -> carried = 2, display bounded to 12.
+    workspace.recordMemory(
+      reply.agentId!,
+      {
+        traceId: "plan-1",
+        active: activeIds.size,
+        carried: 2,
+        entries: injectedIds.slice(-12).map((cardId) => ({
+          cardId,
+          version: 1,
+          title: cardId,
+          action: "injected",
+        })),
+      },
+      owner,
+      { activeIds, touchedIds: new Set(injectedIds), revokedIds: new Set() },
+    );
+    expect(reply.memory).toMatchObject({ active: 15, carried: 2 });
+    expect(reply.memory?.entries).toHaveLength(12);
+
+    // Plan 2: updates carried-1 in the same reply -> only carried-2 remains unchanged (carried = 1).
+    workspace.recordMemory(
+      reply.agentId!,
+      {
+        traceId: "plan-2",
+        active: activeIds.size,
+        carried: 14,
+        entries: [{ cardId: "carried-1", version: 2, title: "Carried 1", action: "updated" }],
+      },
+      owner,
+      { activeIds, touchedIds: new Set(["carried-1"]), revokedIds: new Set() },
+    );
+    expect(reply.memory).toMatchObject({ active: 15, carried: 1 });
+    expect(reply.memory?.entries).toHaveLength(12);
+    expect(reply.memory?.entries.at(-1)).toMatchObject({
+      cardId: "carried-1",
+      action: "updated",
+    });
+  });
+
   it("keeps native cards and media warnings identical on the wire and in reopened history", async () => {
     const { tape, dir } = await nativeTape();
     const { frames, messages, workspaceState } = await captureBroadcast(
