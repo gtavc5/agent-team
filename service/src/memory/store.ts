@@ -443,13 +443,13 @@ export class MemoryStore {
     if (query.protectedOnly) {
       where.push("m.protected = 1");
     }
-    const q = query.q?.trim();
-    if (q) {
-      const lowered = q.toLowerCase();
-      where.push(
-        "(instr(lower(m.id), ?) > 0 OR instr(lower(m.title), ?) > 0 OR instr(lower(m.content), ?) > 0 OR instr(lower(m.scope_condition), ?) > 0 OR instr(lower(m.category), ?) > 0)",
-      );
-      filterArgs.push(lowered, lowered, lowered, lowered, lowered);
+    const terms = query.q?.trim().toLowerCase().split(/\s+/u);
+    if (terms?.[0]) {
+      where.push(`NOT EXISTS (SELECT 1 FROM json_each(?) AS term WHERE
+        instr(lower(m.id), term.value) = 0 AND instr(lower(m.title), term.value) = 0 AND
+        instr(lower(m.content), term.value) = 0 AND instr(lower(m.scope_condition), term.value) = 0 AND
+        instr(lower(m.category), term.value) = 0)`);
+      filterArgs.push(JSON.stringify(terms));
     }
 
     const whereClause = where.length ? `WHERE ${where.join(" AND ")}` : "";
@@ -1254,7 +1254,7 @@ export class MemoryStore {
     return slab;
   }
 
-  getActiveCardsMap(
+  getCardsMap(
     ids: readonly string[],
     activeModelId: string | null = null,
   ): Map<string, MemoryCard> {

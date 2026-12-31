@@ -16,9 +16,9 @@ const authFailure = {
   id: 2,
 };
 
-async function readFiles() {
-  const paths = JSON.parse(readFileSync(file + ".read", "utf8"));
-  unlinkSync(file + ".read");
+async function callTools() {
+  const calls = JSON.parse(readFileSync(file + ".calls", "utf8"));
+  unlinkSync(file + ".calls");
   const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
   const { StreamableHTTPClientTransport } =
     await import("@modelcontextprotocol/sdk/client/streamableHttp.js");
@@ -28,8 +28,8 @@ async function readFiles() {
   });
   await client.connect(transport);
   try {
-    for (const path of paths) {
-      const result = await client.callTool({ name: "pi_read", arguments: { path } });
+    for (const call of calls) {
+      const result = await client.callTool(call);
       record({ result });
       if (result.isError) break;
     }
@@ -55,7 +55,7 @@ for await (const line of createInterface({ input: process.stdin })) {
   if (key === "exit") process.exit(1);
   if (key === "stall") continue;
   if (key === "turn") {
-    if (existsSync(file + ".read")) await readFiles();
+    if (existsSync(file + ".calls")) await callTools();
     send({ ...snap.chunk, params: { ...snap.chunk.params, sessionId: params.sessionId } });
     send({ ...snap.end, id });
     continue;

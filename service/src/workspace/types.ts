@@ -205,10 +205,20 @@ export interface RetiredAgentSession {
   lastPromptTokens: number | null;
 }
 
+export interface DeliveredMemory {
+  version: number;
+  digest: string;
+}
+interface MemoryDelivery {
+  epoch: string;
+  cards: [string, DeliveredMemory][];
+}
+
 export interface AgentState extends AgentInfo {
   session: SessionState;
   codexHandoff?: true;
   memoryBlockedIds?: string[];
+  memoryDelivery?: MemoryDelivery;
   /** Total successful clear operations, independent of the retired history cap. */
   clearCount?: number;
   /** Materialized retired sessions, newest first, capped at MAX_RETIRED_SESSIONS. */
@@ -384,6 +394,7 @@ export interface AgentEntry {
   session: HostSessionHandle;
   codexHandoff?: true;
   memoryBlockedIds?: string[];
+  memoryDelivery?: MemoryDelivery;
   clearCount: number;
   retiredSessions: RetiredAgentSession[];
   handler: (event: StreamEvent, meta?: SessionEventMeta) => void;

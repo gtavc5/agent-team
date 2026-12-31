@@ -73,6 +73,8 @@ export function currentSystemInstructions(context: Context): string {
 
 export interface PromptProjectionOptions {
   activeWork?: ActiveWorkContext;
+  memory?: string;
+  invalidations?: { id: string; text: string }[];
   verifiedReferences?: ReadonlyArray<VerifiedReference>;
   entryIds?: ReadonlyArray<string | undefined>;
   protectRecentCount?: number;
@@ -81,6 +83,8 @@ export interface PromptProjectionOptions {
 
 export interface PromptParts {
   prompt: ContentBlock[];
+  memoryInjected?: boolean;
+  invalidationsOnly?: string[];
   truncatedToolResults: number;
   replacedReferences?: ReplacedReferenceRecord[];
 }
@@ -305,8 +309,41 @@ export function buildPromptParts(
     }
   }
   const { text: history, truncatedToolResults } = boundedSection(heading, entries, historyBudget);
-  const contextText = [instructionSection, history].filter(Boolean).join(REQUEST_BOUNDARY);
-  const prompt = history ? withHistory : withoutHistory;
+  let contextText = [instructionSection, history].filter(Boolean).join(REQUEST_BOUNDARY);
+  let prompt = history ? withHistory : withoutHistory;
+  // Memory follows active work on the transport only. Never compact, replace
+  // references or shorten tool output to make room for optional context.
+  let memoryInjected = false;
+  let invalidationsOnly: string[] | undefined;
+  if (options?.memory) {
+    const base = history
+      ? contextText
+      : [instructionSection, heading].filter(Boolean).join(REQUEST_BOUNDARY);
+    const remaining = MAX_PROMPT_BYTES - tailBytes(withHistory) - utf8Bytes(base + ENTRY_SEPARATOR);
+    const framed = (text: string) =>
+      renderEntry({ label: "## Memory", body: neutralizeSlashCommands(text) });
+    let memory = framed(options.memory);
+    if (utf8Bytes(memory) > remaining) {
+      // Never split a versioned instruction or parse IDs back out of card
+      // prose. Keep as many complete invalidations as the warm request allows.
+      memory = "";
+      invalidationsOnly = [];
+      let body = "";
+      for (const { id, text } of options.invalidations ?? []) {
+        const next = body ? body + "\n" + text : text;
+        const candidate = framed(next);
+        if (utf8Bytes(candidate) > remaining) continue;
+        memory = candidate;
+        body = next;
+        invalidationsOnly.push(id);
+      }
+    }
+    if (memory) {
+      contextText = base + ENTRY_SEPARATOR + memory;
+      prompt = withHistory;
+      memoryInjected = true;
+    }
+  }
   if (contextText)
     prompt.unshift(
       contextResource(fresh ? "context" : update ? "instructions" : "external-delta", contextText),
@@ -315,6 +352,7 @@ export function buildPromptParts(
     throw new AntigravityAcpError("invalid_input", "User message has no supported content");
   return {
     prompt,
+    ...(memoryInjected && { memoryInjected, invalidationsOnly }),
     truncatedToolResults,
     ...(replacedReferences ? { replacedReferences } : {}),
   };

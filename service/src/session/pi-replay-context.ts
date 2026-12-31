@@ -1,4 +1,4 @@
-import type { PiMemoryPlan, PiMemoryRequest } from "./panel-tools";
+import type { MemoryPlan, MemoryRequest } from "./panel-tools";
 import { arrangeModelContext, projectVerifiedReferences } from "../../../shared/context-continuity";
 import { bodyDigest, verifiedProjection, type PiContinuity } from "./acp/capabilities";
 import {
@@ -176,7 +176,7 @@ export async function projectPiMemory(
   messages: Messages,
   model: NonNullable<ExtensionContext["model"]>,
   systemPrompt: string,
-  plan: (request: Extract<PiMemoryRequest, { kind: "plan" }>) => Promise<PiMemoryPlan | undefined>,
+  plan: (request: Extract<MemoryRequest, { kind: "plan" }>) => Promise<MemoryPlan | undefined>,
 ): Promise<{ messages: Messages; traceId?: string; injected: boolean }> {
   const current = messages.filter((m) => m.role !== "custom" || m.customType !== MEMORY);
   // User-role history can contain quotes, paths, and framework-generated work.

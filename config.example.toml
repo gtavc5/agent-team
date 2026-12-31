@@ -102,7 +102,7 @@ enabled = false
 retention_days = 30 # integer 1–365; pruned while enabled (default: 30)
 
 # ---------------------------------------------------------------------------
-# [memory] — Long-term memory and Pi recall (opt-in, restart required)
+# [memory] — Long-term memory and session recall (opt-in, restart required)
 # Session token usage remains available when disabled. Existing cards are kept.
 # Optional retrieval defaults override saved values at each start.
 # ---------------------------------------------------------------------------

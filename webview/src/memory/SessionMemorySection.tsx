@@ -21,9 +21,19 @@ interface SessionMemorySectionProps {
   onOpenSandbox: () => void;
 }
 
-const actionLabels = { injected: "Injected", skipped: "Skipped", revoked: "Revoked" };
+const actionLabels = {
+  injected: "Injected",
+  skipped: "Skipped",
+  revoked: "Revoked",
+  updated: "Updated",
+};
 
-const actionIcons = { injected: "check", skipped: "next", revoked: "undo" } as const;
+const actionIcons = {
+  injected: "check",
+  skipped: "next",
+  revoked: "undo",
+  updated: "refresh",
+} as const;
 
 function CardActions({
   entry,
@@ -446,20 +456,27 @@ export function SessionMemorySection({
                     </span>
                   }
                 >
-                  <div className="mem-trace-metrics mem-muted tnum">
-                    <span>
-                      <Icon name="pin" />
-                      Stable prefix {metric(turn.stablePrefixBytes)} B
-                    </span>
-                    <span>
-                      <Icon name="refresh" />
-                      Cache read {metric(turn.cacheRead)} tokens
-                    </span>
-                    <span>
-                      <Icon name="input" />
-                      New input {metric(turn.input)} tokens
-                    </span>
-                  </div>
+                  {turn.stateful && !turn.entries.length && (
+                    <p className="mem-muted">No memory changes this turn.</p>
+                  )}
+                  {(turn.stablePrefixBytes !== null ||
+                    turn.cacheRead !== null ||
+                    turn.input !== null) && (
+                    <div className="mem-trace-metrics mem-muted tnum">
+                      <span>
+                        <Icon name="pin" />
+                        Stable prefix {metric(turn.stablePrefixBytes)} B
+                      </span>
+                      <span>
+                        <Icon name="refresh" />
+                        Cache read {metric(turn.cacheRead)} tokens
+                      </span>
+                      <span>
+                        <Icon name="input" />
+                        New input {metric(turn.input)} tokens
+                      </span>
+                    </div>
+                  )}
                   {turn.vectorFallback && (
                     <p className="mem-muted">
                       {turn.vectorFallback === "timeout"

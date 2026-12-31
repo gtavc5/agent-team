@@ -433,7 +433,7 @@ export interface MemoryTraceEntry {
   version: number;
   title: string;
   content: string;
-  action: "injected" | "skipped" | "revoked";
+  action: "injected" | "skipped" | "revoked" | "updated";
   reason: string;
 }
 
@@ -444,6 +444,7 @@ export interface MemoryTraceTurn {
   cacheRead: number | null;
   input: number | null;
   vectorFallback?: "timeout" | "unavailable";
+  stateful?: boolean;
   entries: MemoryTraceEntry[];
 }
 

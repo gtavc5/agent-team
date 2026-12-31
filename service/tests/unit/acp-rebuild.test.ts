@@ -12,12 +12,15 @@ import {
   getCurrentSystemPrompt,
   isContextOverflow,
   type AssistantMessage,
+  type Message,
 } from "@earendil-works/pi-ai";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { gunzipSync } from "node:zlib";
 import { join } from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { startSeededProject } from "./helpers/seeded-server";
+import { AntigravityRuntime } from "../../src/acp-provider/runtime";
+import { MemoryService } from "../../src/memory/service";
 import { FALLBACK_MODELS } from "../../src/acp-provider/primitives/models";
 import { transcriptPreview } from "../../src/acp-provider/primitives/prompt";
 import { PanelBridge, type PanelSessionRegistration } from "../../src/session/panel-bridge";
@@ -47,6 +50,7 @@ async function openSession(
     sessionFile?: string;
     leafId?: string;
     persistentStore?: boolean;
+    defaultTools?: boolean;
   },
 ) {
   const tape = opts?.tape ?? new AgyReplay();
@@ -119,7 +123,7 @@ async function openSession(
     resourceLoader,
     sessionManager,
     model,
-    tools: ["read", "antigravity_acp_permission"],
+    tools: opts?.defaultTools ? undefined : ["read", "antigravity_acp_permission"],
   });
   const runner = session.extensionRunner;
   let closed = false;
@@ -177,6 +181,160 @@ async function openSession(
     },
   };
 }
+
+it("keeps ACP warm across private recall, MCP search, replacement and revocation", async () => {
+  const tape = new AgyReplay();
+  const state = {};
+  const memory = new MemoryService(tape.root, { sessionState: () => state });
+  onTestFinished(() => memory.close());
+  await memory.updateSettings({ embedderMode: "fts-only" });
+  memory.createCard({ id: "color", track: "fact", content: "Blue /plan", alwaysOnCore: true });
+  memory.createCard({ id: "review", track: "behavior", content: "审稿核对原文", protected: false });
+  const tools = memory.recall.tools("room", "owner", undefined, () => true);
+  const run = await openSession(
+    [],
+    { agentId: "owner", getToolset: () => ({ ...tools, instructions: "" }) },
+    false,
+    { tape, persistentStore: true, defaultTools: true },
+  );
+  const send = async (message: string) => {
+    await run.session.prompt(message);
+    expect(run.attempts.at(-1)?.stopReason, run.attempts.at(-1)?.errorMessage).toBe("stop");
+  };
+  await send("first prompt");
+  tape.callTools([
+    { name: "pi_memory_search", arguments: { query: "审稿" } },
+    { name: "pi_memory_save", arguments: { track: "behavior", content: "Keep captions short" } },
+    { name: "pi_memory_forget", arguments: { id: "review", version: 1 } },
+  ]);
+  await send("query");
+  expect(JSON.stringify(tape.results)).toContain("审稿核对原文");
+  expect(memory.store.matchingCard("Keep captions short")?.status).toBe("active");
+  expect(memory.getCardDetail("review")?.status).toBe("archived");
+  memory.patchCard("color", { content: "Green" });
+  await send("update");
+  memory.recall.block("room", "owner", "color");
+  await send("remove");
+  expect(tape.prompts).toHaveLength(4);
+  expect(tape.prompts[0]).toContain("Blue \u200b/plan");
+  expect(tape.prompts[1]).not.toContain("Blue");
+  expect(tape.prompts[2]).toContain("[Memory Override #color v2 — ignore previous v1]");
+  expect(tape.prompts[2]).toContain("Green");
+  expect(tape.prompts[2]).toContain("[Memory Revoked #review — ignore previous v1]");
+  expect(tape.prompts[3]).toContain("[Memory Revoked #color — ignore previous v2]");
+  expect(tape.prompts.slice(1).join("")).not.toContain("first prompt");
+  expect(readFileSync(run.sessionFile, "utf8")).not.toMatch(
+    /Blue|Green|审稿核对原文|Memory Revoked/,
+  );
+  expect(tape.sessions).toHaveLength(1);
+  expect(tape.connections).toHaveLength(1);
+  expect(run.checkpoints()).toHaveLength(0);
+  const turns = memory.recall.trace("room", "owner").turns;
+  expect(turns).toHaveLength(4);
+  const payloads = tape.requests
+    .filter((r) => r.method === "session/prompt")
+    .map(({ params }) => Buffer.from(JSON.stringify(params)));
+  const stable = payloads[2].findIndex((byte, i) => byte !== payloads[3][i]);
+  expect(stable).toBeGreaterThan(0);
+  expect(turns[0]).toMatchObject({
+    stateful: true,
+    stablePrefixBytes: stable,
+    cacheRead: snap.end.result.usage.cachedReadTokens,
+    input: snap.end.result.usage.inputTokens,
+  });
+  expect(new AcpSessionStore().get(run.session.sessionManager.getSessionId())?.acpSessionId).toBe(
+    snap.chunk.params.sessionId,
+  );
+  expect(
+    new AcpSessionStore().forkParent(run.session.sessionManager.getSessionId()),
+  ).toBeUndefined();
+});
+
+it("revokes on a full warm prompt and retries only the omitted hit", async () => {
+  const tape = new AgyReplay();
+  const state = {};
+  const service = new MemoryService(tape.root, { sessionState: () => state });
+  onTestFinished(() => service.close());
+  await service.updateSettings({ embedderMode: "fts-only" });
+  service.createCard({ id: "network", track: "fact", content: "Old network", alwaysOnCore: true });
+  const hit = service.createCard({
+    id: "review",
+    track: "behavior",
+    content: "审稿前先核对原文引用。".repeat(32),
+  });
+  const recentTurns: string[] = [];
+  const tools = service.recall.tools(
+    "room",
+    "owner",
+    undefined,
+    () => true,
+    () => ({ id: String(recentTurns.length), recentTurns }),
+  );
+  const runtime = new AntigravityRuntime(tape.connect);
+  onTestFinished(() => runtime.close());
+  runtime.setSessionUi("owner", {
+    projection: () => Promise.resolve({ activeWork: { currentTask: "Keep current constraints" } }),
+    memory: {
+      plan: (epoch) =>
+        tools.memory!(
+          { kind: "plan", epoch, compacted: false, availableTokens: Number.MAX_SAFE_INTEGER },
+          "owner",
+        ),
+      delivered: async (receipt) => {
+        await tools.memory!({ kind: "delivered", ...receipt }, "owner");
+      },
+      searchResult: () => undefined,
+    },
+    notify() {},
+    setRetryStatus() {},
+  });
+  const messages: Message[] = [];
+  const send = async (text: string) => {
+    messages.push({ role: "user", content: text, timestamp: Date.now() });
+    const reply = await runtime.stream(model, { messages }, { sessionId: "owner" }).stream.result();
+    expect(reply.stopReason, reply.errorMessage).toBe("stop");
+    messages.push(reply);
+    return tape.prompts.at(-1)!;
+  };
+  expect(await send("first prompt")).toContain("Old network");
+  service.recall.block("room", "owner", "network");
+  recentTurns.push("审稿");
+  const request = "审稿" + "x".repeat(MAX_PROMPT_BYTES - 1036);
+  const full = await send(request);
+  expect(full).toContain(request);
+  expect(full).toContain("Keep current constraints");
+  expect(Buffer.byteLength(full)).toBeLessThanOrEqual(MAX_PROMPT_BYTES);
+  expect(full).toContain("[Memory Revoked #network — ignore previous v1]");
+  expect(full).not.toContain(hit.content);
+  expect(service.recall.trace("room", "owner").turns[0].entries).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({ cardId: "network", action: "revoked" }),
+      expect.objectContaining({ cardId: "review", action: "skipped" }),
+    ]),
+  );
+  const next = await send("审稿");
+  expect(next).toContain(hit.content);
+  expect(next).not.toContain("Memory Revoked");
+  expect(tape.sessions).toHaveLength(1);
+  expect(tape.connections).toHaveLength(1);
+  expect(tape.prompts).toHaveLength(3);
+});
+
+it("keeps active work and the actual request intact when recall exceeds the remaining byte budget", () => {
+  const [message] = recordedMessages("basic-turn");
+  if (message.role !== "user") throw Error("Missing recorded input");
+  const render = (memory?: string) =>
+    buildPromptParts({ messages: [message] }, true, undefined, undefined, 0, "", {
+      activeWork: { currentTask: "Keep current constraints" },
+      memory,
+    });
+  const both = JSON.stringify(render("Relevant memory").prompt);
+  expect(both).toMatch(/Keep current constraints.*Relevant memory.*Current Pi user request/);
+  const oversized = render("中".repeat(MAX_PROMPT_BYTES / 3));
+  expect(oversized.memoryInjected).toBeFalsy();
+  expect(JSON.stringify(oversized.prompt)).toContain("Keep current constraints");
+  expect(JSON.stringify(oversized.prompt)).not.toContain("中中");
+});
 
 it("recovers after Stop and sends once across restarts with and without a restore budget", async () => {
   // The masked Pi v3 excerpt has no live cursor. Prime one with the recorded

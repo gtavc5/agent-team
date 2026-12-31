@@ -50,3 +50,19 @@ export function cardContentHash(
     )
     .digest("hex");
 }
+
+export function versionedMemory(
+  card: { id: string; version: number },
+  body: string,
+  previous?: number,
+) {
+  const heading =
+    previous === undefined
+      ? `[Memory #${card.id} v${card.version}]`
+      : `[Memory Override #${card.id} v${card.version} — ignore previous v${previous}]`;
+  return heading + "\n" + body;
+}
+
+export function revokeMemory(id: string, version: number) {
+  return `[Memory Revoked #${id} — ignore previous v${version}]\nDo not use or infer revoked information. If no current source remains, answer unknown.`;
+}

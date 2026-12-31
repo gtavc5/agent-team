@@ -302,7 +302,8 @@ export class Workspace {
             onUserSubmission: (source) => {
               const recipient = this.findMessage(source.messageId)?.to;
               const entry = recipient && this.agents.get(recipient);
-              if (entry && entry.session.getState().config.backend === "pi") {
+              if (this.projectLink?.isolated || this.aside) return;
+              if (entry) {
                 const turns = this.memorySubmissions.get(entry) ?? [];
                 this.memorySubmissions.set(entry, [...turns.slice(-2), source]);
               }
@@ -587,12 +588,12 @@ export class Workspace {
       (source) => source.projectId === this.projectLink?.projectId,
     );
     const recentTurns = turns.map((source) => source.text);
-    // Pi's context hook may race its durable receipt. Only its current claimed
+    // Codex plans before the write fence, Pi may race its receipt. Only the current
     // opening may supply a pending submission, never a queued draft.
     const input = this.dispatcher.opening(entry)?.input;
     if (
       input?.id === id &&
-      input.status === "dispatching" &&
+      (input.status === "dispatching" || input.status === "starting") &&
       input.pendingSubmission &&
       input.pendingSubmission.projectId === this.projectLink?.projectId
     )
@@ -1337,7 +1338,7 @@ export class Workspace {
     handler: AgentEntry["handler"],
     persisted?: Pick<
       AgentState,
-      "clearCount" | "retiredSessions" | "codexHandoff" | "memoryBlockedIds"
+      "clearCount" | "retiredSessions" | "codexHandoff" | "memoryBlockedIds" | "memoryDelivery"
     >,
   ): AgentEntry {
     return {
@@ -1345,6 +1346,7 @@ export class Workspace {
       session,
       codexHandoff: persisted?.codexHandoff,
       memoryBlockedIds: persisted?.memoryBlockedIds,
+      memoryDelivery: persisted?.memoryDelivery,
       clearCount: persisted?.clearCount ?? 0,
       retiredSessions:
         persisted?.retiredSessions?.map((retired) => ({
@@ -2409,6 +2411,7 @@ export class Workspace {
       backend === "pi" ? { sessionId, dataDir: this.storage?.dataDir } : undefined,
     );
     this.memorySubmissions.delete(entry);
+    delete entry.memoryDelivery;
     if (!destination) entry.clearCount++;
     if (backend === "codex" ? !sessionId : !materialized && acpSessionIds.length === 0) return;
     const retired: RetiredAgentSession = {
@@ -2617,6 +2620,7 @@ export class Workspace {
           ...a.info,
           session: a.session.getState(),
           ...(a.codexHandoff && { codexHandoff: a.codexHandoff }),
+          ...(a.memoryDelivery && { memoryDelivery: a.memoryDelivery }),
           ...(a.memoryBlockedIds?.length && { memoryBlockedIds: a.memoryBlockedIds }),
           ...(a.clearCount > 0 && { clearCount: a.clearCount }),
           ...(a.retiredSessions.length > 0 && { retiredSessions: a.retiredSessions }),

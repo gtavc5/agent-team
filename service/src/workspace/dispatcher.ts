@@ -570,7 +570,12 @@ export class WorkspaceDispatcher {
         }),
       queuedFor: agent.info.id,
     });
-    if (this.cb?.onUserSubmission && authored?.text && !aside)
+    if (
+      this.cb?.onUserSubmission &&
+      authored?.text &&
+      !aside &&
+      !this.workspace.projectLink?.isolated
+    )
       msg.pendingSubmission = { ...authored, projectId: this.workspace.projectLink?.projectId };
     this.enqueueManualInput(
       msg,

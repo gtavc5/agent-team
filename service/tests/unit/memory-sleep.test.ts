@@ -522,12 +522,15 @@ it("checks other Core deliveries again when approving a protected draft", async 
       id,
       track: "behavior",
       content: "Always use short examples.",
+      // The draft must fit both prompt formats before adding the third card.
+      scopeCondition: "Reviews",
       alwaysOnCore: true,
       protected: true,
     });
   manager.startRun();
   await manager.waitForActiveRun();
   const proposal = manager.getStatus().pendingConflicts[0];
+  expect(proposal).toBeDefined();
   store.createCard({ track: "fact", content: "Z".repeat(230), alwaysOnCore: true });
   expect(() => manager.resolveConflict(proposal.id, "accept")).toThrow(/budget/);
   expect(store.getCard("a")?.status).toBe("active");
@@ -987,6 +990,55 @@ it("never lets a Core merge evict another active protected Core rule from the sh
   expect(service.store.getCard(pre02.id)?.status).toBe("active");
   expect(service.store.getCard(c1.id)?.status).toBe("active");
   expect(service.store.getCard(c2.id)?.status).toBe("active");
+});
+
+it("keeps a project Core rule deliverable on cold Codex and ACP after global Sleep", async () => {
+  const state = {};
+  const service = new MemoryService(testDirectory("sleep-framing-"), { sessionState: () => state });
+  onTestFinished(() => service.close());
+  // Pi can fit the combined draft. The two native version headers push it over 500.
+  const policy = service.createCard({
+    id: "project-rule",
+    track: "behavior",
+    projectScope: "project",
+    protected: true,
+    alwaysOnCore: true,
+    content: "Check assumptions before acting. ".repeat(7),
+  });
+  for (const [index, punctuation] of ["。", "！"].entries())
+    service.createCard({
+      id: "rule" + index,
+      track: "behavior",
+      protected: false,
+      alwaysOnCore: true,
+      title: "稿件交付",
+      scopeCondition: "审稿",
+      asOf: "2026-12-01",
+      content: "审稿前先核对原文引用，确认后再进入下一轮" + punctuation,
+    });
+  const { memory } = service.recall.tools("ws", "owner", "project", () => true);
+  async function checkCore() {
+    const plan = { kind: "plan" as const, compacted: false, availableTokens: 4096 };
+    for (const request of [plan, { kind: "core" as const }, { ...plan, epoch: "acp:cold" }]) {
+      const prompt = (await memory!(request, "owner"))!.prefix;
+      expect.soft(prompt).toContain(policy.content);
+      expect.soft(prompt).toContain("审稿前先核对原文引用");
+    }
+    expect
+      .soft(service.recall.trace("ws", "owner", "project", true).coreUsage.overflowIds)
+      .toEqual([]);
+  }
+  await checkCore();
+  service.sleep.startRun({ tracks: "behavior" });
+  await service.sleep.waitForActiveRun();
+  await checkCore();
+  expect(service.store.getCard("rule0")?.status).toBe("active");
+  // The pair remains eligible when the unrelated policy no longer occupies Core.
+  service.patchCard(policy.id, { alwaysOnCore: false });
+  service.sleep.startRun({ tracks: "behavior" });
+  await service.sleep.waitForActiveRun();
+  expect(service.store.getCard("rule0")?.status).toBe("archived");
+  expect(service.recall.trace("ws", "owner", "project", true).coreUsage.overflowIds).toEqual([]);
 });
 
 it("resolves Markdown as_of/date in asOfRange (and unambiguous ranges) without reversing dates", async () => {

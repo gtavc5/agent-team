@@ -5,6 +5,7 @@ import { PassThrough } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { appServerConnection } from "../snap/app-server-connection";
 import { CodexSession } from "../../src/session/codex";
+import { MemoryService } from "../../src/memory/service";
 import {
   readAppServerMessages,
   type RpcMessage,
@@ -71,6 +72,94 @@ it("excludes reasoning tokens from the active Codex context", { tags: ["fast"] }
     });
   } finally {
     await workspace.dispose();
+  }
+});
+
+it("keeps native memory updates incremental across panel refresh and thread resume", async () => {
+  const state = {};
+  const memory = new MemoryService(testDirectory("codex-memory-"), { sessionState: () => state });
+  const session = new CodexSession({ cwd: "/tmp", backend: "codex", agentId: "a" });
+  try {
+    // Use the recorded RPC acknowledgements and turn boundaries in order.
+    // Only the outgoing requests are under test, not model behavior.
+    const harness = await loadHarness();
+    const tape = harness.readRecording(harness.recordingPath("codex", "panel-refresh"));
+    const frames = tape.entries
+      .flatMap((e) => ("frame" in e ? [e.frame as RpcMessage] : []))
+      .filter((f) => f.result || f.method === "turn/completed");
+    const sent: RpcMessage[] = [];
+    let wire: ReturnType<typeof appServerConnection>;
+    CodexSession.hooks = {
+      transport: () => {
+        wire = appServerConnection((message) => {
+          sent.push(message);
+          if (message.id == null) return;
+          const reply = frames.shift()!;
+          expect(reply.id).toBe(message.id);
+          wire.deliver(reply);
+        });
+        return wire.transport;
+      },
+    };
+    const send = async () => {
+      await session.send("审稿");
+      const end = frames.shift()!;
+      expect(end.method).toBe("turn/completed");
+      wire.deliver(end);
+      expect(session.isRunning).toBe(false);
+      const turn = sent.at(-1)!;
+      expect(turn.method).toBe("turn/start");
+      const { additionalContext } = turn.params as {
+        additionalContext: {
+          yaat_memory: { kind: string; value: string };
+          yaat_panel?: { value: string };
+        };
+      };
+      expect(additionalContext.yaat_memory.kind).toBe("application");
+      expect(additionalContext.yaat_memory.value).not.toContain("保持简洁");
+      return additionalContext;
+    };
+    // Native Core must be present even when Pi places it at the tail.
+    await memory.updateSettings({ embedderMode: "fts-only", retrieval: { layout: "tail" } });
+    memory.createCard({ id: "core", track: "behavior", alwaysOnCore: true, content: "保持简洁" });
+    memory.createCard({ id: "review", track: "behavior", content: "审稿先看结论" });
+    const tools = memory.recall.tools(
+      "w",
+      "a",
+      undefined,
+      () => true,
+      () => ({ id: "input", recentTurns: ["审稿"] }),
+    );
+    session.setPanelTools({ instructions: "Initial role", ...tools });
+    expect((await send()).yaat_memory.value).toContain("审稿先看结论");
+    const start = sent.find((m) => m.method === "thread/start")!.params as {
+      developerInstructions: string;
+      dynamicTools: { tools: { name: string }[] }[];
+    };
+    expect(start.developerInstructions).toContain("保持简洁");
+    expect(start.dynamicTools[0].tools.map((t) => t.name)).toEqual(
+      expect.arrayContaining(["memory_search", "memory_save", "memory_forget"]),
+    );
+    session.abort();
+    memory.patchCard("review", { content: "审稿先核对原文" });
+    session.setPanelTools({ instructions: "Updated role", ...tools });
+    const updated = await send();
+    expect(updated.yaat_panel?.value).toContain("Updated role");
+    expect(updated.yaat_memory.value).toContain("Memory Override #review v2");
+    expect(updated.yaat_memory.value).toContain("审稿先核对原文");
+    memory.recall.block("w", "a", "review");
+    expect((await send()).yaat_memory.value).toContain(
+      "[Memory Revoked #review — ignore previous v2]",
+    );
+    expect(sent.filter((m) => m.method?.startsWith("thread/")).map((m) => m.method)).toEqual([
+      "thread/start",
+      "thread/resume",
+    ]);
+    expect(frames).toHaveLength(0);
+  } finally {
+    CodexSession.hooks = null;
+    await session.dispose();
+    await memory.close();
   }
 });
 

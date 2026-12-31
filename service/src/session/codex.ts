@@ -56,7 +56,7 @@ import { applyBrowserBridgeEnv } from "./browser-env";
 import { CODEX_CAPABILITIES, CODEX_COMPACT_ARGS_ERROR, hasCompactArguments } from "./handle";
 import { parsePanelToolArgs } from "./panel-dispatch";
 import { panelToolJsonSchema } from "./panel-schema";
-import type { PanelToolset } from "./panel-tools";
+import type { PanelToolset, MemoryPlan, MemoryRequest } from "./panel-tools";
 import { QuestionDialogs, questionTool } from "./questions";
 import { HostSessionBase } from "./session-base";
 import {
@@ -89,6 +89,11 @@ const questionGuidance =
 type CodexSessionState = SessionState & { panelGateway?: true };
 
 type OpenThreadResponse = UsageThreadModel & { thread: CodexThread };
+
+// Codex has one slot for each delivery, regardless of Pi's layout setting.
+function memoryText(plan?: MemoryPlan) {
+  return plan && [plan.prefix, plan.tail].filter(Boolean).join("\n\n");
+}
 
 // "no rollout found for thread id …" (codex 0.153): the thread is gone from
 // ~/.codex/sessions.
@@ -598,13 +603,37 @@ export class CodexSession extends HostSessionBase implements ManagedBackend {
     return { text, names, missing, gateway: this.panelGateway };
   }
 
-  private threadParams(resuming = false): Record<string, unknown> {
+  private async requestMemory(request: MemoryRequest) {
+    const owner = this.config.agentId;
+    const memory = this.panelTools?.memory;
+    if (!owner || !memory) return;
+    try {
+      const plan = await memory(request, owner);
+      if (this.panelTools?.memory === memory) return plan;
+    } catch {
+      // An unavailable side panel must not turn an accepted RPC into a failed send.
+      console.warn(`[codex] Session memory ${request.kind} unavailable`);
+    }
+  }
+
+  private memoryDelivered(traceId: string, threadId: string) {
+    return this.requestMemory({
+      kind: "delivered",
+      traceId,
+      epoch: `codex:${threadId}`,
+      injected: true,
+    });
+  }
+
+  private threadParams(resuming = false, core?: string): Record<string, unknown> {
     const model = this.config.model;
     const window = model ? codexContextWindow(model) : null;
     const readOnly = !!this.config.readOnly;
     const { text, names, gateway } = this.panelSettings(resuming);
     const instructions =
-      resuming && this.panelToolsDeclared ? resumedPanelInstructions(text, names, gateway) : text;
+      resuming && this.panelToolsDeclared
+        ? resumedPanelInstructions(text, names, gateway)
+        : [text, core].filter(Boolean).join("\n\n");
     return {
       cwd: this.config.cwd,
       ...(model && { model: codexModelId(model) }),
@@ -667,19 +696,25 @@ export class CodexSession extends HostSessionBase implements ManagedBackend {
       }
     }
     if (requireExistingThread) throw new Error("Missing Codex thread for recovery");
+    // Developer instructions persist on the native thread, including after a
+    // process restart. Only a genuinely new thread can consume initial Core.
+    const core = this.panelTools?.memory ? await this.requestMemory({ kind: "core" }) : undefined;
+    if (client !== this.client) throw new Error("Codex thread creation cancelled");
     const tools = this.allowedPanelTools();
     this.refreshPanel = false;
     this.legacyTools = undefined;
     const declare = !this.config.readOnly || tools.length > 0;
     const res = await client.request<OpenThreadResponse>("thread/start", {
-      ...this.threadParams(false),
+      ...this.threadParams(false, memoryText(core)),
       ...(declare && {
         dynamicTools: [this.panelNamespace(tools)],
       }),
     });
+    if (client !== this.client) throw new Error("Codex thread creation cancelled");
     this.panelGateway = declare;
     this.panelToolsDeclared = declare;
     if (!declare) this.legacyTools = new Set();
+    if (core) await this.memoryDelivered(core.traceId, res.thread.id);
     return {
       resumed: false,
       threadId: res.thread.id,
@@ -727,6 +762,18 @@ export class CodexSession extends HostSessionBase implements ManagedBackend {
     };
   }
 
+  private planMemory() {
+    if (!this.sessionId || !this.panelTools?.memory) return;
+    return this.requestMemory({
+      kind: "plan",
+      compacted: false,
+      // Native Codex manages its own replay window. Recall still enforces
+      // the configured Core and dynamic character budgets.
+      availableTokens: Infinity,
+      epoch: `codex:${this.sessionId}`,
+    });
+  }
+
   async send(input: string | PromptEnvelope, hooks?: SendHooks): Promise<SendReceipt | void> {
     const prompt: PromptEnvelope =
       typeof input === "string" ? { text: input, inputId: "codex" } : input;
@@ -762,6 +809,23 @@ export class CodexSession extends HostSessionBase implements ManagedBackend {
       const client = await this.connect(!!previous);
       if (generation !== this.generation)
         return { disposition: "rejected", error: "Codex dispatch cancelled" };
+      // Recall may wait on an embedder. Keep it before the durable write
+      // claim and re-check Stop, replacement and native goal continuation.
+      const planning = compact ? undefined : this.planMemory();
+      const memory = planning ? await planning : undefined;
+      if (planning) {
+        const active = this.currentTurn();
+        if (
+          generation !== this.generation ||
+          client !== this.client ||
+          !active ||
+          active.turnId ||
+          active.interruptRequested
+        ) {
+          if (generation === this.generation && active && !active.turnId) this.endTurn();
+          return { disposition: "rejected", error: "Codex dispatch cancelled" };
+        }
+      }
       if (previous) {
         const safe = await this.recovery.isLastFailed(client, previous).catch(() => false);
         const active = this.currentTurn();
@@ -798,7 +862,7 @@ export class CodexSession extends HostSessionBase implements ManagedBackend {
       } else {
         const evidence =
           recovery && this.recovery.beginAttempt(recovery.outageId, prompt.inputId, texts[0]);
-        await this.startTurn(client, texts, generation, evidence);
+        await this.startTurn(client, texts, generation, memory, evidence);
       }
     } catch (e) {
       if (previous) this.recovery.discardProof(previous);
@@ -825,6 +889,7 @@ export class CodexSession extends HostSessionBase implements ManagedBackend {
     client: AppServerClient,
     texts: string[],
     generation: number,
+    memory?: MemoryPlan,
     evidence?: RecoveryTurnStart,
   ) {
     // Admission can follow a slow thread open, a queued send or a capacity retry.
@@ -849,13 +914,20 @@ export class CodexSession extends HostSessionBase implements ManagedBackend {
       );
     }
     const tools = this.panelTools;
+    const delta = memoryText(memory);
+    const additionalContext = {
+      ...(panel && panelContext(panel.text, panel.names, panel.gateway)),
+      ...(delta && { yaat_memory: { kind: "application", value: delta } }),
+    };
     const res = await client.request<{ turn: CodexTurn }>("turn/start", {
-      ...(panel && { additionalContext: panelContext(panel.text, panel.names, panel.gateway) }),
+      ...((panel || delta) && { additionalContext }),
       threadId: this.sessionId,
       ...evidence?.params,
       input: texts.map((text) => ({ type: "text", text, text_elements: [] })),
       ...params,
     });
+    if (memory && generation === this.generation && client === this.client && this.sessionId)
+      void this.memoryDelivered(memory.traceId, this.sessionId);
     if (generation === this.generation && tools === this.panelTools) this.refreshPanel = false;
     evidence?.acknowledge(res);
     const turn = this.turn;
@@ -902,10 +974,21 @@ export class CodexSession extends HostSessionBase implements ManagedBackend {
     turn.awaitingPrompt = true;
     try {
       const client = await this.connect();
+      const planning = this.planMemory();
+      const memory = planning ? await planning : undefined;
       // Not when codex carried on by itself meanwhile.
-      if (generation === this.generation && this.turn === turn && !turn.turnId) {
+      if (
+        generation === this.generation &&
+        this.turn === turn &&
+        !turn.turnId &&
+        client === this.client
+      ) {
+        if (turn.interruptRequested) {
+          this.endTurn(this.resultEvent(turn, true));
+          return;
+        }
         this.observation.setTrigger("retry");
-        await this.startTurn(client, [CAPACITY_CONTINUE], generation);
+        await this.startTurn(client, [CAPACITY_CONTINUE], generation, memory);
       }
     } catch (e) {
       if (generation === this.generation && this.turn) {

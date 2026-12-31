@@ -15,6 +15,7 @@ import type {
   SleepStatusResponse,
 } from "../../../shared/memory";
 import { memoryJobTarget, requestMemoryDraft, MemoryDraftError } from "./provider";
+import { projectCore } from "./recall";
 import { cardIndexText, renderCardForPrompt } from "./render";
 import {
   loadStoredMemorySettings,
@@ -75,8 +76,6 @@ export function validateBehaviorSynthesis(
 }
 
 const RELEVANT_HEADER_CHARS = "[Relevant memory. Current instructions take precedence.]\n".length;
-const CORE_HEADER_CHARS = "[Core memory. Current instructions take precedence.]\n".length;
-const CORE_BUDGET_CHARS = 500;
 
 function compactCues(
   clauses: readonly string[],
@@ -359,65 +358,47 @@ function mergedAsOfRange(cards: readonly MemoryCard[]): string {
   return dates[0] === dates.at(-1) ? dates[0] : `${dates[0]}~${dates.at(-1)}`;
 }
 
-function renderedPromptChars(
-  merge: Pick<SleepBehaviorMerge, "synthesizedId" | "title" | "content" | "scopeCondition">,
+type ProposedMerge = Pick<
+  SleepBehaviorMerge,
+  "synthesizedId" | "title" | "content" | "scopeCondition"
+>;
+
+function synthesizedCard(
+  merge: ProposedMerge,
   cards: readonly MemoryCard[],
-  isCore: boolean,
-): number {
-  const header = isCore ? CORE_HEADER_CHARS : RELEVANT_HEADER_CHARS;
-  const rendered = renderCardForPrompt({
+  updatedAt: number,
+): MemoryCard {
+  return {
+    ...cards[0],
     id: merge.synthesizedId,
-    track: "behavior",
+    version: 1,
     title: merge.title,
     content: merge.content,
     scopeCondition: merge.scopeCondition,
     asOf: null,
     asOfRange: mergedAsOfRange(cards) || null,
-  });
-  return header + rendered.length;
+    updatedAt,
+  };
 }
 
-/** Simulate recall.ts Core prefix assembly (newest first, 500-char shared budget). */
-function deliveredCoreIds(coreCards: readonly MemoryCard[]): Set<string> {
-  const ordered = [...coreCards].sort(
-    (a, b) => b.updatedAt - a.updatedAt || a.id.localeCompare(b.id),
-  );
-  const delivered = new Set<string>();
-  const seen = new Set<string>();
-  let prefix = "";
-  for (const card of ordered) {
-    const text = renderCardForPrompt(card);
-    if (seen.has(text)) continue;
-    const next = prefix
-      ? `${prefix}\n\n${text}`
-      : `[Core memory. Current instructions take precedence.]\n${text}`;
-    if (next.length > CORE_BUDGET_CHARS) continue;
-    prefix = next;
-    seen.add(text);
-    delivered.add(card.id);
-  }
-  return delivered;
-}
-
-function coreMergePreservesDelivered(
+function mergeFitsBudget(
   activeCoreCards: readonly MemoryCard[],
   clusterCards: readonly MemoryCard[],
-  merge: Pick<SleepBehaviorMerge, "synthesizedId" | "title" | "content" | "scopeCondition">,
+  merge: ProposedMerge,
+  budget: number,
   keepBoth = false,
+  updatedAt = Date.now(),
 ): boolean {
+  const synthetic = synthesizedCard(merge, clusterCards, updatedAt);
+  if (!synthetic.alwaysOnCore)
+    return RELEVANT_HEADER_CHARS + renderCardForPrompt(synthetic).length <= budget;
   const clusterScope = clusterCards[0].projectScope;
   const replacedIds = new Set(keepBoth ? [] : clusterCards.map((c) => c.id));
-  const synthetic: MemoryCard = {
-    ...clusterCards[0],
-    id: merge.synthesizedId,
-    title: merge.title,
-    content: merge.content,
-    scopeCondition: merge.scopeCondition,
-    asOf: null,
-    asOfRange: mergedAsOfRange(clusterCards) || null,
-    alwaysOnCore: true,
-    updatedAt: Math.max(...activeCoreCards.map((c) => c.updatedAt), Date.now()) + 1000,
-  };
+  // Match SQLite ORDER BY updated_at DESC, id ASC (binary collation).
+  const ordered = (cards: MemoryCard[]) =>
+    cards.sort(
+      (a, b) => b.updatedAt - a.updatedAt || Buffer.compare(Buffer.from(a.id), Buffer.from(b.id)),
+    );
 
   // Check every project scope that sees this cluster (global Core is visible in all scopes).
   const scopesToCheck: Array<string | null> =
@@ -429,12 +410,17 @@ function coreMergePreservesDelivered(
     const beforePool = activeCoreCards.filter(
       (c) => c.projectScope === null || c.projectScope === scope,
     );
-    const beforeDelivered = deliveredCoreIds(beforePool);
     const afterPool = [...beforePool.filter((c) => !replacedIds.has(c.id)), synthetic];
-    const afterDelivered = deliveredCoreIds(afterPool);
-    if (!afterDelivered.has(synthetic.id)) return false;
-    for (const id of beforeDelivered) {
-      if (!replacedIds.has(id) && !afterDelivered.has(id)) return false;
+    ordered(beforePool);
+    ordered(afterPool);
+    for (const stateful of [false, true]) {
+      const before = projectCore(beforePool, stateful).delivered;
+      const after = new Set(projectCore(afterPool, stateful).delivered.map((c) => c.id));
+      if (
+        !after.has(synthetic.id) ||
+        before.some((c) => !replacedIds.has(c.id) && !after.has(c.id))
+      )
+        return false;
     }
   }
   return true;
@@ -737,31 +723,29 @@ export class SleepManager {
       this.options.getRetrieval?.() ?? loadStoredMemorySettings(this.options.baseDir).retrieval
     ).budgetChars;
   }
-  private checkBudget({ cards, merge }: Change, budget: number, keepBoth = false) {
+  private checkBudget(
+    { cards, merge }: Change,
+    budget: number,
+    keepBoth = false,
+    updatedAt = Date.now(),
+  ) {
     if (!merge) {
       if (!keepBoth && cards[0].alwaysOnCore)
         throw new MemoryStateConflictError("Cannot retire a pinned Fact");
       return;
     }
-    const core = cards[0].alwaysOnCore;
-    if (
-      renderedPromptChars(merge, cards, core) > (core ? CORE_BUDGET_CHARS : budget) ||
-      (core &&
-        !coreMergePreservesDelivered(
-          this.store.listAllCards({ status: "active" }).filter((c) => c.alwaysOnCore),
-          cards,
-          merge,
-          keepBoth,
-        ))
-    )
+    const core = cards[0].alwaysOnCore
+      ? this.store.listAllCards({ status: "active" }).filter((c) => c.alwaysOnCore)
+      : [];
+    if (!mergeFitsBudget(core, cards, merge, budget, keepBoth, updatedAt))
       throw new MemoryStateConflictError("Sleep merge exceeds the current recall budget");
   }
   private apply(change: Change, undo: Undo, budget: number, keepBoth = false) {
     const { cards, merge } = change;
     this.checkSources(cards);
-    this.checkBudget(change, budget, keepBoth);
-    const now = Date.now(),
-      db = this.store.db;
+    const now = Date.now();
+    this.checkBudget(change, budget, keepBoth, now);
+    const db = this.store.db;
     const [first, winner] = cards;
     const target = merge?.synthesizedId ?? winner.id;
     const edge = (source: string, relation: string) => {
@@ -993,37 +977,8 @@ export class SleepManager {
       .listAllCards({ status: "active" })
       .filter((c) => c.alwaysOnCore);
 
-    const mergeFitsBudget = (
-      merge: Pick<SleepBehaviorMerge, "synthesizedId" | "title" | "content" | "scopeCondition">,
-      subset: readonly MemoryCard[],
-      isCore: boolean,
-      budget: number,
-    ): boolean => {
-      if (renderedPromptChars(merge, subset, isCore) > budget) return false;
-      if (isCore && !coreMergePreservesDelivered(workingCoreCards, subset, merge)) return false;
-      return true;
-    };
-
-    const recordCoreMerge = (merge: SleepBehaviorMerge, subset: readonly MemoryCard[]) => {
-      const replaced = new Set(subset.map((c) => c.id));
-      const synthetic: MemoryCard = {
-        ...subset[0],
-        id: merge.synthesizedId,
-        title: merge.title,
-        content: merge.content,
-        scopeCondition: merge.scopeCondition,
-        asOf: null,
-        asOfRange: mergedAsOfRange(subset) || null,
-        alwaysOnCore: true,
-        updatedAt: Math.max(...workingCoreCards.map((c) => c.updatedAt), Date.now()) + 1000,
-      };
-      workingCoreCards = [...workingCoreCards.filter((c) => !replaced.has(c.id)), synthetic];
-    };
-
     const partitionForBudget = (
       clusterCards: MemoryCard[],
-      isCore: boolean,
-      budget: number,
     ): Array<{ cards: MemoryCard[]; avgCosine: number }> => {
       const cos = similarity(clusterCards, slab);
       const edges: Array<[number, number, number]> = [];
@@ -1045,7 +1000,12 @@ export class SleepManager {
       const fitsDraft = (indices: number[]) => {
         const subset = indices.map((idx) => clusterCards[idx]);
         const draft = offline.synthesize(subset);
-        return mergeFitsBudget({ synthesizedId: "budget-check", ...draft }, subset, isCore, budget);
+        return mergeFitsBudget(
+          workingCoreCards,
+          subset,
+          { synthesizedId: `mem-${randomUUID()}`, ...draft },
+          dynamicBudget,
+        );
       };
 
       for (const [u, v] of edges) {
@@ -1090,11 +1050,13 @@ export class SleepManager {
 
     for (const { cards: clusterCards, avgCosine } of fresh) {
       const isCore = clusterCards.every((c) => c.alwaysOnCore);
-      const budget = isCore ? CORE_BUDGET_CHARS : dynamicBudget;
       const attempt = async (cards: MemoryCard[], similarity: number) => {
         if (decisions.has(decisionKey(cards))) return false;
         const merge = await this.synthesize(cards, similarity, synthesizer, signal);
-        if (!merge.reviewGatePassed || !mergeFitsBudget(merge, cards, isCore, budget)) {
+        if (
+          !merge.reviewGatePassed ||
+          !mergeFitsBudget(workingCoreCards, cards, merge, dynamicBudget)
+        ) {
           // No unreviewed fallback or second paid partition attempt.
           if (!(synthesizer instanceof OfflineSleepSynthesizer))
             throw new MemoryDraftError(
@@ -1104,7 +1066,13 @@ export class SleepManager {
             );
           return false;
         }
-        if (isCore && !cards.some((c) => c.protected)) recordCoreMerge(merge, cards);
+        if (isCore && !cards.some((c) => c.protected)) {
+          const replaced = new Set(cards.map((c) => c.id));
+          workingCoreCards = [
+            ...workingCoreCards.filter((c) => !replaced.has(c.id)),
+            synthesizedCard(merge, cards, Date.now()),
+          ];
+        }
         planChange(
           { cards, merge, similarity, reason: "Related behavior rules in the same project scope" },
           detail,
@@ -1113,7 +1081,7 @@ export class SleepManager {
         return true;
       };
       if (!(await attempt(clusterCards, avgCosine)) && clusterCards.length > 2) {
-        for (const sub of partitionForBudget(clusterCards, isCore, budget)) {
+        for (const sub of partitionForBudget(clusterCards)) {
           if (sub.cards.length < clusterCards.length) await attempt(sub.cards, sub.avgCosine);
         }
       }

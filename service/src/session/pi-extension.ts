@@ -12,7 +12,7 @@ import { realpathSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { statelessPiReplay } from "./pi-token-estimate";
-import type { PiMemoryRequest, PiMemoryPlan } from "./panel-tools";
+import type { MemoryRequest, MemoryPlan } from "./panel-tools";
 import {
   projectPiMemory,
   projectStatelessContext,
@@ -31,6 +31,7 @@ import type { QuotaWindow } from "../quota/schema";
 import {
   acpPromptRenderer,
   registerContinuity,
+  registerAcpMemory,
   readContinuity,
   verifiedProjection,
   type PiContinuity,
@@ -565,7 +566,10 @@ export default function piExtension(pi: ExtensionAPI) {
     restore: string[],
     model: ExtensionContext["model"],
   ) {
-    const enable = !!model && statelessPiReplay(model.provider, model.api);
+    const enable =
+      !!model &&
+      (providerCapabilities(model.provider, model.api).stateful ||
+        statelessPiReplay(model.provider, model.api));
     if (
       signal.aborted ||
       (offered && next.version <= offered.version && connected && enable === memoryEnabled)
@@ -726,6 +730,28 @@ export default function piExtension(pi: ExtensionAPI) {
     )
       return;
     started = true;
+    const owner = m.getSessionId();
+    const offMemory = registerAcpMemory(pi, owner, () => {
+      if (!connected || !toolset?.memory || m.getSessionId() !== owner) return;
+      return {
+        // The ACP renderer checks the exact UTF-8 budget after all mandatory sections.
+        plan: (epoch, cancel) =>
+          memoryRequest(
+            {
+              kind: "plan",
+              epoch,
+              compacted: false,
+              availableTokens: Number.MAX_SAFE_INTEGER,
+            },
+            cancel,
+          ),
+        delivered: async (receipt) => {
+          await memoryRequest({ kind: "delivered", ...receipt });
+        },
+        searchResult: (id) => searchResults.get(id),
+      };
+    });
+    signal.addEventListener("abort", offMemory, { once: true });
 
     if (
       !readOnly &&
@@ -975,15 +1001,15 @@ export default function piExtension(pi: ExtensionAPI) {
     } else reset = detail = undefined;
   });
 
-  type Metrics = Extract<PiMemoryRequest, { kind: "metrics" }>;
+  type Metrics = Extract<MemoryRequest, { kind: "metrics" }>;
   let pending: Metrics | undefined;
   let previous: Buffer | undefined;
-  const memoryRequest = async (request: PiMemoryRequest, cancel?: AbortSignal) => {
+  const memoryRequest = async (request: MemoryRequest, cancel?: AbortSignal) => {
     if (!connected || !peer) return;
     const timeout = AbortSignal.timeout(2500);
     return peer
       .request({ kind: "memory", request }, cancel ? AbortSignal.any([cancel, timeout]) : timeout)
-      .catch(() => undefined) as Promise<PiMemoryPlan | undefined>;
+      .catch(() => undefined) as Promise<MemoryPlan | undefined>;
   };
   // Compare only consecutive provider payloads. Session JSONL and diagnostics
   // receive neither the payload nor the bytes kept for the next comparison.

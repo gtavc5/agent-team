@@ -308,24 +308,13 @@ export class Server {
       },
       cancelPiCompression: (id) => this.apfsCompressor.cancel(id),
     });
-    // Pi can switch providers without rebuilding the panel toolset. Offer
-    // to the owner once, then check the current provider at dispatch too.
-    const memoryOwner = (workspace: Workspace, agentId: string) =>
-      !workspace.aside &&
-      !workspace.projectLink?.isolated &&
-      workspace.agents.get(agentId)?.session.getState().config.backend === "pi";
-    const supportsRecall = (workspace: Workspace, agentId: string) => {
-      const config = workspace.agents.get(agentId)?.session.getState().config;
-      return (
-        memoryOwner(workspace, agentId) &&
-        !providerCapabilities(config?.model?.split("/")[0]).stateful
-      );
-    };
+    const supportsRecall = (workspace: Workspace, agentId: string) =>
+      !workspace.aside && !workspace.projectLink?.isolated && workspace.agents.has(agentId);
     const projectHost = this.workspaceHub.projectHost();
     const memory = this.memory;
     if (memory)
       projectHost.memoryFor = (workspace, agentId) =>
-        memoryOwner(workspace, agentId)
+        supportsRecall(workspace, agentId)
           ? memory.recall.tools(
               workspace.id,
               agentId,
@@ -476,6 +465,9 @@ export class Server {
               state: agentState,
               liveContext: ctxByAgent.get(agentState.id),
               recallSupported: supportsRecall(ws, agentState.id),
+              stateful:
+                agentState.session.config.backend === "codex" ||
+                providerCapabilities(agentState.session.config.model?.split("/")[0]).stateful,
             })),
           };
         },

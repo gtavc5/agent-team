@@ -127,7 +127,11 @@ export class AgyReplay {
   };
 
   readFiles(paths: string[]) {
-    writeFileSync(this.file + ".read", JSON.stringify(paths));
+    this.callTools(paths.map((path) => ({ name: "pi_read", arguments: { path } })));
+  }
+
+  callTools(calls: { name: string; arguments: Record<string, unknown> }[]) {
+    writeFileSync(this.file + ".calls", JSON.stringify(calls));
   }
 
   private get records(): TapeRecord[] {

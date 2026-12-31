@@ -31,7 +31,10 @@ export interface MemoryRouteDeps {
     | (Omit<LiveWorkspaceSummarySource, "agents"> & {
         projectScope?: string;
         agents: ReadonlyArray<
-          LiveWorkspaceSummarySource["agents"][number] & { recallSupported?: boolean }
+          LiveWorkspaceSummarySource["agents"][number] & {
+            recallSupported?: boolean;
+            stateful?: boolean;
+          }
         >;
       })
     | null;
@@ -165,7 +168,12 @@ export async function handleMemoryHttp(
         return true;
       }
       if (trace) {
-        const result = deps.memory.recall.trace(workspaceId, agentId, workspace.projectScope);
+        const result = deps.memory.recall.trace(
+          workspaceId,
+          agentId,
+          workspace.projectScope,
+          agent.stateful,
+        );
         json(
           res,
           200,

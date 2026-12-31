@@ -12,6 +12,7 @@ export {
   verifiedProjection,
   historyKey,
   registerContinuity,
+  registerAcpMemory,
   readContinuity,
   type PiContinuity,
 } from "../../acp-provider/primitives/continuity";

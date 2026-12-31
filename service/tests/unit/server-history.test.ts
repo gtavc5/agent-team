@@ -291,7 +291,7 @@ it("applies TOML retrieval defaults on restart without copying them into saved s
   expect(running.server["memory"]!.getSettings().settings.retrieval.maxCards).toBe(2);
 });
 
-it("gates memory on the current Pi provider across same-session switches", async () => {
+it("preserves owner memory access across same-session switches to and from ACP", async () => {
   useFakeSessions();
   const chat = ws("ws-a", []);
   const model = "antigravity-acp/gemini-3-pro";
@@ -306,10 +306,13 @@ it("gates memory on the current Pi provider across same-session switches", async
   expect(tool).toBeDefined();
   expect(await tool.handler({ query: "blue" })).toBe("No matching memories.");
   session.setModel(model, undefined, false);
-  await expect(tool.handler({ query: "blue" })).rejects.toThrow("unavailable");
+  running.server["memory"]!.createCard({ track: "behavior", content: "Use blue ink" });
+  expect(await tool.handler({ query: "blue" })).toContain("Use blue ink");
 });
 
 it("keeps a block local to the same workspace agent across server restore", async () => {
+  const epoch = "codex:retained";
+  const plan = { kind: "plan", compacted: false, availableTokens: 2048, epoch } as const;
   const fixture = seedMemory([ws("ws-a", []), ws("ws-b", [])]);
   {
     await using running = await start(fixture);
@@ -320,10 +323,18 @@ it("keeps a block local to the same workspace agent across server restore", asyn
       track: "behavior",
       content: "Keep changes small.",
     });
+    const request = running.server["projects"].toolsFor(running.live(), "a-1").memory!;
+    const first = await request(plan, "a-1");
+    expect(first?.prefix).toContain("Keep changes small.");
+    await request({ kind: "delivered", traceId: first!.traceId, epoch, injected: true }, "a-1");
     memory.recall.block("ws-a", "a-1", "core");
   }
   await using running = await start(fixture);
   const memory = running.server["memory"]!;
+  const request = running.server["projects"].toolsFor(running.live(), "a-1").memory!;
+  expect((await request(plan, "a-1"))?.tail).toContain(
+    "[Memory Revoked #core — ignore previous v1]",
+  );
   expect(memory.recall.trace("ws-a", "a-1")).toMatchObject({ blockedIds: ["core"], core: [] });
   expect(memory.recall.trace("ws-b", "a-1")).toMatchObject({
     blockedIds: [],
@@ -331,61 +342,64 @@ it("keeps a block local to the same workspace agent across server restore", asyn
   });
 });
 
-it("keeps cancelled drafts out of extraction and the Pi memory plan", async () => {
-  useFakeSessions();
-  vi.stubEnv("YAAT_MEMORY_EXTRACT_MODEL", undefined);
-  const chat = ws("ws-a", []);
-  const model = "openai-codex/gpt-6-astra";
-  chat.state.agents[0].model = model;
-  Object.assign(chat.state.agents[0].session.config, { backend: "pi", model });
-  await using running = await start(seedMemory([chat]));
-  const memory = running.server["memory"]!;
-  const session = running.session();
-  const submit = async (content: string) => {
-    const after = running.frames.length;
+it.each(["pi", "codex"])(
+  "keeps cancelled drafts out of extraction and the %s memory plan",
+  async (backend) => {
+    useFakeSessions();
+    vi.stubEnv("YAAT_MEMORY_EXTRACT_MODEL", undefined);
+    const chat = ws("ws-a", []);
+    const model = backend === "pi" ? "openai-codex/gpt-6-astra" : "gpt-6-astra";
+    chat.state.agents[0].model = model;
+    Object.assign(chat.state.agents[0].session.config, { backend, model });
+    await using running = await start(seedMemory([chat]));
+    const memory = running.server["memory"]!;
+    const session = running.session();
+    const submit = async (content: string) => {
+      const after = running.frames.length;
+      running.send({
+        type: "send_message",
+        workspaceId: "ws-a",
+        content,
+        authoredStart: 0,
+        sourceTz: "UTC",
+      });
+      const frame = await running.wait(
+        (f) => f.type === "new_message" && (f.message as Message).content === content,
+        after,
+      );
+      return frame.message as Message;
+    };
+    session.isRunning = true;
+    const draft = await submit("Remember that my preferred color is red.");
+    expect(draft.status).toBe("queued");
+    expect(draft).not.toHaveProperty("pendingSubmission");
     running.send({
-      type: "send_message",
+      type: "cancel_queued",
       workspaceId: "ws-a",
-      content,
-      authoredStart: 0,
-      sourceTz: "UTC",
+      messageId: draft.id,
+      requestId: "cancel",
     });
-    const frame = await running.wait(
-      (f) => f.type === "new_message" && (f.message as Message).content === content,
-      after,
+    expect(await running.next("cancel_queued_result")).toMatchObject({ cancelled: true });
+    expect.soft(memory.store.getWatermark("extract:ws-a")).toBeNull();
+    session.isRunning = false;
+    const blue = await submit("Remember that my preferred color is blue.");
+    await vi.waitFor(() => expect(memory.store.getWatermark("extract:ws-a")).toBe(blue.id));
+    expect(session.sent).toEqual([blue.content]);
+    expect
+      .soft(memory.listCards().cards.map((c) => c.content))
+      .toEqual(["my preferred color is blue."]);
+    const plan = await session.panelTools!.memory!(
+      {
+        kind: "plan",
+        compacted: false,
+        availableTokens: 2048,
+      },
+      "a-1",
     );
-    return frame.message as Message;
-  };
-  session.isRunning = true;
-  const draft = await submit("Remember that my preferred color is red.");
-  expect(draft.status).toBe("queued");
-  expect(draft).not.toHaveProperty("pendingSubmission");
-  running.send({
-    type: "cancel_queued",
-    workspaceId: "ws-a",
-    messageId: draft.id,
-    requestId: "cancel",
-  });
-  expect(await running.next("cancel_queued_result")).toMatchObject({ cancelled: true });
-  expect.soft(memory.store.getWatermark("extract:ws-a")).toBeNull();
-  session.isRunning = false;
-  const blue = await submit("Remember that my preferred color is blue.");
-  await vi.waitFor(() => expect(memory.store.getWatermark("extract:ws-a")).toBe(blue.id));
-  expect(session.sent).toEqual([blue.content]);
-  expect
-    .soft(memory.listCards().cards.map((c) => c.content))
-    .toEqual(["my preferred color is blue."]);
-  const plan = await session.panelTools!.memory!(
-    {
-      kind: "plan",
-      compacted: false,
-      availableTokens: 2048,
-    },
-    "a-1",
-  );
-  expect(plan?.tail).toContain("blue");
-  expect(plan?.tail).not.toContain("red.");
-});
+    expect(plan?.tail).toContain("blue");
+    expect(plan?.tail).not.toContain("red.");
+  },
+);
 
 it("extracts only delivered composer prose and advances a per-session cursor on abstention", async () => {
   useFakeSessions();

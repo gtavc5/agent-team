@@ -867,6 +867,59 @@ describe("state/memory.db, retrieval, Channel A import & dual-mode Embedder", ()
     ]);
   });
 
+  it("scores Chinese compounds without particle fragments or absent-term IDF", async () => {
+    const svc = new MemoryService(testDirectory("mem-terms-"));
+    onTestFinished(() => svc.close());
+    svc.createCard({ track: "fact", content: "服务器写代码用编辑器，宽带和路由器。" });
+    svc.createCard({ track: "fact", content: "我的 你的 样的 我对 我查 和假" });
+    const search = async (lastUserTurn: string) =>
+      (await svc.searchSandbox({ lastUserTurn, mode: "fts", minScore: 0 })).hits;
+    expect
+      .soft(await search("服务器写代码用什么编辑器"))
+      .toMatchObject([{ matchedTerms: ["服务器", "代码", "编辑器"] }]);
+    const hits = await search("帮我查一下我的宽带和路由器");
+    expect.soft(hits).toMatchObject([{ matchedTerms: ["宽带", "路由器"] }]);
+    expect
+      .soft((await search("我对这样的宽带和路由器 xyzunknown"))[0].ftsScore)
+      .toBe((await search("宽带 路由器"))[0].ftsScore);
+    expect.soft(await search("你的服务器和假设")).toMatchObject([{ matchedTerms: ["服务器"] }]);
+  });
+
+  it("keeps literal bigrams and separates verbs from compound objects", async () => {
+    const svc = new MemoryService(testDirectory("mem-boundaries-"));
+    onTestFinished(() => svc.close());
+    svc.createCard({ track: "fact", content: "通用编码，检查宽度，文件大小" });
+    const card = svc.createCard({
+      track: "fact",
+      content: "编辑器，宽带升级，数据库读写分离，读写锁和手写笔，大小写敏感，地点在东西湖",
+    });
+    for (const [query, term] of [
+      ["用编辑器", "编辑器"],
+      ["查宽带", "宽带"],
+      ["读写", "读写"],
+      ["读写锁", "读写锁"],
+      ["手写笔", "手写笔"],
+      ["查一下读写锁", "读写锁"],
+      ["我的手写笔", "手写笔"],
+      ["大小写", "大小写"],
+      ["东西湖", "东西湖"],
+    ]) {
+      const { hits } = await svc.searchSandbox({ lastUserTurn: query, mode: "fts" });
+      expect.soft(hits).toMatchObject([{ card: { id: card.id }, matchedTerms: [term] }]);
+    }
+  });
+
+  it("filters Cards by every whitespace-separated literal across fields before paging", () => {
+    const svc = new MemoryService(testDirectory("mem-and-"));
+    onTestFinished(() => svc.close());
+    const card = svc.createCard({ track: "fact", title: "OpenAI 宽带", content: "路由器 KEY" });
+    svc.createCard({ track: "fact", content: "OpenAI 宽带" });
+    for (const q of ["openai key", " 路由器\t 宽带 "]) {
+      expect.soft(svc.listCards({ q })).toMatchObject({ total: 1, cards: [{ id: card.id }] });
+      expect.soft(svc.listCards({ q, offset: 1 })).toEqual({ total: 1, cards: [] });
+    }
+  });
+
   it("matches 2-char CJK queries offline, supports dual-view interleave, zero-recall suppression, fact-only recency, and budget", async () => {
     const base = testDirectory("mem-retrieval-");
     const svc = new MemoryService(base);

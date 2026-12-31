@@ -239,3 +239,88 @@ it("uses observation, then source, then creation date for fact recency, not prot
   expect(hits).toHaveLength(4);
   for (const hit of hits) expect(hit.recencyBoost).toBeCloseTo(0.06 / Math.E, 4);
 });
+
+it.each(["codex", "acp"])(
+  "reconciles the full acknowledged %s epoch across unrelated turns and restore",
+  async (backend) => {
+    let state: {
+      clearCount: number;
+      memoryDelivery?: import("../../src/workspace/types").AgentState["memoryDelivery"];
+    } = { clearCount: 0 };
+    const service = new MemoryService(testDirectory("memory-epoch-"), {
+      sessionState: () => state,
+    });
+    onTestFinished(() => service.close());
+    await service.updateSettings({ embedderMode: "fts-only" });
+    for (const id of ["core", "edited", "blocked", "archived", "superseded", "removed"])
+      service.createCard({
+        id,
+        track: "behavior",
+        alwaysOnCore: id === "core",
+        content: "审稿 " + id,
+      });
+    let query = "审稿";
+    const request = service.recall.tools(
+      "w",
+      "a",
+      undefined,
+      () => true,
+      () => ({ id: query, recentTurns: [query] }),
+    ).memory!;
+    const epoch = backend + ":initial";
+    async function send(context = epoch, injected = true) {
+      const delta = (await request({ ...plan, epoch: context }, "a"))!;
+      await request({ kind: "delivered", epoch: context, traceId: delta.traceId, injected }, "a");
+      return delta.prefix + delta.tail;
+    }
+    const first = await send();
+    expect(first).toContain("[Memory #core v1]");
+    expect(await send()).toBe("");
+    state = structuredClone(state);
+    expect(JSON.stringify(state)).not.toContain("审稿");
+    query = "unrelated";
+    expect(await send()).toBe("");
+    service.patchCard("edited", { content: "Use current guidance" });
+    service.patchCard("core", { content: "Core correction" });
+    service.recall.block("w", "a", "blocked");
+    service.patchCard("archived", { status: "archived" });
+    service.patchCard("superseded", { status: "superseded" });
+    service.deleteCard("removed", true);
+    const missed = await send(epoch, false);
+    const next = await send();
+    expect(next).toBe(missed);
+    for (const id of ["edited", "core"])
+      expect(next).toContain(`[Memory Override #${id} v2 — ignore previous v1]`);
+    for (const id of ["blocked", "archived", "superseded", "removed"])
+      expect(next).toContain(`[Memory Revoked #${id} — ignore previous v1]`);
+    expect(next).not.toContain("审稿");
+    const changes = service.recall.trace("w", "a").turns[0].entries;
+    expect(changes.filter((e) => e.action === "updated")).toHaveLength(2);
+    expect(changes.filter((e) => e.action === "revoked")).toHaveLength(4);
+    expect(await send()).toBe("");
+    const cold = await send(backend + ":replacement");
+    expect(cold).toContain("[Memory #core v2]");
+    expect(cold).not.toMatch(/Override|Revoked|current guidance/);
+    const late = (await request({ ...plan, epoch }, "a"))!;
+    state.clearCount++;
+    delete state.memoryDelivery;
+    await request({ kind: "delivered", epoch, traceId: late.traceId, injected: true }, "a");
+    expect(state.memoryDelivery).toBeUndefined();
+    expect(service.recall.trace("w", "a").turns).toEqual([]);
+  },
+);
+
+it("withdraws a hard-deleted card when a replacement reuses its ID and version", async () => {
+  const service = setup();
+  const { memory } = service.recall.tools("w", "a", undefined, () => true);
+  const epoch = "codex:one";
+  const seed = { id: "style", track: "behavior" as const, alwaysOnCore: true };
+  service.createCard({ ...seed, content: "Short" });
+  const first = (await memory!({ ...plan, epoch }, "a"))!;
+  await memory!({ kind: "delivered", epoch, traceId: first.traceId, injected: true }, "a");
+  service.deleteCard("style", true);
+  service.createCard({ ...seed, content: "Detailed" });
+  const next = (await memory!({ ...plan, epoch }, "a"))!;
+  expect(next.prefix + next.tail).toContain("Memory Revoked #style");
+  expect(next.prefix + next.tail).toContain("Detailed");
+});

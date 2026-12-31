@@ -206,7 +206,7 @@ const responses = {
   api: "openai-responses",
   compat: { supportsMidConvoSystemMessages: true, supportsAdditionalTools: true },
 };
-it("only activates the offered memory tools on stateless Pi across provider changes", async () => {
+it("keeps offered memory tools active across ACP and stateless Pi but hides them on unknown transports", async () => {
   const acp = { provider: ACP, api: ACP };
   const h = await fixture(undefined, undefined, acp);
   const service = new MemoryService(testDirectory("pi-switch-"));
@@ -214,11 +214,12 @@ it("only activates the offered memory tools on stateless Pi across provider chan
   const set = service.recall.tools("room", "owner", undefined, () => true);
   h.send(panelToolset(1, { ...set, instructions: "" }));
   await vi.waitFor(() => expect(h.frames.some((f) => f.kind === "ready")).toBe(true));
-  for (const model of [acp, responses, acp]) {
+  const unknown = { provider: "custom", api: "custom" };
+  for (const model of [acp, responses, unknown, acp]) {
     const options = { selectedTools: h.active(), sections: {} };
     await h.run("before_agent_start", { systemPromptOptions: options }, { ...h.ctx, model });
     expect(options.selectedTools.filter((name) => name.startsWith("memory_")).sort()).toEqual(
-      model === acp ? [] : ["memory_forget", "memory_save", "memory_search"],
+      model === unknown ? [] : ["memory_forget", "memory_save", "memory_search"],
     );
   }
 });

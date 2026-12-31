@@ -22,7 +22,7 @@ import {
 } from "./runtime";
 import { acquireSharedRuntime, releaseSharedRuntime } from "./shared-runtime";
 import { completeAntigravityArguments } from "./command-completions";
-import { readContinuity, verifiedProjection } from "./primitives/continuity";
+import { acpMemory, readContinuity, verifiedProjection } from "./primitives/continuity";
 import { omitNativeWorkspacePrompt } from "./workspace-prompt";
 import { registerCompaction } from "./compaction";
 
@@ -170,6 +170,9 @@ export function registerAntigravityAcp(
   function bindSession(ctx: ExtensionContext) {
     const id = ctx.sessionManager.getSessionId();
     runtime.setSessionUi(id, {
+      get memory() {
+        return ctx.sessionManager.getSessionId() === id ? acpMemory(pi, id) : undefined;
+      },
       projection: async (messages, signal) => {
         if (ctx.sessionManager.getSessionId() !== id) return {};
         const task = ctx.sessionManager.getBranch().some((e) => e.type === "compaction");

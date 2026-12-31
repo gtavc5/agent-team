@@ -1,3 +1,4 @@
+import { MemoryService } from "../../src/memory/service";
 import {
   createModels,
   InMemoryCredentialStore,
@@ -644,51 +645,84 @@ it("defers section changes through a parked call", async () => {
   }
 });
 
-it("restores a parked prefix without certifying an unfinished turn", async () => {
-  const tape = new AgyReplay(),
-    store = new AcpSessionStore();
-  const runtime = new AntigravityRuntime(tape.connect, "yolo", store);
-  const read = createReadTool(tape.root);
-  const messages: Message[] = [user];
-  const send = () =>
-    runtime.stream(model, { messages, tools: [read] }, { sessionId: author }).stream.result();
-  try {
-    messages.push(await send(), question);
-    writeFileSync(join(tape.root, "fact.txt"), "violet");
-    tape.readFiles(["fact.txt", "fact.txt"]);
-    const pending = await send();
-    const call = pending.content.find((c) => c.type === "toolCall")!;
-    const result = await read.execute(call.id, { path: "fact.txt" });
-    messages.push(pending, {
-      role: "toolResult",
-      toolCallId: call.id,
-      toolName: call.name,
-      content: result.content,
-      isError: false,
-      timestamp: 2,
-    });
-    const next = await send();
-    expect(next.stopReason).toBe("toolUse");
-    const interrupted = store.get(author)!;
-    await runtime.closeSession(author);
-    // Recover the file as it stood while the second native call was parked.
-    store.save(interrupted);
-    messages.push(next, { ...question, content: "resume after interruption" });
-    const answer = await send();
-    expect(answer.stopReason, answer.errorMessage).toBe("stop");
-    expect(tape.sessions).toHaveLength(1);
-    expect(tape.prompts.at(-1)).not.toContain(user.content);
-    expect(
-      await runtime.summarizeWarmSession(
-        model,
-        author,
-        [...messages, answer],
-        1,
-        "checkpoint",
-        AbortSignal.timeout(5000),
-      ),
-    ).toBeUndefined();
-  } finally {
-    await runtime.close();
-  }
-});
+it.each([false, true])(
+  "restores a parked prefix without certifying an unfinished turn (memory %s)",
+  async (enabled) => {
+    const tape = new AgyReplay(),
+      store = new AcpSessionStore();
+    const runtime = new AntigravityRuntime(tape.connect, "yolo", store);
+    const state = {};
+    const service = new MemoryService(tape.root, { sessionState: () => state });
+    const { memory } = service.recall.tools("room", author, undefined, () => true);
+    const bind = () =>
+      enabled &&
+      runtime.setSessionUi(author, {
+        memory: {
+          plan: (epoch) =>
+            memory!({ kind: "plan", epoch, compacted: false, availableTokens: 4096 }, author),
+          delivered: async (receipt) => {
+            await memory!({ kind: "delivered", ...receipt }, author);
+          },
+          searchResult: () => undefined,
+        },
+        notify() {},
+        setRetryStatus() {},
+      });
+    bind();
+    const read = createReadTool(tape.root);
+    const messages: Message[] = [user];
+    const send = () =>
+      runtime.stream(model, { messages, tools: [read] }, { sessionId: author }).stream.result();
+    try {
+      messages.push(await send(), question);
+      writeFileSync(join(tape.root, "fact.txt"), "violet");
+      service.createCard({
+        id: "draft",
+        track: "behavior",
+        alwaysOnCore: true,
+        content: "Check the draft.",
+      });
+      tape.readFiles(["fact.txt", "fact.txt"]);
+      const pending = await send();
+      const call = pending.content.find((c) => c.type === "toolCall")!;
+      const result = await read.execute(call.id, { path: "fact.txt" });
+      messages.push(pending, {
+        role: "toolResult",
+        toolCallId: call.id,
+        toolName: call.name,
+        content: result.content,
+        isError: false,
+        timestamp: 2,
+      });
+      const next = await send();
+      expect(next.stopReason).toBe("toolUse");
+      const interrupted = store.get(author)!;
+      await runtime.closeSession(author);
+      // Recover the file as it stood while the second native call was parked.
+      store.save(interrupted);
+      if (enabled) expect(tape.prompts[1]).toContain("Check the draft.");
+      service.recall.block("room", author, "draft");
+      bind();
+      messages.push(next, { ...question, content: "resume after interruption" });
+      const answer = await send();
+      expect(answer.stopReason, answer.errorMessage).toBe("stop");
+      expect(tape.sessions).toHaveLength(1);
+      expect(tape.prompts.at(-1)).not.toContain(user.content);
+      if (enabled)
+        expect(tape.prompts.at(-1)).toContain("[Memory Revoked #draft — ignore previous v1]");
+      expect(
+        await runtime.summarizeWarmSession(
+          model,
+          author,
+          [...messages, answer],
+          1,
+          "checkpoint",
+          AbortSignal.timeout(5000),
+        ),
+      ).toBeUndefined();
+    } finally {
+      await runtime.close();
+      await service.close();
+    }
+  },
+);

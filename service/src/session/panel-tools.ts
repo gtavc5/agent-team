@@ -21,9 +21,22 @@ export interface PanelTool {
   subagentRefusal?: string;
 }
 
-export type PiMemoryRequest =
+export type MemoryRequest =
+  | { kind: "core" }
+  | {
+      kind: "delivered";
+      traceId: string;
+      epoch: string;
+      injected: boolean;
+      /** On partial ACP delivery, only these invalidations reached the prompt. */
+      invalidationsOnly?: string[];
+      stablePrefixBytes?: number | null;
+      cacheRead?: number | null;
+      uncachedInput?: number | null;
+    }
   | {
       kind: "plan";
+      epoch?: string;
       compacted: boolean;
       availableTokens: number;
     }
@@ -36,14 +49,15 @@ export type PiMemoryRequest =
       cacheRead: number | null;
       uncachedInput: number | null;
     };
-export interface PiMemoryPlan {
+export interface MemoryPlan {
   traceId: string;
   prefix: string;
   tail: string;
+  invalidations?: { id: string; text: string }[];
 }
 
 export interface PanelToolset {
-  memory?: (request: PiMemoryRequest, agentId: string) => Promise<PiMemoryPlan | undefined>;
+  memory?: (request: MemoryRequest, agentId: string) => Promise<MemoryPlan | undefined>;
   instructions: string;
   tools: PanelTool[];
   continuity?: (

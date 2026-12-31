@@ -255,3 +255,64 @@ it("previews and applies the original archive's inferred project restrictions se
     },
   );
 });
+
+it("shows acknowledged version changes and session blocks on an owned Codex thread", async () => {
+  await pilotBrowser(
+    (root) => {
+      appendFileSync(join(root, "config.toml"), "\n[memory]\nenabled = true\n");
+      const cwd = join(root, "workspace");
+      const agent = sandboxAgent(root, cwd);
+      agent.model = "gpt-5.4";
+      agent.session.config = { backend: "codex", model: agent.model, cwd };
+      return [
+        {
+          id: "native",
+          name: "Native",
+          project: "repo",
+          hostId: "local",
+          cwd,
+          createdAt: 1,
+          agents: [agent],
+          messages: [],
+        },
+      ];
+    },
+    async (page, server) => {
+      const workspace = server["registry"].root("native")!;
+      const service = server["memory"]!;
+      const id = "pilot-agent";
+      const { memory } = server["projects"].toolsFor(workspace, id);
+      const card = service.createCard({
+        track: "behavior",
+        title: "Review policy",
+        content: "Check the draft.",
+        alwaysOnCore: true,
+      });
+      const epoch = "codex:owner";
+      async function deliver() {
+        const delta = await memory!(
+          { kind: "plan", epoch, compacted: false, availableTokens: 4096 },
+          id,
+        );
+        await memory!({ kind: "delivered", traceId: delta!.traceId, epoch, injected: true }, id);
+      }
+      await deliver();
+      service.patchCard(card.id, { content: "Check references." });
+      await deliver();
+      await page.getByRole("button", { name: "Memory", exact: true }).last().click();
+      const section = page.getByRole("region", { name: "Session memory" });
+      await section.getByRole("button", { name: /Updated.*Review policy.*Replaces v1/ }).click();
+      await section
+        .locator(".mem-trace-turn")
+        .first()
+        .getByText("Check references.", { exact: true })
+        .waitFor();
+      await section.getByRole("button", { name: "Session Block" }).click();
+      await section.getByRole("button", { name: "Blocked in session 1" }).waitFor();
+      await deliver();
+      await section
+        .getByRole("button", { name: /Revoked.*Review policy.*Blocked in this session/ })
+        .waitFor();
+    },
+  );
+});

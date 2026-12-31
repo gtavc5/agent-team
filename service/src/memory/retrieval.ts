@@ -19,8 +19,6 @@ export interface QueryEmbedder {
   getActiveModelId(): string | null;
 }
 
-const zhSegmenter = new Intl.Segmenter("zh", { granularity: "word" });
-
 const CJK_RE = /^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]+$/u;
 
 const SHORT_FILLER_QUERIES = new Set([
@@ -143,77 +141,72 @@ const STOP_TERMS = new Set([
   "现在",
   "这里",
   "那里",
+  "我的",
+  "你的",
+  "他的",
+  "样的",
+  "我对",
+  "我查",
+  "再来",
 ]);
 
-interface WeightedTerm {
-  term: string;
-  weight: number;
-  codePoints: number;
-}
+// Use the scoped card text as the vocabulary. Prefer the longest attested
+// compound at each position, never stitching across words or particles.
+// A single pass over the same rows supplies the two-character fallback.
+const boundaries = new RegExp(
+  [...STOP_TERMS].filter((term) => CJK_RE.test(term)).join("|") +
+    "|个?几(?:个|轮|次)?|[我你他的和与及吗呢了吧]|用(?=什|哪|怎)",
+  "gu",
+);
 
-export function extractQueryTerms(raw: string): WeightedTerm[] {
-  const normalized = raw.trim().toLowerCase();
-  if (!normalized) return [];
-
-  const seen = new Map<string, WeightedTerm>();
-  const add = (term: string, weight: number) => {
-    const clean = term.trim().toLowerCase();
-    const cps = [...clean].length;
-    if (cps < 2) return;
-    if (STOP_TERMS.has(clean)) return;
-    if (/^\d+$/.test(clean)) return;
-    const prev = seen.get(clean);
-    if (!prev || weight > prev.weight) {
-      seen.set(clean, { term: clean, weight, codePoints: cps });
-    }
-  };
-
-  // Preserve short whole CJK queries (e.g. "审稿", "短句", "联通") even if ICU segments them into 1+1 chars.
-  const fullCps = [...normalized].length;
-  if (fullCps >= 2 && fullCps <= 4 && CJK_RE.test(normalized)) {
-    add(normalized, 1.0);
-  }
-
-  let pendingSingleCjk = "";
-  const flushPendingCjk = () => {
-    if (!pendingSingleCjk) return;
-    const chars = [...pendingSingleCjk];
-    if (chars.length >= 2) {
-      if (chars.length <= 3) add(pendingSingleCjk, 1.0);
-      for (let i = 0; i <= chars.length - 2; i++) {
-        add(chars[i] + chars[i + 1], chars.length === 2 ? 1.0 : 0.75);
-      }
-    }
-    pendingSingleCjk = "";
-  };
-
-  for (const seg of zhSegmenter.segment(normalized)) {
-    if (!seg.isWordLike) {
-      flushPendingCjk();
+function extractQueryTerms(words: string[], corpus: string) {
+  const seen = new Set<string>();
+  // Bound vocabulary probes on long pasted prompts even when nothing matches.
+  let probes = 0;
+  for (const word of words) {
+    if (seen.size >= 32) break;
+    if (!CJK_RE.test(word) || [...word].length === 2) {
+      if ([...word].length >= 2 && !STOP_TERMS.has(word) && !/^\d+$/.test(word)) seen.add(word);
       continue;
     }
-    const token = seg.segment.trim();
-    const cps = [...token].length;
-    if (cps === 1 && CJK_RE.test(token)) {
-      pendingSingleCjk += token;
+    // A short, attested name can contain a stop word or verb (东西湖, 大小写).
+    if ([...word].length <= 4 && !/[我你他的和与及吗呢了吧]/u.test(word) && corpus.includes(word)) {
+      seen.add(word);
       continue;
     }
-    flushPendingCjk();
-    if (cps < 2) continue;
-    add(token, 1.0);
-
-    // For longer CJK compounds (4+ Han chars), also add overlapping 2-char CJK
-    // sub-terms at lower weight so offline FTS matches partial stems deterministically.
-    if (cps >= 4 && CJK_RE.test(token)) {
-      const chars = [...token];
-      for (let i = 0; i <= chars.length - 2; i++) {
-        add(chars[i] + chars[i + 1], 0.5);
+    for (const phrase of word.split(boundaries)) {
+      const chars = [...phrase];
+      // An initial request verb can also be the last letter of a different
+      // word in a card. Prefer the object when it has independent evidence.
+      if (
+        chars.length > 2 &&
+        /^[用查找看写读改装换]/u.test(phrase) &&
+        corpus.includes(chars[1] + chars[2]) &&
+        !corpus.includes(chars.slice(0, 3).join(""))
+      )
+        chars.shift();
+      for (let i = 0; i + 1 < chars.length;) {
+        if (seen.size >= 32 || probes >= 256) return seen;
+        let best = "";
+        for (let end = i + 2; end <= Math.min(chars.length, i + 8); end++) {
+          // 写 can join a verb to its object (服务器写代码) or be part
+          // of the object (查一下读写锁, 我的手写笔). Preserve the latter
+          // after stripping request words, even inside a longer query.
+          if (end > i + 2 && chars[end - 1] === "写" && !/[作入法字]/u.test(chars[end] ?? ""))
+            break;
+          if (end === i + 2 && chars[i] === "写" && !/[作入法字]/u.test(chars[i + 1]) && i > 0)
+            break;
+          probes++;
+          const candidate = chars.slice(i, end).join("");
+          if (!corpus.includes(candidate)) break;
+          best = candidate;
+        }
+        if (best) seen.add(best);
+        i += best ? [...best].length : 1;
       }
     }
   }
-  flushPendingCjk();
-
-  return [...seen.values()].slice(0, 32);
+  return seen;
 }
 
 function isFillerOnlyQuery(raw: string): boolean {
@@ -311,7 +304,7 @@ async function lookupVector(
 
 // FTS5 supplies long-term matches. Rank all terms (including two-character
 // literals outside the trigram index) with the same BM25 saturation and IDF.
-// Lengths are in characters because ICU words and SQLite trigrams disagree.
+// Lengths are in characters to compare literal and trigram matches.
 interface SearchScope {
   vectorDeadline?: AbortSignal;
   vectorMemo?: QueryVectorMemo;
@@ -327,9 +320,7 @@ function runLexicalSearch(
   filter: { trackFilter: "all" | "fact" | "behavior"; includeCore: boolean; blocked: Set<string> },
   scope: SearchScope,
 ) {
-  const terms = extractQueryTerms(queryText);
   const out = new Map<string, { score: number; matchedTerms: string[] }>();
-  if (!terms.length) return out;
 
   const where = ["m.status = ?"];
   const args: (string | null)[] = [scope.archived ? "archived" : "active"];
@@ -358,7 +349,13 @@ function runLexicalSearch(
   type Doc = { id: string; text: string };
   // Scan at most once per view for all bigrams. A per-term instr(lower(...))
   // scan repeated the same UTF-8 concatenation dozens of times per card.
-  const shortDocs = terms.some((t) => t.codePoints === 2)
+  const words =
+    queryText
+      .toLowerCase()
+      .match(
+        /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]+|(?:(?![\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}])[\p{L}\p{M}\p{N}_])+/gu,
+      ) ?? [];
+  const shortDocs = words.some((word) => CJK_RE.test(word) || [...word].length === 2)
     ? (
         store.db
           .prepare(
@@ -370,22 +367,31 @@ function runLexicalSearch(
   const k1 = 1.2,
     b = 0.75;
   let denominator = 0;
-  for (const item of terms) {
+  const terms = extractQueryTerms(
+    words,
+    shortDocs
+      .filter((d) => !filter.blocked.has(d.id))
+      .map((d) => d.text)
+      .join("\n"),
+  );
+  for (const term of terms) {
     const matches =
-      item.codePoints < 3
-        ? shortDocs.filter((d) => d.text.includes(item.term))
-        : (long.all(quoteFtsPhrase(item.term), ...args) as Doc[]);
-    // Include unmatched terms in the denominator. Otherwise one generic match
-    // in an unrelated query looks as strong as a literal one-word query.
-    const weight = item.weight * Math.log1p((n - matches.length + 0.5) / (matches.length + 0.5));
+      [...term].length < 3
+        ? shortDocs.filter((d) => d.text.includes(term))
+        : (long.all(quoteFtsPhrase(term), ...args) as Doc[]);
+    if (
+      !matches.some(({ id, text }) => !filter.blocked.has(id) && text.toLowerCase().includes(term))
+    )
+      continue;
+    const weight = Math.log1p((n - matches.length + 0.5) / (matches.length + 0.5));
     denominator += weight;
     for (const { id, text } of matches) {
       if (filter.blocked.has(id)) continue;
-      const tf = countOccurrences(text.toLowerCase(), item.term);
+      const tf = countOccurrences(text.toLowerCase(), term);
       if (!tf) continue;
       const entry = out.get(id) ?? { score: 0, matchedTerms: [] as string[] };
       entry.score += (weight * tf) / (tf + k1 * (1 - b + (b * text.length) / avgLen));
-      entry.matchedTerms.push(item.term);
+      entry.matchedTerms.push(term);
       out.set(id, entry);
     }
   }
@@ -744,7 +750,7 @@ export async function searchMemories(
   }
 
   // Hydrate candidate cards and apply fact-only recency tie-breaker.
-  const cardsMap = scope.archived ? null : store.getActiveCardsMap(interleavedOrder, activeModelId);
+  const cardsMap = scope.archived ? null : store.getCardsMap(interleavedOrder, activeModelId);
   const nowMs = Date.now();
   const pool: Array<{ cand: MergedCandidate; card: MemoryCard; bigrams?: Set<string> }> = [];
 
