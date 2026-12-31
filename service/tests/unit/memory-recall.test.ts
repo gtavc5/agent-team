@@ -217,6 +217,31 @@ it("rechecks inherited blocks after vector I/O across Core, ranked results and e
   expect(restored.tail).toContain("ranked");
 });
 
+it("marks superseded and archived observations obsolete only on explicit history searches", async () => {
+  const svc = setup();
+  await svc.updateSettings({ embedderMode: "fts-only" });
+  for (const status of ["archived", "superseded"] as const) {
+    const id = status === "archived" ? "a" : "b";
+    svc.createCard({
+      id,
+      track: "fact",
+      content: `Madrid server ${id}`,
+      durability: "time_bound",
+      sourceSentAt: "2025-01-25T10:00:00Z",
+    });
+    svc.patchCard(id, { status });
+  }
+  const search = svc.recall
+    .tools("w", "a", undefined, () => true)
+    .tools.find((t) => t.name === "memory_search")!;
+  expect(await search.handler({ query: "Madrid" })).toBe("No matching memories.");
+  const history = await search.handler({ query: "Madrid", include_archive: true });
+  expect(history).toContain("[superseded #b v2] Obsolete");
+  expect(history).toContain("[archived #a v2] Obsolete");
+  expect(history).toContain("2025-01-25 · Temporary");
+  expect(history).not.toContain("T10:00");
+});
+
 it("uses observation, then source, then creation date for fact recency, not protection edits", async () => {
   const service = setup();
   await service.updateSettings({ embedderMode: "fts-only" });
@@ -323,4 +348,16 @@ it("withdraws a hard-deleted card when a replacement reuses its ID and version",
   const next = (await memory!({ ...plan, epoch }, "a"))!;
   expect(next.prefix + next.tail).toContain("Memory Revoked #style");
   expect(next.prefix + next.tail).toContain("Detailed");
+  await memory!({ kind: "delivered", epoch, traceId: next.traceId, injected: true }, "a");
+  const idle = (await memory!({ ...plan, epoch }, "a"))!;
+  expect(idle.prefix + idle.tail).toBe("");
+  await memory!({ kind: "delivered", epoch, traceId: idle.traceId, injected: true }, "a");
+  service.recall.block("w", "a", "style");
+  const revoke = (await memory!({ ...plan, epoch }, "a"))!;
+  expect(revoke.prefix + revoke.tail).toContain("Memory Revoked #style");
+  expect(revoke.prefix + revoke.tail).not.toMatch(/Short|Detailed/);
+  await memory!({ kind: "delivered", epoch, traceId: revoke.traceId, injected: true }, "a");
+  expect(service.recall.trace("w", "a").turns[0].entries).toMatchObject([
+    { action: "revoked", cardId: "style", version: 1, title: "Detailed", content: "Detailed" },
+  ]);
 });

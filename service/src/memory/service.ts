@@ -60,6 +60,8 @@ export class MemoryService {
   readonly capture: MemoryExtractor["capture"];
   readonly embedder: MemoryEmbedder;
   private readonly onEvent?: (event: MemoryWsEvent) => void;
+  private readonly pendingLocal = new Set<string>();
+  private localFlush?: NodeJS.Timeout;
   private readonly queuedBackfillEntries = new Map<
     string,
     CardSnapshot & { mode: EmbedderMode; modelId: string }
@@ -87,12 +89,21 @@ export class MemoryService {
     if (config?.fact_recency_half_life_days !== undefined)
       this.overrides.factRecencyHalfLifeDays = config.fact_recency_half_life_days;
     this.onEvent = options?.onEvent;
-    this.store = new MemoryStore(baseDir);
+    this.store = new MemoryStore(baseDir, (id) => this.queueLocal(id));
     this.store.interruptRunningJobs();
+    const search = {
+      retrieval: () => this.retrieval,
+      localEmbedder: () => {
+        const status = this.embedder.getStatusSync();
+        return status.mode === "local-onnx" && status.ready ? this.embedder : null;
+      },
+    };
+    const extractTarget = () => resolveExtractTarget(baseDir);
     this.extractor = new MemoryExtractor(
       this.store,
       () => this.emit({ kind: "cards_changed", reason: "extract" }),
-      () => resolveExtractTarget(baseDir),
+      extractTarget,
+      search,
     );
     this.capture = this.extractor.capture;
     this.embedder = new MemoryEmbedder(baseDir, {
@@ -103,7 +114,7 @@ export class MemoryService {
         this.emit({ kind: "embedder_status", status });
       },
     });
-    this.recall = new SessionRecall(this, options ?? {});
+    this.recall = new SessionRecall(this, options ?? {}, extractTarget, search);
     this.sleep = new SleepManager(this.store, {
       baseDir,
       getActiveModelId: () => this.embedder.getActiveModelId(),
@@ -115,6 +126,7 @@ export class MemoryService {
       baseDir,
       onEvent: (event) => this.emit(event),
       distiller: options?.channelBDistiller,
+      search,
     });
   }
 
@@ -172,6 +184,7 @@ export class MemoryService {
       prevStored.localOnnx.hfBaseUrl !== nextStored.localOnnx.hfBaseUrl ||
       !isDeepStrictEqual(prevStored.openaiCompatible, nextStored.openaiCompatible);
     if (engineChanged) {
+      this.pendingLocal.clear();
       this.queuedBackfillEntries.clear();
       const active = this.activeEmbedJob;
       active?.finalizeCancel();
@@ -204,6 +217,7 @@ export class MemoryService {
     const card = this.store.patchCard(id, patch, this.embedder.getActiveModelId());
     if (card) {
       this.queuedBackfillEntries.delete(id);
+      if (card.status === "active" && !card.hasActiveEmbedding) this.queueLocal(id);
       this.emit({ kind: "cards_changed", reason: "patch" });
     }
     return card;
@@ -221,6 +235,7 @@ export class MemoryService {
   restoreCard(id: string): MemoryCard | null {
     const card = this.store.restoreCard(id, this.embedder.getActiveModelId());
     if (card) {
+      if (!card.hasActiveEmbedding) this.queueLocal(id);
       this.emit({ kind: "cards_changed", reason: "restore" });
     }
     return card;
@@ -237,6 +252,7 @@ export class MemoryService {
   commitImport(req: ImportRequest): ImportCommitResponse {
     const embedStatus = this.embedder.getStatusSync();
     const { affectedIds, ...result } = commitImport(this.store, req);
+    for (const id of affectedIds) this.pendingLocal.delete(id);
     const trigger = req.options?.triggerEmbeddingBackfill;
     const shouldBackfill =
       embedStatus.mode === "openai-compatible"
@@ -276,6 +292,35 @@ export class MemoryService {
     return this.store.getJob(id);
   }
 
+  // Index writers share the synchronous FTS path. Delay until after commit,
+  // collapse repeated edits, and snapshot only the final active versions. Channel A
+  // imports own their separate consent path and never enqueue through this hook.
+  private queueLocal(id: string) {
+    this.pendingLocal.add(id);
+    this.localFlush ??= setTimeout(() => this.flushLocal(), 40);
+  }
+
+  private flushLocal() {
+    clearTimeout(this.localFlush);
+    this.localFlush = undefined;
+    if (!this.pendingLocal.size) return;
+    const cardIds = [...this.pendingLocal];
+    this.pendingLocal.clear();
+    try {
+      const status = this.embedder.getStatusSync();
+      if (status.mode === "local-onnx" && status.ready && status.activeModelId) {
+        this.startEmbeddingJob("backfill", {
+          cardIds,
+          expectedMode: "local-onnx",
+          expectedModelId: status.activeModelId,
+        });
+      }
+    } catch {
+      // The write is already committed. Leave the cards pending for manual backfill.
+      console.warn("[memory] Could not schedule local embedding backfill");
+    }
+  }
+
   startEmbeddingJob(
     mode: "backfill" | "rebuild",
     options?: {
@@ -302,6 +347,7 @@ export class MemoryService {
       throw new RangeError(status.fallbackReason ?? "Embedding engine is not ready.");
     }
 
+    if (!options?.cardIds) this.pendingLocal.clear();
     let snapshots = options?.expectedSnapshots;
     if (mode === "backfill" && options?.cardIds) {
       if (!snapshots) {
@@ -349,6 +395,7 @@ export class MemoryService {
         return mode === "rebuild" || c.existingHash !== c.hash;
       });
 
+    if (!workItems.length && options?.cardIds && status.mode === "local-onnx") return null;
     const job = this.store.createJob(
       mode === "rebuild" ? "embed_rebuild" : "embed_backfill",
       workItems.length,
@@ -524,13 +571,18 @@ export class MemoryService {
   }
 
   async waitForActiveEmbedJob(): Promise<void> {
-    while (this.activeEmbedJob) await this.activeEmbedJob.promise;
+    do {
+      this.flushLocal();
+      await this.activeEmbedJob?.promise;
+    } while (this.activeEmbedJob || this.pendingLocal.size);
   }
 
   async close(): Promise<void> {
     await this.sleep.close();
     await this.channelB.close();
     await this.extractor.close();
+    clearTimeout(this.localFlush);
+    this.pendingLocal.clear();
     this.queuedBackfillEntries.clear();
     if (this.activeEmbedJob) {
       this.activeEmbedJob.finalizeCancel();

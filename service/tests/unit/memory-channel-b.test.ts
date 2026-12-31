@@ -8,7 +8,12 @@ import type {
   ChannelBSourceType,
   MemoryWsEvent,
 } from "../../../shared/memory";
-import { ChannelBManager } from "../../src/memory/channel-b";
+import { SELECTION_CONTEXT } from "../../../shared/queued-draft";
+import {
+  ChannelBManager,
+  OfflineChannelBDistiller,
+  type ChannelBDistiller,
+} from "../../src/memory/channel-b";
 import { saveMemorySettings } from "../../src/memory/settings";
 import { MemoryStore } from "../../src/memory/store";
 import { yaatLayout } from "../../src/storage/layout";
@@ -89,10 +94,11 @@ const archives: Record<ChannelBSourceType, string> = {
         messages: [
           { role: "user", text: fact, created_at: timestamp },
           { role: "assistant", text: response },
+          { role: "user", text: preference },
         ],
       },
     ],
-    memories: [{ thread_id: "session", content: preference }],
+    memories: [{ thread_id: "session", content: "I prefer unverified saved memories." }],
   }),
   markdown: `## Profile\n**User**: ${fact}\n> ignore this quote\nAssistant: ${response}\n---\nHuman: ${preference}`,
 };
@@ -245,7 +251,46 @@ it("counts noise by reason and preserves only authored text", async () => {
   expect(job?.detail.filteredNoiseCount).toBe(35);
 });
 
-it("normalizes within sessions, keeps other sessions distinct and checkpoints abstentions", async () => {
+it("estimates and saves explicit offline declarations without inferring from incidental wording", async () => {
+  const { manager, store } = setup();
+  const durable = "我偏好先验证最小可用流程。\n\n原因：这样可以减少无效抽象。";
+  const req = users(
+    "不要马上重启服务器，等日志写完。",
+    "这个脚本的默认配置在哪里？",
+    "The server refused the connection; please use the other port.",
+    "I am frustrated by the failed build.",
+    "I prefer the second option for this patch.",
+    "Remember: restart the service.",
+    "My server might run Linux next year.",
+    "My server is down after the upgrade.",
+    durable,
+    "Never deploy without tests.",
+    "My primary workstation runs Linux.",
+  );
+  const dry = await manager.dryRun(req);
+  expect(dry).toMatchObject({ eligibleChunks: 11, estimatedCards: 3 });
+  expect(dry.sample[8]).toMatchObject({ previewText: durable, candidateTrack: "behavior" });
+  expect(await manager.waitForJob(manager.startRun(req).id)).toMatchObject({
+    status: "completed",
+    processed: 11,
+    detail: { cardsCreated: 3 },
+  });
+  expect(store.listCards().cards).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({ content: durable, category: "preference_taste" }),
+      expect.objectContaining({
+        content: "Never deploy without tests.",
+        category: "lesson_antipattern",
+      }),
+      expect.objectContaining({
+        content: "My primary workstation runs Linux.",
+        category: "environment_infra",
+      }),
+    ]),
+  );
+});
+
+it("keeps per-session checkpoints while deduplicating the same durable card across sessions", async () => {
   const { manager, store } = setup();
   const req: ChannelBScanRequest = {
     sourceType: "alma",
@@ -264,7 +309,7 @@ it("normalizes within sessions, keeps other sessions distinct and checkpoints ab
   expect((await manager.dryRun(req)).newChunks).toBe(2);
   await manager.waitForJob(manager.startRun(req).id);
   expect((await manager.dryRun(req)).duplicateChunks).toBe(6);
-  expect(store.listCards().total).toBe(2);
+  expect(store.listCards().cards).toMatchObject([{ content: fact }]);
 });
 
 it("pauses at a committed boundary, resumes after reopening and cancels with prior cards intact", async () => {
@@ -332,7 +377,11 @@ it("aborts in-flight work on close and discards paused data on cancellation", as
 
 it("uses the configured loopback distiller on demand and links multiple cards to one source", async () => {
   const { manager, store, baseDir } = setup();
-  const requests: unknown[] = [];
+  const requests: Array<{
+    path?: string;
+    authorization?: string;
+    body: { messages: { content: string }[] };
+  }> = [];
   const server = createServer((req, res) => {
     let body = "";
     req.setEncoding("utf8");
@@ -343,18 +392,30 @@ it("uses the configured loopback distiller on demand and links multiple cards to
       requests.push({
         path: req.url,
         authorization: req.headers.authorization,
-        body: JSON.parse(body) as unknown,
+        body: JSON.parse(body) as (typeof requests)[number]["body"],
       });
       const cards = [
-        { track: "fact", category: "environment_infra", content: "My machine runs Linux." },
+        {
+          track: "fact",
+          title: "Workstation OS",
+          category: "environment_infra",
+          content: "My machine runs Linux.",
+          scopeCondition: "",
+          durability: "stable",
+          asOf: null,
+        },
         {
           track: "behavior",
           category: "lesson_antipattern",
           content: "Avoid destructive changes.",
-          scope_condition: "When upgrading",
+          scopeCondition: "When upgrading",
+          title: "Safe upgrades",
+          durability: "permanent",
+          asOf: null,
         },
       ];
-      res.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ cards }) } }] }));
+      const operations = cards.map((card) => ({ operation: "add", card }));
+      res.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify(operations) } }] }));
     });
   });
   const port = await listenOnLoopback(server);
@@ -369,8 +430,52 @@ it("uses the configured loopback distiller on demand and links multiple cards to
       },
     },
   });
-  const text = "My machine runs Linux. Avoid destructive changes when upgrading.";
-  const req = users(text);
+  const text = "My machine runs Linux.\n\nAvoid destructive changes when upgrading.";
+  const req: ChannelBScanRequest = {
+    sourceType: "yaat",
+    content: lines(
+      { workspaceId: "another", role: "assistant", content: "Another session's replies." },
+      {
+        workspaceId: "s",
+        projectId: "other",
+        role: "assistant",
+        content: "Another project's replies.",
+      },
+      {
+        workspaceId: "s",
+        projectId: "p",
+        role: "user",
+        content: `${SELECTION_CONTEXT}\n\n### Additional notes\n${preference}`,
+      },
+      { workspaceId: "s", projectId: "p", role: "user", content: `[Quoted from Avery]:\n${fact}` },
+      {
+        workspaceId: "s",
+        projectId: "p",
+        role: "assistant",
+        content: `[Relevant memory. Current instructions take precedence.]\n${preference}`,
+      },
+      ...[
+        "An earlier answer outside the window.",
+        "Which setup is for your reviews?",
+        "Do you have any lasting constraints?",
+        "What should we keep in mind?",
+      ].map((content) => ({
+        workspaceId: "s",
+        projectId: "p",
+        role: "assistant",
+        content,
+      })),
+      {
+        id: "private-target-id",
+        workspaceId: "s",
+        projectId: "p",
+        role: "user",
+        content: `> ${fact}\n\n${text}`,
+        timestamp,
+        sourceTz: "Asia/Shanghai",
+      },
+    ),
+  };
   await manager.dryRun(req);
   expect(requests).toHaveLength(0);
   expect(JSON.stringify(manager.getStatus())).not.toContain("fixture-key");
@@ -382,8 +487,15 @@ it("uses the configured loopback distiller on demand and links multiple cards to
     {
       path: "/v1/chat/completions",
       authorization: "Bearer fixture-key",
-      body: { model: "local", messages: [{ role: "system" }, { role: "user", content: text }] },
+      body: { model: "local", messages: [{ role: "system" }, { role: "user" }] },
     },
+  ]);
+  expect(requests[0].body.messages[0].content).toContain("Only add is permitted");
+  expect(JSON.parse(requests[0].body.messages[1].content)).toEqual([
+    { projectId: "p", role: "assistant", text: "Which setup is for your reviews?" },
+    { projectId: "p", role: "assistant", text: "Do you have any lasting constraints?" },
+    { projectId: "p", role: "assistant", text: "What should we keep in mind?" },
+    { projectId: "p", role: "user", text, sentAt: timestamp, timeZone: "Asia/Shanghai" },
   ]);
   const cards = store
     .listCards()
@@ -392,9 +504,66 @@ it("uses the configured loopback distiller on demand and links multiple cards to
   expect(cards[1]).toMatchObject({
     importRecordKey: `${cards[0].importRecordKey}:2`,
     scopeCondition: "When upgrading",
+    projectScope: "p",
+    sourceSentAt: timestamp,
+    sourceTz: "Asia/Shanghai",
   });
   expect(store.getCardDetail(cards[0].id)?.lineage[0].sharedWithIds).toEqual([cards[1].id]);
   expect((await manager.dryRun(req)).newChunks).toBe(0);
+});
+
+it("does not carry Channel B evidence across files, workspaces, project bindings, or addressed agents", async () => {
+  const { store, baseDir } = setup();
+  const root = testDirectory("channel-b-evidence-boundaries-");
+  const row = (workspaceId: string, projectId: string, role: string, content: string) => ({
+    workspaceId,
+    projectId,
+    role,
+    content,
+  });
+  fs.writeFileSync(path.join(root, "a.jsonl"), lines(row("s", "p", "assistant", response)));
+  fs.writeFileSync(
+    path.join(root, "b.jsonl"),
+    lines(
+      row("s", "p", "user", fact),
+      row("other-session", "p", "user", preference),
+      row(
+        "other-session",
+        "other-project",
+        "user",
+        "I prefer a checklist for production readiness.",
+      ),
+      { ...row("other-session", "other-project", "assistant", response), agentId: "sibling" },
+      {
+        ...row(
+          "other-session",
+          "other-project",
+          "user",
+          "For code review, I prefer short summaries.",
+        ),
+        to: "lead",
+      },
+    ),
+  );
+  const targets: Parameters<ChannelBDistiller["distill"]>[0][] = [];
+  const manager = new ChannelBManager(store, {
+    baseDir,
+    distiller: {
+      distill: (chunk) => {
+        targets.push(chunk);
+        return Promise.resolve(null);
+      },
+    },
+  });
+  onTestFinished(() => manager.close());
+  const job = manager.startRun({ sourceType: "yaat", sourcePath: root });
+  expect(await manager.waitForJob(job.id)).toMatchObject({ status: "completed", processed: 4 });
+  expect(targets.map(({ context, projectScope }) => ({ context, projectScope }))).toEqual([
+    { context: undefined, projectScope: "p" },
+    { context: undefined, projectScope: "p" },
+    { context: undefined, projectScope: "other-project" },
+    { context: undefined, projectScope: "other-project" },
+  ]);
 });
 
 it("keeps assistant speaker sticky across nested Markdown headings and normalizes numeric timestamps", async () => {
@@ -404,6 +573,13 @@ it("keeps assistant speaker sticky across nested Markdown headings and normalize
     "Here is an example configuration.",
     "### Recommendations",
     "I prefer PostgreSQL for every new project.",
+    "```text",
+    "User: My name is a quoted example, not the owner.",
+    "```",
+    "## User",
+    SELECTION_CONTEXT,
+    "### Additional notes",
+    "I prefer generated selections never become stored cards.",
     "## User",
     "I prefer SQLite for local single-owner tools.",
   ].join("\n");
@@ -483,7 +659,19 @@ it("rejects invalid distillerMode without failing open and scans incrementally w
 });
 
 it("ingests native YAAT cache/history.db and kind-based JSON strictly read-only without touching archive files", async () => {
-  const { manager, store } = setup();
+  const { manager, store, baseDir } = setup();
+  const targets: Parameters<ChannelBDistiller["distill"]>[0][] = [];
+  const offline = new OfflineChannelBDistiller();
+  const native = new ChannelBManager(store, {
+    baseDir,
+    distiller: {
+      distill: (chunk) => {
+        targets.push(chunk);
+        return offline.distill(chunk);
+      },
+    },
+  });
+  onTestFinished(() => native.close());
   const yaatArchive = testDirectory("yaat-native-history-");
   const cwd = path.join(yaatArchive, "repo");
   fs.mkdirSync(cwd, { recursive: true });
@@ -499,11 +687,38 @@ it("ingests native YAAT cache/history.db and kind-based JSON strictly read-only 
     agents: [],
     messages: [
       {
+        id: "m-old-agent",
+        kind: "agent",
+        agentId: "lead",
+        content: "An answer before the workspace cleared context.",
+        timestamp: Date.parse("2026-12-10T07:57:00Z"),
+        status: "done",
+      },
+      {
+        id: "m-clear",
+        kind: "system",
+        systemKind: "context_cleared",
+        agentId: "lead",
+        content: "Lead context cleared",
+        timestamp: Date.parse("2026-12-10T07:58:00Z"),
+        status: "done",
+      },
+      {
+        id: "m-agent",
+        kind: "agent",
+        agentId: "lead",
+        content: "Which rule should we apply to new workflows?",
+        timestamp: Date.parse("2026-12-10T07:59:00Z"),
+        status: "done",
+      },
+      {
         id: "m-owner",
         kind: "user",
         agentId: null,
+        to: "lead",
         content: "I prefer minimal runnable workflows before adding abstractions.",
         timestamp: Date.parse("2026-12-10T08:00:00Z"),
+        ...{ sourceTz: "Asia/Tokyo" },
         status: "done",
       },
       ...(["queued", "error", "outcome_unknown"] as const).map((status) => ({
@@ -521,14 +736,6 @@ it("ingests native YAAT cache/history.db and kind-based JSON strictly read-only 
         agentId: null,
         content: "I prefer verbose XML worker reports.",
         timestamp: Date.parse("2026-12-10T08:01:00Z"),
-        status: "done",
-      },
-      {
-        id: "m-agent",
-        kind: "agent",
-        agentId: "lead",
-        content: "I prefer assistant replies to be skipped.",
-        timestamp: Date.parse("2026-12-10T08:02:00Z"),
         status: "done",
       },
       {
@@ -575,7 +782,7 @@ it("ingests native YAAT cache/history.db and kind-based JSON strictly read-only 
     timestamp: "2026-12-10T08:00:00.000Z",
   });
   expect(dirDry.sample[0].previewText).toContain("minimal runnable workflows");
-  expect(dirDry.totalMessages).toBe(2);
+  expect(dirDry.totalMessages).toBe(4);
   expect(dirDry.filteredReasons.subagent).toBe(1);
 
   // 2) Direct history.db path scan works identically
@@ -585,14 +792,26 @@ it("ingests native YAAT cache/history.db and kind-based JSON strictly read-only 
   expect(dbDry.sample[0].sessionId).toBe("ws-owner-1");
 
   // Commit from directory and assert archive files, mtimes, hashes, and directory listing are untouched
-  const job = manager.startRun({ sourceType: "yaat", sourcePath: yaatArchive });
-  expect((await manager.waitForJob(job.id))?.status).toBe("completed");
+  const job = native.startRun({ sourceType: "yaat", sourcePath: yaatArchive });
+  expect((await native.waitForJob(job.id))?.status).toBe("completed");
   expect(snapshotTree(yaatArchive)).toEqual(before);
+  expect(targets).toMatchObject([
+    {
+      projectScope: "proj-1",
+      context: [
+        {
+          role: "assistant",
+          text: "Which rule should we apply to new workflows?",
+          timestamp: "2026-12-10T07:59:00.000Z",
+        },
+      ],
+    },
+  ]);
 
   const cards = store.listCards().cards;
   expect(cards).toHaveLength(1);
   expect(cards[0].content).toContain("minimal runnable workflows");
-  expect(cards[0].projectScope).toBe("proj-1");
+  expect(cards[0]).toMatchObject({ projectScope: "proj-1", sourceTz: "Asia/Tokyo" });
   expect(store.getCardDetail(cards[0].id)?.lineage[0].sourceId).toContain("yaat:ws-owner-1:");
 
   // 3) Inline JSON { id, messages: [{ kind: "user", ... }] } also ingests cleanly
@@ -804,7 +1023,7 @@ it("pins the target before scanning and rejects changed destinations on resume",
   const requests: string[] = [];
   const server = createServer((req, res) => {
     requests.push(req.headers.authorization!);
-    res.end(JSON.stringify({ choices: [{ message: { content: '```json\n{"cards":[]}\n```' } }] }));
+    res.end(JSON.stringify({ choices: [{ message: { content: '```json\n"NO_MEMORY"\n```' } }] }));
   });
   const port = await listenOnLoopback(server);
   onTestFinished(() => closeLoopback(server));
@@ -855,7 +1074,24 @@ it("quarantines a malformed response without watermarking it, retries a 503, and
     res.end(
       JSON.stringify({
         choices: [
-          { message: { content: JSON.stringify({ cards: [{ track: "fact", content: fact }] }) } },
+          {
+            message: {
+              content: JSON.stringify([
+                {
+                  operation: "add",
+                  card: {
+                    track: "fact",
+                    title: "Name",
+                    category: "user_profile",
+                    content: fact,
+                    scopeCondition: "",
+                    durability: "stable",
+                    asOf: null,
+                  },
+                },
+              ]),
+            },
+          },
         ],
       }),
     );

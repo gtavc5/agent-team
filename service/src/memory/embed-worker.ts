@@ -269,6 +269,7 @@ async function runEmbed(
   if (!outTensor) throw new Error("ONNX model returned no output tensor");
 
   const dims = outTensor.dims;
+  if (dims[0] !== batchSize) throw new Error("ONNX output batch does not match the input count");
   const raw = outTensor.data as Float32Array;
   const vectors: Float32Array[] = [];
   let hiddenDim = 0;
@@ -307,6 +308,8 @@ async function runEmbed(
     throw new Error(`Unsupported ONNX output rank: [${dims.join(", ")}]`);
   }
 
+  if (vectors.some((v) => !v.every(Number.isFinite) || !v.some((n) => n !== 0)))
+    throw new Error("ONNX returned an invalid embedding");
   model.dimensions = hiddenDim;
   return { dimensions: hiddenDim, vectors };
 }

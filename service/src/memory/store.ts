@@ -17,6 +17,11 @@ import type {
   MemoryTrack,
 } from "../../../shared/memory";
 import { openPrivateDatabase, yaatLayout } from "../storage/layout";
+import {
+  normalizedMemoryText,
+  sameMemoryObservation,
+  type MemoryResolution,
+} from "./candidate-match";
 import { cardContentHash, cardIndexText, renderCardForPrompt } from "./render";
 
 const SCHEMA_VERSION = 1;
@@ -257,7 +262,10 @@ export class MemoryStore {
   private vectorCache: { modelId: string; generation: number; slab: VectorSlab } | null = null;
   private embeddingGeneration = 0;
 
-  constructor(readonly baseDir: string) {
+  constructor(
+    readonly baseDir: string,
+    private readonly onIndexChange?: (id: string) => void,
+  ) {
     const layout = yaatLayout(baseDir);
     this.dbPath = layout.memoryFile;
     this.db = openPrivateDatabase(layout.memoryFile, undefined, layout.root);
@@ -403,6 +411,7 @@ export class MemoryStore {
     this.db
       .prepare("INSERT INTO memories_fts(memory_id, search_text) VALUES(?, ?)")
       .run(id, searchText);
+    this.onIndexChange?.(id);
   }
 
   private selectCardSql(activeModelId: string | null): { sql: string; prefixArgs: string[] } {
@@ -544,7 +553,7 @@ export class MemoryStore {
     );
   }
 
-  /** Restore an archived or superseded card back to active status and clear superseded_by. */
+  /** Restore a card and preserve it from automatic consolidation, independently of Core. */
   restoreCard(id: string, activeModelId: string | null = null): MemoryCard | null {
     return this.patchCard(id, { status: "active", supersededBy: null }, activeModelId);
   }
@@ -654,53 +663,143 @@ export class MemoryStore {
     return id;
   }
 
-  // A direct tool save and extraction can arrive in either order. Reuse
-  // only plain cards with the same effective scope, never a scoped variant.
-  matchingCard(content: string, projectId?: string) {
-    const row = this.db
-      .prepare(
-        `SELECT id FROM memories
-      WHERE content=? AND scope_condition='' AND (project_scope IS NULL OR project_scope IS ?)
-      ORDER BY status='active' DESC, project_scope IS NULL DESC, updated_at DESC LIMIT 1`,
-      )
-      .get(content, projectId ?? null);
-    return row ? this.getCard(String(row.id)) : null;
+  exactMemoryMatch(
+    draft: MemoryCardCreate,
+    preserveInactive: boolean,
+    blocked = new Set<string>(),
+  ) {
+    const content = normalizedMemoryText(draft.content);
+    const scope = normalizedMemoryText(draft.scopeCondition ?? "");
+    // Avoid normalizing the entire library for verbatim saves. Use the same
+    // eligibility and observation checks for the normalized fallback.
+    for (const literal of [true, false]) {
+      const rows = this.db
+        .prepare(
+          `SELECT id, content FROM memories WHERE track=? AND
+        (project_scope IS NULL OR project_scope IS ?) AND (? OR status='active')
+        AND content ${literal ? "=" : "!="} ?
+        ORDER BY status='active' DESC, project_scope IS NOT NULL DESC, id`,
+        )
+        .iterate(draft.track, draft.projectScope ?? null, Number(preserveInactive), draft.content);
+      for (const row of rows) {
+        const id = String(row.id);
+        if (blocked.has(id) || (!literal && normalizedMemoryText(String(row.content)) !== content))
+          continue;
+        const existing = this.getCard(id)!;
+        // A legacy label alone does not make a plain save a new memory.
+        if (
+          (draft.scopeCondition === undefined ||
+            scope === normalizedMemoryText(existing.scopeCondition)) &&
+          sameMemoryObservation(draft, existing)
+        )
+          return existing;
+      }
+    }
+    return null;
   }
 
-  // Commit the decision (including abstention) and cursor together. Never
-  // overwrite an edited card or resurrect an archived one on a repeated save.
-  commitExtraction(
-    source: UserSubmission,
-    candidate: Pick<MemoryCardCreate, "track" | "content"> | null,
-  ): boolean {
+  // Each writer calls this again immediately before applying the decision, in
+  // its transaction if it owns one. Model-selected IDs are never write authority.
+  checkMemoryResolution(resolution: MemoryResolution): MemoryResolution {
+    const unchanged = (ref: { id: string; version: number }) => {
+      const card = this.getCard(ref.id);
+      return card?.version === ref.version ? card : null;
+    };
+    switch (resolution.kind) {
+      case "add":
+      case "addition": {
+        // Session blocks restrict recall, not library identity. Never create a
+        // second, unblocked copy of a blocked card through an explicit save.
+        const existing = this.exactMemoryMatch(resolution.card, resolution.preserveInactive);
+        if (existing) return { kind: "duplicate", existing };
+        if (resolution.related && !unchanged(resolution.related))
+          return { kind: "skip", stale: true };
+        return resolution;
+      }
+      case "duplicate":
+        return unchanged(resolution.existing) ? resolution : { kind: "skip", stale: true };
+      case "replace":
+      case "archive": {
+        const card = unchanged(resolution.existing);
+        return card?.status === "active" && !card.protected && !card.alwaysOnCore
+          ? resolution
+          : { kind: "skip" };
+      }
+      default:
+        return resolution;
+    }
+  }
+
+  // Commit the cursor and all accepted operations together; never resurrect
+  // an inactive card or hard-delete on authority of a background extraction.
+  commitExtraction(source: UserSubmission, resolutions: readonly MemoryResolution[]): boolean {
     const key = `extract:${source.workspaceId}`;
+    let changed = false;
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      let created = false;
       if (this.getWatermark(key) !== source.messageId) {
-        const scope = source.projectId ?? null;
-        if (candidate && !this.matchingCard(candidate.content, source.projectId)) {
-          const id = this.insertCard(
-            {
-              ...candidate,
-              protected: false,
-              projectScope: scope,
-              sourceSentAt: new Date(source.timestamp).toISOString(),
-              sourceTz: source.timeZone,
-            },
-            "extracted",
-          );
-          this.db
-            .prepare(
-              "INSERT INTO memory_lineage(memory_id, source_id, relation, created_at) VALUES(?, ?, 'derived_from', ?)",
+        const decisions = resolutions.map((resolution) => this.checkMemoryResolution(resolution));
+        const targetCounts = new Map<string, number>();
+        for (const decision of decisions)
+          if (decision.kind === "replace" || decision.kind === "archive")
+            targetCounts.set(
+              decision.existing.id,
+              (targetCounts.get(decision.existing.id) ?? 0) + 1,
+            );
+        const edge = this.db.prepare(
+          "INSERT OR IGNORE INTO memory_lineage(memory_id, source_id, relation, created_at) VALUES(?, ?, ?, ?)",
+        );
+        const sourceId = `${source.workspaceId}/${source.messageId}`;
+        const now = Date.now();
+        for (const planned of decisions) {
+          const decision = this.checkMemoryResolution(planned);
+          if (decision.kind === "skip" || decision.kind === "duplicate") continue;
+          if (decision.kind === "replace" || decision.kind === "archive") {
+            const previous = this.getCard(decision.existing.id)!;
+            if (
+              targetCounts.get(previous.id) !== 1 ||
+              previous.projectScope !== projectBinding(source.projectId)
             )
-            .run(id, `${source.workspaceId}/${source.messageId}`, Date.now());
-          created = true;
+              continue;
+            let replacement: string | null = null;
+            if (decision.kind === "replace") {
+              const draft = decision.card;
+              if (projectBinding(draft.projectScope) !== previous.projectScope) continue;
+              const same = this.exactMemoryMatch(draft, true);
+              if (
+                same &&
+                (same.status !== "active" ||
+                  same.id === previous.id ||
+                  same.projectScope !== previous.projectScope ||
+                  same.scopeCondition !== draft.scopeCondition ||
+                  targetCounts.has(same.id))
+              )
+                continue;
+              replacement = same?.id ?? this.insertCard(draft, "extracted");
+              edge.run(replacement, previous.id, "supersedes", now);
+              edge.run(replacement, sourceId, "derived_from", now);
+            } else {
+              edge.run(previous.id, sourceId, "archived_by", now);
+            }
+            this.db
+              .prepare(
+                `UPDATE memories SET status=?, superseded_by=?, version=version+1, updated_at=? WHERE id=?`,
+              )
+              .run(replacement ? "superseded" : "archived", replacement, now, previous.id);
+            changed = true;
+          } else {
+            if (projectBinding(decision.card.projectScope) !== projectBinding(source.projectId))
+              continue;
+            const id = this.insertCard(decision.card, "extracted");
+            edge.run(id, sourceId, "derived_from", now);
+            changed = true;
+          }
         }
         this.setWatermark(key, source.messageId);
       }
       this.db.exec("COMMIT");
-      return created;
+      if (changed) this.embeddingGeneration++;
+      return changed;
     } catch (error) {
       this.db.exec("ROLLBACK");
       throw error;
@@ -764,7 +863,9 @@ export class MemoryStore {
       const nextProtected =
         patch.protected !== undefined
           ? patch.protected
-          : substantiveEdit || nextProject !== existing.projectScope
+          : substantiveEdit ||
+              nextProject !== existing.projectScope ||
+              (existing.status !== "active" && nextStatus === "active")
             ? true
             : existing.protected;
       const nextVersion = existing.version + 1;

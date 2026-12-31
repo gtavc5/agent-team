@@ -24,11 +24,10 @@ import { testDirectory } from "./helpers/temp-directory";
 
 /**
  * Build a minimal, valid ONNX protobuf model (ir_version=8, opset=13):
- * Takes float32 input_ids [batch, seq] -> Cast/Identity -> ReduceMean or direct Identity
- * Actually simplest deterministic 2D output: input `input_ids` [batch, 4] (float32) -> `Identity` -> `sentence_embedding` [batch, 4] (float32).
+ * ReduceMean over the sequence axis: float32 input_ids [batch, seq] -> sentence_embedding [batch, 1].
  * Uses raw protobuf wire encoding (zero external protobuf dependency).
  */
-function buildMinimalIdentityOnnx(): Buffer {
+function buildMinimalMeanOnnx(): Buffer {
   const varint = (n: number): Buffer => {
     const out: number[] = [];
     let v = n >>> 0;
@@ -60,8 +59,8 @@ function buildMinimalIdentityOnnx(): Buffer {
   const makeValueInfo = (name: string, shape: Buffer) =>
     Buffer.concat([fieldBytes(1, name), fieldBytes(2, makeTypeProto(shape))]);
 
-  // AttributeProto: name="axes" (1), ints=[1] (7), type=INTS=7 (20)
-  const attrAxes = Buffer.concat([fieldBytes(1, "axes"), fieldVarint(7, 1), fieldVarint(20, 7)]);
+  // AttributeProto: name="axes" (1), ints=[1] (8), type=INTS=7 (20)
+  const attrAxes = Buffer.concat([fieldBytes(1, "axes"), fieldVarint(8, 1), fieldVarint(20, 7)]);
   // AttributeProto: name="keepdims" (1), i=1 (3), type=INT=2 (20)
   const attrKeepdims = Buffer.concat([
     fieldBytes(1, "keepdims"),
@@ -256,13 +255,33 @@ describe("state/memory.db, retrieval, Channel A import & dual-mode Embedder", ()
     svc.capture({ ...source, messageId: "3", text: "Remember that I prefer plain text." });
     await vi.waitFor(() => expect(svc.store.getWatermark("extract:a")).toBe("3"));
     expect(requests).toHaveLength(1);
-    expect(JSON.parse(requests[0])).toMatchObject({
+    const request = JSON.parse(requests[0]) as {
+      model: string;
+      messages: { role: string; content: string }[];
+    };
+    expect(request).toMatchObject({
       model: "offline-test",
-      messages: [{ role: "system" }, { role: "user", content: "I prefer concise replies." }],
+      messages: [{ role: "system" }, { role: "user" }],
     });
+    expect(request.messages[1].content).toContain("I prefer concise replies.");
     expect(svc.listCards().cards).toMatchObject([
       { content: "I prefer plain text.", projectScope: "p" },
     ]);
+    svc.capture({
+      ...source,
+      messageId: "infra",
+      text: "Remember that the production server runs Debian.",
+    });
+    await vi.waitFor(() => expect(svc.store.getWatermark("extract:a")).toBe("infra"));
+    expect(requests).toHaveLength(1);
+    expect(svc.listCards().cards).toContainEqual(
+      expect.objectContaining({
+        content: "the production server runs Debian.",
+        track: "fact",
+        category: "environment_infra",
+        projectScope: "p",
+      }),
+    );
     await svc.updateSettings({
       shared: { baseUrl: `http://127.0.0.1:${port}/v1` },
       extract: { connection: "shared", mode: "openai-compatible", model: "selected" },
@@ -272,7 +291,7 @@ describe("state/memory.db, retrieval, Channel A import & dual-mode Embedder", ()
     expect(JSON.parse(requests[1])).toMatchObject({ model: "selected" });
     await vi.waitFor(() => expect(svc.getSettings().settings.extract.lastError).toContain("503"));
     expect(svc.getSettings().settings.extract.lastErrorAt).toBeTypeOf("number");
-    expect(svc.store.getWatermark("extract:a")).toBe("3");
+    expect(svc.store.getWatermark("extract:a")).toBe("infra");
   });
 
   it("creates private 0600 memory.db with minimal 6-object schema and repairs permissions", () => {
@@ -716,7 +735,7 @@ describe("state/memory.db, retrieval, Channel A import & dual-mode Embedder", ()
       embedderMode: "openai-compatible",
       openaiCompatible: { baseUrl: `http://127.0.0.1:${port}/v1`, model: "test" },
     });
-    const topic = svc.createCard({ track: "fact", content: "topic" });
+    const topic = svc.createCard({ track: "fact", content: "topic", protected: false });
     const other = svc.createCard({ track: "fact", content: "other" });
     svc.store.upsertEmbeddingsBatch(
       [topic, other].map((card) => ({
@@ -734,7 +753,12 @@ describe("state/memory.db, retrieval, Channel A import & dual-mode Embedder", ()
     };
     svc.patchCard(topic.id, { status: "archived" });
     expect(await search()).toEqual([other.id]);
-    expect(svc.patchCard(topic.id, { status: "active" })?.hasActiveEmbedding).toBe(true);
+    expect(svc.restoreCard(topic.id)).toMatchObject({
+      hasActiveEmbedding: true,
+      protected: true,
+      alwaysOnCore: false,
+      supersededBy: null,
+    });
     expect((await search())[0]).toBe(topic.id);
     svc.patchCard(topic.id, { status: "archived" });
     expect(await search()).toEqual([other.id]);
@@ -1026,10 +1050,7 @@ describe("state/memory.db, retrieval, Channel A import & dual-mode Embedder", ()
     // 1. Place minimal valid ONNX model in local cache and verify real onnxruntime-node execution
     const modelDir = svc.embedder.localModelDir();
     fs.mkdirSync(path.join(modelDir, "onnx"), { recursive: true });
-    fs.writeFileSync(
-      path.join(modelDir, "onnx", "model_quantized.onnx"),
-      buildMinimalIdentityOnnx(),
-    );
+    fs.writeFileSync(path.join(modelDir, "onnx", "model_quantized.onnx"), buildMinimalMeanOnnx());
 
     const status = await svc.embedder.checkStatus();
     expect(status.runtimeAvailable).toBe(true);
@@ -1232,7 +1253,7 @@ it("recognizes unchanged native exports without granting write authority to ID-o
       timestamp: Date.now(),
       timeZone: "UTC",
     },
-    { track: "fact", content: "collected" },
+    [{ kind: "add", card: { track: "fact", content: "collected" }, preserveInactive: true }],
   );
   for (const id of ["a", "b"])
     svc.createCard({

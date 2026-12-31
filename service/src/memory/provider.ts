@@ -28,6 +28,7 @@ export async function postMemoryBatch(
   key: string | null,
   payload: object,
   signal: AbortSignal,
+  retries = 2,
 ): Promise<Response> {
   const body = JSON.stringify(payload);
   for (let attempt = 0; ; attempt++) {
@@ -43,7 +44,7 @@ export async function postMemoryBatch(
     });
     if (response.ok) return response;
     void response.body?.cancel().catch(() => undefined);
-    if (attempt >= 2 || (response.status !== 429 && response.status < 500)) return response;
+    if (attempt >= retries || (response.status !== 429 && response.status < 500)) return response;
     const header = response.headers.get("retry-after")?.trim();
     let delay = 250 * 2 ** attempt;
     if (header) {
@@ -71,14 +72,17 @@ export async function requestMemoryDraft(
   key: string | null,
   messages: { role: string; content: string }[],
   signal: AbortSignal,
+  { interactive = false } = {},
 ): Promise<unknown> {
-  const deadline = AbortSignal.any([signal, AbortSignal.timeout(60_000)]);
+  // Delivery-time extraction and tool saves are not batch jobs. Never retry them behind the user's back.
+  const deadline = AbortSignal.any([signal, AbortSignal.timeout(interactive ? 15_000 : 60_000)]);
   try {
     const response = await postMemoryBatch(
       `${target.baseUrl}/chat/completions`,
       key,
       { model: target.model, messages },
       deadline,
+      interactive ? 0 : 2,
     );
     // Quarantine invalid individual drafts, not provider outages: switching to
     // the next chunk would bypass Retry-After and restart the retry budget.

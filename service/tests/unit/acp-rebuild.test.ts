@@ -209,7 +209,12 @@ it("keeps ACP warm across private recall, MCP search, replacement and revocation
   ]);
   await send("query");
   expect(JSON.stringify(tape.results)).toContain("审稿核对原文");
-  expect(memory.store.matchingCard("Keep captions short")?.status).toBe("active");
+  expect(memory.listCards({ q: "Keep captions short" })).toMatchObject({
+    total: 1,
+    cards: [
+      { track: "behavior", content: "Keep captions short", status: "active", projectScope: null },
+    ],
+  });
   expect(memory.getCardDetail("review")?.status).toBe("archived");
   memory.patchCard("color", { content: "Green" });
   await send("update");

@@ -322,8 +322,8 @@ function runLexicalSearch(
 ) {
   const out = new Map<string, { score: number; matchedTerms: string[] }>();
 
-  const where = ["m.status = ?"];
-  const args: (string | null)[] = [scope.archived ? "archived" : "active"];
+  const where = [scope.archived ? "m.status IN ('archived','superseded')" : "m.status='active'"];
+  const args: (string | null)[] = [];
   if (filter.trackFilter !== "all") {
     where.push("m.track = ?");
     args.push(filter.trackFilter);
@@ -498,8 +498,10 @@ export async function searchMemories(
   }
 
   const totalActiveRow = store.db
-    .prepare("SELECT COUNT(*) AS cnt FROM memories WHERE status = ?")
-    .get(scope.archived ? "archived" : "active");
+    .prepare(
+      `SELECT COUNT(*) AS cnt FROM memories WHERE ${scope.archived ? "status IN ('archived','superseded')" : "status='active'"}`,
+    )
+    .get();
   const totalActiveCandidates = Number(totalActiveRow?.cnt ?? 0);
 
   const activeModelId = embedder?.getActiveModelId() ?? null;
@@ -757,7 +759,7 @@ export async function searchMemories(
   for (const id of interleavedOrder) {
     const card = cardsMap ? cardsMap.get(id) : store.getCard(id);
     const cand = mergedMap.get(id);
-    if (!card || !cand || card.status !== (scope.archived ? "archived" : "active")) continue;
+    if (!card || !cand || (card.status !== "active") !== !!scope.archived) continue;
     cand.recencyBoost = computeFactRecencyBoost(
       card,
       settings.factRecencyMaxBoost,

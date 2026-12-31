@@ -303,11 +303,9 @@ export class Workspace {
               const recipient = this.findMessage(source.messageId)?.to;
               const entry = recipient && this.agents.get(recipient);
               if (this.projectLink?.isolated || this.aside) return;
-              if (entry) {
-                const turns = this.memorySubmissions.get(entry) ?? [];
-                this.memorySubmissions.set(entry, [...turns.slice(-2), source]);
-              }
-              cb.onUserSubmission?.(source);
+              const turns = entry ? this.memorySubmissions.get(entry) : undefined;
+              if (entry) this.memorySubmissions.set(entry, [...(turns?.slice(-2) ?? []), source]);
+              cb.onUserSubmission?.(source, turns);
             },
           }
         : cb,

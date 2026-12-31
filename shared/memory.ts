@@ -530,9 +530,24 @@ export interface SleepBehaviorMerge {
   lineageSources: string[];
   avgCosine: number;
   reviewGatePassed: boolean;
+  durability?: string;
+  asOfRange?: string | null;
+  renderedPromptChars?: number;
 }
 
-export type SleepConflictKind = "fact_supersede" | "behavior_merge";
+export interface SleepBehaviorRedundancy {
+  archivedId: string;
+  survivingId: string;
+  archivedTitle: string;
+  survivingTitle: string;
+}
+
+export interface SleepBehaviorDiagnostic {
+  sourceCardIds: string[];
+  reason: "uncertain" | "invalid_draft" | "recall_budget";
+}
+
+export type SleepConflictKind = "fact_supersede" | "behavior_merge" | "behavior_redundancy";
 export type SleepConflictResolution = "pending" | "accepted" | "rejected" | "kept_both";
 export type SleepConflictAction = "accept" | "reject" | "keep_both";
 
@@ -594,6 +609,8 @@ export interface SleepRunSummary {
   conflictsQueued: number;
   factDiffs: SleepFactDiff[];
   behaviorMerges: SleepBehaviorMerge[];
+  behaviorRedundancies?: SleepBehaviorRedundancy[];
+  behaviorDiagnostics?: SleepBehaviorDiagnostic[];
   conflictProposals: SleepConflictProposal[];
   error: string | null;
 }

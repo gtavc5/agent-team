@@ -264,7 +264,19 @@ it("rolls back the entire commit if a source becomes protected during synthesis"
 
 it("previews locally, reviews paid drafts once, and never applies malformed, rejected or failed remote synthesis", async () => {
   const { baseDir, manager, rule, lineage, events, store } = setup();
-  const cards = [rule("a"), rule("b")];
+  const cards = ["a", "b"].map((id) =>
+    store.createCard({
+      id,
+      track: "behavior",
+      category: "lesson_antipattern",
+      durability: "permanent",
+      content: "Never deploy without approval. Review logs before deployment.",
+      scopeCondition: "Production",
+      asOf: "2026-01-01",
+      sourceTz: "Asia/Tokyo",
+      protected: false,
+    }),
+  );
   lineage("a", "private-receipt");
   const requests: { url?: string; method?: string; key?: string; body: string }[] = [];
   const draft = {
@@ -273,6 +285,11 @@ it("previews locally, reviews paid drafts once, and never applies malformed, rej
       "Trigger: Production\nBad B: Never deploy without approval.\nGood A: Review logs before deployment.\nWhy: Prevent outages\nBoundary: Production",
     scopeCondition: "Production",
   };
+  const decide = (content = draft.content) => ({
+    keep: [],
+    redundancies: [],
+    syntheses: [{ sources: ["1", "2"], title: draft.title, content }],
+  });
   const server = createServer((req, res) => {
     let body = "";
     req.setEncoding("utf8");
@@ -286,18 +303,22 @@ it("previews locally, reviews paid drafts once, and never applies malformed, rej
         res.end();
         return;
       }
-      if (requests.length === 5 || requests.length === 7) res.statusCode = 401;
+      if (requests.length === 5 || requests.length === 9) res.statusCode = 401;
       res.end(
         JSON.stringify({
           choices: [
             {
               message: {
                 content:
-                  requests.length === 3
+                  requests.length === 3 || requests.length === 7
                     ? "bad private JSON"
                     : requests.length === 4
-                      ? JSON.stringify({ ...draft, content: "invented" })
-                      : "```json\n" + JSON.stringify(draft) + "\n```",
+                      ? JSON.stringify(
+                          decide(
+                            "Trigger: Always\nBad B: Bad\nGood A: Unrelated rule\nWhy: Reason\nBoundary: Production",
+                          ),
+                        )
+                      : "```json\n" + JSON.stringify(decide()) + "\n```",
               },
             },
           ],
@@ -354,6 +375,23 @@ it("previews locally, reviews paid drafts once, and never applies malformed, rej
     key: "Bearer loopback",
   });
   expect(requests[0].body).not.toContain("private-receipt");
+  const request = JSON.parse(requests[0].body) as { messages: { content: string }[] };
+  expect(JSON.parse(request.messages[1].content)).toMatchObject([
+    {
+      alias: "1",
+      category: "lesson_antipattern",
+      durability: "permanent",
+      asOf: "2026-01-01",
+      sourceTz: "Asia/Tokyo",
+    },
+    {
+      alias: "2",
+      category: "lesson_antipattern",
+      durability: "permanent",
+      asOf: "2026-01-01",
+      sourceTz: "Asia/Tokyo",
+    },
+  ]);
   expect(requests[0].body).not.toContain("temperature");
   expect(JSON.stringify(manager.getStatus())).not.toContain("loopback");
   expect(validateBehaviorSynthesis({ ...merge, lineageSources: ["a"] }, cards)).toBe(false);
@@ -363,18 +401,24 @@ it("previews locally, reviews paid drafts once, and never applies malformed, rej
       cards,
     ),
   ).toBe(false);
-  for (const error of [/JSON/, /review/, /401/]) {
+  for (let i = 0; i < 2; i++) {
     const job = manager.startRun();
     await manager.waitForActiveRun();
-    expect(store.getJob(job.id)).toMatchObject({
-      status: "failed",
-      failed: 1,
-      total: 1,
-      processed: 0,
-    });
-    expect(store.getJob(job.id)?.error).toMatch(error);
+    expect(store.getJob(job.id)).toMatchObject({ status: "completed", total: 1, processed: 1 });
+    expect(
+      manager.getStatus().history.find((s) => s.jobId === job.id)?.behaviorDiagnostics,
+    ).toEqual([{ sourceCardIds: ["a", "b"], reason: "invalid_draft" }]);
     expect(store.listAllCards({ status: "active" })).toHaveLength(2);
   }
+  const fatal = manager.startRun();
+  await manager.waitForActiveRun();
+  expect(store.getJob(fatal.id)).toMatchObject({
+    status: "failed",
+    failed: 1,
+    total: 1,
+    processed: 0,
+  });
+  expect(store.getJob(fatal.id)?.error).toMatch(/401/);
   expect(requests).toHaveLength(5);
   expect(JSON.stringify(events)).not.toContain("private");
   manager.startRun({ planId: summary.planId });
@@ -383,7 +427,7 @@ it("previews locally, reviews paid drafts once, and never applies malformed, rej
   expect(store.getCard(merge.synthesizedId)).toMatchObject(draft);
   expect(() => manager.startRun({ planId: summary.planId })).toThrow(/expired/);
 
-  // A failed second draft must not make the first look applied, or hide completed work.
+  // An invalid second draft leaves the earlier draft reviewable without writing cards.
   for (const scope of ["one", "two"]) {
     rule(`${scope}-1`, false, scope);
     rule(`${scope}-2`, false, scope);
@@ -392,15 +436,19 @@ it("previews locally, reviews paid drafts once, and never applies malformed, rej
   await manager.waitForActiveRun();
   const history = manager.getStatus().history.find((s) => s.jobId === partial.id);
   expect(history).toMatchObject({
-    status: "failed",
+    status: "completed",
     scannedBehaviors: 5,
     clustersFound: 2,
-    processedClusters: 1,
-    behaviorCardsArchived: 0,
-    behaviorCardsCreated: 0,
-    conflictProposals: [],
+    planId: partial.id,
+    behaviorCardsArchived: 2,
+    behaviorCardsCreated: 1,
+    behaviorDiagnostics: [{ sourceCardIds: ["two-1", "two-2"], reason: "invalid_draft" }],
   });
-  expect(history?.planId).toBeUndefined();
+  expect(store.listAllCards({ status: "active" })).toHaveLength(5);
+  const stopped = manager.startRun();
+  await manager.waitForActiveRun();
+  expect(store.getJob(stopped.id)).toMatchObject({ status: "failed", total: 2, processed: 1 });
+  expect(manager.getStatus().history.find((s) => s.jobId === stopped.id)?.planId).toBeUndefined();
   expect(store.listAllCards({ status: "active" })).toHaveLength(5);
 });
 
@@ -1128,4 +1176,250 @@ it("resolves Markdown as_of/date in asOfRange (and unambiguous ranges) without r
         d.supersededId === r2.id,
     ),
   ).toBe(false);
+});
+
+it("applies two subset syntheses and strict redundancy from a single review, and undoes every change", async () => {
+  const makeDraft = (sources: string[], subject: string, rules: string, scope: string) => ({
+    sources,
+    title: subject,
+    content: `Trigger: ${subject}\nBad B: Skip checks.\nGood A: ${rules}\nWhy: Catch issues early.\nBoundary: ${scope}`,
+  });
+  let calls = 0;
+  const { store, manager, lineage } = setup({
+    synthesize() {
+      calls++;
+      return {
+        keep: ["5", "7"],
+        redundancies: [{ source: "6", target: "5" }],
+        syntheses: [
+          makeDraft(["1", "2"], "Deployment", "Check approval. Review logs.", "Production"),
+          makeDraft(["3", "4"], "Review", "Read the patch. Check tests.", "Code review"),
+        ],
+      };
+    },
+  });
+  for (const [id, content, scopeCondition] of [
+    ["a", "Check approval.", "Production"],
+    ["b", "Review logs.", "Production"],
+    ["c", "Read the patch.", "Code review"],
+    ["d", "Check tests.", "Code review"],
+    ["e", "Use short examples.", "Documentation"],
+    ["f", "Use short examples.", "Documentation"],
+    ["g", "Don't give estimates without evidence.", "Planning"],
+  ])
+    store.createCard({ id, track: "behavior", content, scopeCondition, protected: id === "f" });
+  lineage("f", "receipt-f");
+  const before = store.listAllCards();
+  const review = manager.startRun({ cosineThreshold: 0, reviewOnly: true });
+  await manager.waitForActiveRun();
+  const reviewed = manager.getStatus().history.find(({ jobId }) => jobId === review.id)!;
+  expect(reviewed.behaviorMerges.map((m) => m.sourceCardIds)).toEqual([
+    ["a", "b"],
+    ["c", "d"],
+  ]);
+  expect(reviewed.conflictProposals).toMatchObject([
+    { kind: "behavior_redundancy", proposedCardId: "e", protectedCardId: "f" },
+  ]);
+  expect(store.listAllCards()).toEqual(before);
+  const applied = manager.startRun({ planId: reviewed.planId });
+  await manager.waitForActiveRun();
+  expect(calls).toBe(1);
+  expect(store.getCard("g")).toEqual(before.find((c) => c.id === "g"));
+  expect(store.getCard("f")?.status).toBe("active");
+  for (const merge of reviewed.behaviorMerges) {
+    expect(store.getCard(merge.synthesizedId)).toMatchObject({
+      status: "active",
+      scopeCondition: merge.scopeCondition,
+    });
+    expect(store.getCardDetail(merge.synthesizedId)?.lineage.map((e) => e.sourceId)).toEqual(
+      merge.sourceCardIds,
+    );
+  }
+  const proposal = manager.getStatus().pendingConflicts[0];
+  manager.resolveConflict(proposal.id, "accept");
+  expect(store.getCard("f")).toMatchObject({ status: "archived", supersededBy: "e" });
+  expect(store.getCardDetail("e")?.lineage.map((e) => e.sourceId)).toEqual(["f", "receipt-f"]);
+  manager.undoConflictResolution(proposal.id);
+  expect(store.getCardDetail("e")?.lineage).toEqual([]);
+  manager.resolveConflict(proposal.id, "accept");
+  manager.undoRun(applied.id);
+  expect(store.listAllCards()).toEqual(before);
+});
+
+it("keeps the whole cluster on unsure, incomplete, overlapping, or unsafe alias dispositions", async () => {
+  const { store, manager } = setup({
+    synthesize(sources) {
+      const { projectScope } = sources[0].card;
+      const decisions = {
+        keep: { keep: ["1", "2", "3"], redundancies: [], syntheses: [] },
+        incomplete: { keep: ["1"], redundancies: [{ source: "2", target: "1" }], syntheses: [] },
+        dangling: {
+          keep: ["1"],
+          redundancies: [
+            { source: "2", target: "3" },
+            { source: "3", target: "1" },
+          ],
+          syntheses: [],
+        },
+        overlapping: {
+          keep: ["1", "3"],
+          redundancies: [
+            { source: "2", target: "1" },
+            { source: "2", target: "3" },
+          ],
+          syntheses: [],
+        },
+        boundary: {
+          keep: ["1"],
+          redundancies: [
+            { source: "2", target: "1" },
+            { source: "3", target: "1" },
+          ],
+          syntheses: [],
+        },
+        valid: { keep: ["1", "3"], redundancies: [{ source: "2", target: "1" }], syntheses: [] },
+      };
+      return decisions[projectScope as keyof typeof decisions];
+    },
+  });
+  for (const scope of ["keep", "incomplete", "dangling", "overlapping", "boundary", "valid"]) {
+    for (const [n, condition] of ["production", "production", "sandbox"].entries()) {
+      store.createCard({
+        id: `${scope}-${n}`,
+        track: "behavior",
+        content: "Never skip verification.",
+        scopeCondition: condition,
+        projectScope: scope,
+        protected: false,
+      });
+    }
+  }
+  const before = store.listAllCards();
+  const job = manager.startRun({ cosineThreshold: 0 });
+  await manager.waitForActiveRun();
+  const summary = manager.getStatus().history.find(({ jobId }) => jobId === job.id)!;
+  expect(
+    summary.behaviorDiagnostics
+      ?.map(({ sourceCardIds: [first], reason }) => [first, reason])
+      .sort(),
+  ).toEqual([
+    ["boundary-0", "invalid_draft"],
+    ["dangling-0", "invalid_draft"],
+    ["incomplete-0", "invalid_draft"],
+    ["keep-0", "uncertain"],
+    ["overlapping-0", "invalid_draft"],
+  ]);
+  expect(summary.behaviorRedundancies).toEqual([
+    { archivedId: "valid-1", survivingId: "valid-0", archivedTitle: "", survivingTitle: "" },
+  ]);
+  expect(store.listAllCards({ status: "archived" }).map((c) => c.id)).toEqual(["valid-1"]);
+  manager.undoRun(job.id);
+  expect(store.listAllCards()).toEqual(before);
+});
+
+it("does not use import order or unconfirmed plans to replace Facts, but joins equivalent topic scopes", async () => {
+  const { store, manager } = setup();
+  for (const [id, content, scopeCondition, asOf] of [
+    ["prior", "Host OS: macOS", "About operating system on the host", "2025-01-01"],
+    ["current", "Host OS: switched from macOS to Linux", "Host OS", "2026-01-01"],
+    ["plan", "Host OS: plans to switch from Linux to Windows", "Host OS", "2026-03-01"],
+    ["undated", "Host OS: switched from Linux to FreeBSD", "Host OS", null],
+    ["staging", "Host OS: macOS", "Staging only", "2025-01-01"],
+    ["scope-prefix", "Host OS: (staging) switched from Linux to FreeBSD", "Host OS", "2026-03-01"],
+    ["editor", "Primary editor: Emacs", "", "2025-01-01"],
+    ["editor-addition", "Primary editor: also switched to Vim", "", "2026-01-01"],
+    ["same-day", "Host OS: Fedora", "Host OS", "2026-01-01"],
+    ["unfinished", "Host OS: migrating from Linux to FreeBSD", "Host OS", "2026-04-01"],
+    ["primary-work", "Primary editor: Vim for work", "", "2025-01-01"],
+    ["primary-home", "Primary editor: Emacs for home", "", "2026-01-01"],
+    ["day-browser", "Primary browser: Firefox", "", "2026-01-01"],
+    ["tick-browser", "Primary browser: Chrome", "", "2026-01-01T18:00:00Z"],
+  ])
+    store.createCard({
+      id: id!,
+      track: "fact",
+      content: content!,
+      scopeCondition: scopeCondition!,
+      asOf,
+      protected: false,
+    });
+  expect((await manager.dryRun({ tracks: "fact" })).factDiffs).toMatchObject([
+    { supersededId: "prior", winnerId: "current", winnerAsOf: "2026-01-01" },
+  ]);
+});
+
+it("uses related subjects to discover explicit transfers across topic labels, never to replace a multi-fact observation", async () => {
+  const { store, manager } = setup();
+  for (const [id, content, scopeCondition, asOf] of [
+    ["prior", "Notes app: Notion", "Notes app", "2025-02-01"],
+    ["current", "Knowledge base: moved from Notion to Alaya", "Knowledge base", "2026-02-01"],
+    ["separate", "Notes app: Notion", "For company projects", "2025-02-01"],
+    ["hardware", "Primary laptop: Linux. Backups run nightly.", "", "2025-02-01"],
+    ["other", "Primary laptop: macOS", "", "2026-02-01"],
+  ])
+    store.createCard({
+      id,
+      title: "Note storage",
+      track: "fact",
+      content,
+      scopeCondition,
+      asOf,
+      protected: false,
+    });
+  const ids = ["prior", "current", "separate", "hardware", "other"];
+  const slab: VectorSlab = {
+    modelId: "test",
+    dimensions: 1,
+    ids,
+    vectors: new Float32Array(ids.length).fill(1),
+    indexById: new Map(ids.map((id, i) => [id, i])),
+  };
+  expect(
+    (await manager.dryRun({ tracks: "fact" }, { externalVectors: slab })).factDiffs,
+  ).toMatchObject([{ supersededId: "prior", winnerId: "current" }]);
+});
+
+it("passes dated Behavior metadata and does not merge between durability or temporary observation windows", async () => {
+  const seen: string[][] = [];
+  const { store, manager } = setup({
+    synthesize(sources) {
+      seen.push(
+        sources.map(({ card }) => `${card.id}:${card.category}:${card.durability}:${card.asOf}`),
+      );
+      return new OfflineSleepSynthesizer().synthesize(sources);
+    },
+  });
+  for (const [id, durability, asOf] of [
+    ["a", "permanent", null],
+    ["b", "permanent", null],
+    ["c", "temporary", "2026-01-01"],
+    ["d", "temporary", "2026-01-01"],
+    ["e", "temporary", "2026-02-01"],
+    ["f", "temporary", null],
+    ["g", "temporary", null],
+  ])
+    store.createCard({
+      id: id!,
+      track: "behavior",
+      content: "Record the rollout evidence.",
+      category: "lesson_antipattern",
+      durability: durability!,
+      asOf,
+      protected: false,
+    });
+  const job = manager.startRun({ cosineThreshold: 0 });
+  await manager.waitForActiveRun();
+  expect(seen).toEqual([
+    ["a:lesson_antipattern:permanent:null", "b:lesson_antipattern:permanent:null"],
+    ["c:lesson_antipattern:temporary:2026-01-01", "d:lesson_antipattern:temporary:2026-01-01"],
+  ]);
+  expect(
+    manager.getStatus().history.find(({ jobId }) => jobId === job.id)?.behaviorMerges,
+  ).toMatchObject([
+    { sourceCardIds: ["a", "b"], durability: "permanent", asOfRange: null },
+    { sourceCardIds: ["c", "d"], durability: "temporary", asOfRange: "2026-01-01" },
+  ]);
+  expect(store.listAllCards({ status: "active" }).map((c) => c.id)).toEqual(
+    expect.arrayContaining(["e", "f", "g"]),
+  );
 });

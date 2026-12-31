@@ -445,7 +445,7 @@ export interface UserSubmission {
 }
 
 export interface DispatchCallbacks {
-  onUserSubmission?: (submission: UserSubmission) => void;
+  onUserSubmission?: (submission: UserSubmission, prior?: readonly UserSubmission[]) => void;
   geminiPools?: Pick<
     GeminiPoolRouter,
     "select" | "exhausted" | "unavailable" | "activated" | "catalogKnown"

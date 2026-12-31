@@ -24,7 +24,7 @@ import { testDirectory } from "./helpers/temp-directory";
 // Serialized model from memory-store.test.ts: opset 13 ReduceMean over the sequence
 // axis, float32 input_ids[batch, seq] -> sentence_embedding[batch, 1].
 const reduceMeanModel = Buffer.from(
-  "CAg6qgEKSQoJaW5wdXRfaWRzEhJzZW50ZW5jZV9lbWJlZGRpbmciClJlZHVjZU1lYW4qCwoEYXhlczgBoAEHKg8KCGtlZXBkaW1zGAGgAQISDW1pbmltYWxfZW1iZWRaIwoJaW5wdXRfaWRzEhYKFAgBEhAKBxIFYmF0Y2gKBRIDc2VxYikKEnNlbnRlbmNlX2VtYmVkZGluZxITChEIARINCgcSBWJhdGNoCgIIAUIECgAQDQ==",
+  "CAg6qgEKSQoJaW5wdXRfaWRzEhJzZW50ZW5jZV9lbWJlZGRpbmciClJlZHVjZU1lYW4qCwoEYXhlc0ABoAEHKg8KCGtlZXBkaW1zGAGgAQISDW1pbmltYWxfZW1iZWRaIwoJaW5wdXRfaWRzEhYKFAgBEhAKBxIFYmF0Y2gKBRIDc2VxYikKEnNlbnRlbmNlX2VtYmVkZGluZxITChEIARINCgcSBWJhdGNoCgIIAUIECgAQDQ==",
   "base64",
 );
 
@@ -121,6 +121,78 @@ it("switches a cold ONNX rebuild to FTS without aborting the Node process", () =
   });
   expect(child.stdout).toContain("cold switches closed cleanly");
 }, 30_000);
+
+it("rejects a local model that reduces the batch axis instead of persisting misaligned vectors", async () => {
+  const svc = new MemoryService(testDirectory("memory-batch-shape-"));
+  onTestFinished(() => svc.close());
+  const dir = svc.embedder.localModelDir();
+  fs.mkdirSync(dir, { recursive: true });
+  const reduceBatch = Buffer.from(reduceMeanModel);
+  // No recognized axes: ReduceMean collapses both the batch and sequence.
+  reduceBatch[reduceBatch.indexOf("axes") + 4] = 7 << 3;
+  fs.writeFileSync(path.join(dir, "model.onnx"), reduceBatch);
+  svc.createCard({ track: "fact", content: "Madrid" });
+  svc.createCard({ track: "fact", content: "Oslo" });
+  await svc.waitForActiveEmbedJob();
+  expect(svc.listJobs()).toMatchObject([{ status: "failed", failed: 2 }]);
+  expect(svc.listJobs()[0].error).toContain("batch");
+  expect(svc.getStats().embeddedForActiveModel).toBe(0);
+});
+
+it("coalesces local writes and indexes active edits, explicit saves, both extraction paths and Sleep without a manual backfill", async () => {
+  const state = {};
+  const svc = new MemoryService(testDirectory("memory-local-auto-"), { sessionState: () => state });
+  onTestFinished(() => svc.close());
+  const dir = svc.embedder.localModelDir();
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, "model.onnx"), reduceMeanModel);
+  expect((await svc.embedder.checkStatus()).ready).toBe(true);
+  const edited = svc.createCard({ track: "fact", content: "First draft" });
+  svc.patchCard(edited.id, { content: "Final draft" });
+  const removed = svc.createCard({ track: "fact", content: "Retired" });
+  svc.deleteCard(removed.id);
+  // Observe the real scheduled job, not just an explicit queue drain.
+  await vi.waitFor(() => expect(svc.getCardDetail(edited.id)?.hasActiveEmbedding).toBe(true));
+  expect(svc.listJobs()).toMatchObject([
+    { kind: "embed_backfill", processed: 1, status: "completed" },
+  ]);
+  expect(svc.getCardDetail(removed.id)?.hasActiveEmbedding).toBe(false);
+  svc.restoreCard(removed.id);
+  const tool = svc.recall
+    .tools("chat", "a", undefined, () => true)
+    .tools.find((t) => t.name === "memory_save")!;
+  await tool.handler({ track: "behavior", content: "Verify review citations first." });
+  svc.capture({
+    workspaceId: "chat",
+    messageId: "1",
+    text: "Remember that I prefer short reviews.",
+    timestamp: Date.now(),
+    timeZone: "UTC",
+  });
+  await vi.waitFor(() => expect(svc.store.getWatermark("extract:chat")).toBe("1"));
+  const job = svc.channelB.startRun({ sourceType: "markdown", content: "My name is Avery." });
+  expect(await svc.channelB.waitForJob(job.id)).toMatchObject({
+    status: "completed",
+    detail: { cardsCreated: 1 },
+  });
+  await svc.waitForActiveEmbedJob();
+  expect(svc.getStats()).toMatchObject({ activeCards: 5, embeddedForActiveModel: 5 });
+  svc.sleep.startRun({ tracks: "behavior" });
+  await svc.sleep.waitForActiveRun();
+  await svc.waitForActiveEmbedJob();
+  expect(svc.listCards({ track: "behavior", status: "active" }).cards).toMatchObject([
+    { origin: "synthesized", hasActiveEmbedding: true },
+  ]);
+  await svc.updateSettings({
+    embedderMode: "openai-compatible",
+    openaiCompatible: { baseUrl: "http://127.0.0.1:1/v1", model: "paid" },
+  });
+  const before = svc.listJobs().length;
+  svc.patchCard(edited.id, { content: "Local only" });
+  await svc.waitForActiveEmbedJob();
+  expect(svc.listJobs()).toHaveLength(before);
+  expect(svc.getStats().embeddedForActiveModel).toBe(0);
+});
 
 it("runs the external YAAT_BUILD_OUT_DIR memory worker with only the host ONNX runtime", async () => {
   const workerPath = buildWorker();

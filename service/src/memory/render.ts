@@ -9,6 +9,17 @@ export interface PromptRenderableCard {
   scopeCondition: string;
   asOf: string | null;
   asOfRange: string | null;
+  sourceSentAt?: string | null;
+  durability?: string;
+}
+
+function observationDay(raw?: string | null) {
+  if (!raw) return "";
+  // Preserve the recorded calendar day and offset rather than converting wall time on the host.
+  if (/^\d{4}-\d\d-\d\d(?:$|[T ])/.test(raw)) return raw.slice(0, 10);
+  if (/^(?:\d{10}|\d{13})$/.test(raw))
+    return new Date(Number(raw) * (raw.length === 10 ? 1000 : 1)).toISOString().slice(0, 10);
+  return "";
 }
 
 /**
@@ -21,14 +32,17 @@ export function renderCardForPrompt(card: PromptRenderableCard): string {
   const title = card.title.trim();
   const content = card.content.trim();
   const scope = card.scopeCondition.trim();
-  const range = (card.asOfRange ?? card.asOf ?? "").trim();
+  const range = card.asOfRange?.trim() || card.asOf?.trim() || observationDay(card.sourceSentAt);
 
   if (title) lines.push(title);
   if (content) lines.push(content);
   if (scope) {
     lines.push(card.track === "behavior" ? `适用边界：${scope}` : scope);
   }
-  if (range) lines.push(range);
+  const cue = /^(?:temporary|time[_-]bound|volatile)$/i.test(card.durability ?? "")
+    ? "Temporary · verify before use"
+    : "";
+  if (range || cue) lines.push([range, cue].filter(Boolean).join(" · "));
   return lines.join("\n");
 }
 

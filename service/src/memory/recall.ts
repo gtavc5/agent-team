@@ -12,6 +12,8 @@ import type {
 } from "../../../shared/memory";
 import type { PanelToolset, MemoryPlan } from "../session/panel-tools";
 import { replayTextTokens } from "../session/pi-token-estimate";
+import { resolveMemoryCandidate, type MemoryCandidateSearch } from "./candidate-resolution";
+import { cleanMemoryText, type MemoryExtractionTarget } from "./extraction-evidence";
 import { renderCardForPrompt, versionedMemory, revokeMemory } from "./render";
 import {
   blockedMemoryIds,
@@ -158,10 +160,15 @@ export class SessionRecall {
   // Keep recent request diagnostics only while the agent exists. Blocks are
   // preferences, so they travel with persisted workspace agent metadata.
   private readonly histories = new WeakMap<SessionState, History>();
+  // Correlate revocations with retained trace rows, not just an ID/version
+  // that a reimport can reuse. Never keep prose alive through the ledger.
+  private readonly traceDigests = new WeakMap<MemoryTraceEntry, string>();
 
   constructor(
     private readonly service: RecallHost,
     private readonly options: RecallOptions,
+    private readonly target?: () => MemoryExtractionTarget,
+    private readonly candidateSearch?: MemoryCandidateSearch,
   ) {}
 
   private core(blocked: Set<string>, projectId?: string) {
@@ -345,7 +352,7 @@ export class SessionRecall {
           coreOnly ? Infinity : request.availableTokens,
           recentTurns,
           turn,
-          history.turns[0],
+          history.turns,
           state,
           history.query.vectors,
           changes,
@@ -365,7 +372,7 @@ export class SessionRecall {
           access: "read",
           strictArgs: true,
           description:
-            "Search relevant user memories. Include archived cards only for explicit history requests. Archived results are obsolete.",
+            "Search relevant user memories. Include archived and superseded cards only for explicit history requests. Both are obsolete.",
           shape: { query: z.string().trim().min(1), include_archive: z.boolean().optional() },
           handler: async ({ query, include_archive }) => {
             const state = current();
@@ -389,7 +396,7 @@ export class SessionRecall {
                   results.push({
                     id: card.id,
                     card,
-                    text: `[${card.status} #${card.id} v${card.version}]\n${renderedText}`,
+                    text: `[${card.status} #${card.id} v${card.version}]${archived ? " Obsolete — historical only." : ""}\n${renderedText}`,
                   });
               }
             }
@@ -419,19 +426,43 @@ export class SessionRecall {
           strictArgs: true,
           description:
             "Save a new durable user fact or behavior the user asked you to remember. Never save quotes, secrets or source metadata. Does not replace existing cards.",
-          shape: { track: z.enum(["fact", "behavior"]), content: z.string().trim().min(1) },
-          handler: ({ track, content }) => {
-            current();
-            if (hasReceipts(String(content))) throw new Error("Save only the memory text.");
-            const existing = service.store.matchingCard(String(content), projectId);
-            if (existing?.status === "active") return Promise.resolve("Already saved.");
-            const card = service.createCard({
+          shape: {
+            track: z.enum(["fact", "behavior"]),
+            content: z.string().trim().min(1).max(1600),
+          },
+          handler: async ({ track, content }) => {
+            const state = current();
+            if (!cleanMemoryText(String(content))) throw new Error("Save only clean memory text.");
+            let target: MemoryExtractionTarget | undefined;
+            try {
+              target = this.target?.();
+            } catch {
+              // A deliberate durable save is still available without a provider.
+            }
+            const input: MemoryCardCreate = {
               track: track === "behavior" ? "behavior" : "fact",
               content: String(content),
               protected: false,
               projectScope: projectId,
-            });
-            return Promise.resolve(`Saved #${card.id} v${card.version}.`);
+            };
+            const resolution = await resolveMemoryCandidate(
+              service.store,
+              { operation: "add", card: input },
+              {
+                target,
+                search: this.candidateSearch,
+                blockedIds: state.memoryBlockedIds,
+                preserveInactive: false,
+                explicitSave: true,
+              },
+            );
+            if (current() !== state) throw new Error("Session memory is unavailable");
+            const checked = service.store.checkMemoryResolution(resolution);
+            if (checked.kind === "duplicate") return "Already saved.";
+            if (checked.kind !== "add" && checked.kind !== "addition")
+              return "Not saved. Check for a conflicting or changed memory in the Memory panel.";
+            const card = service.createCard(checked.card);
+            return `Saved #${card.id} v${card.version}.`;
           },
         },
         {
@@ -468,7 +499,7 @@ export class SessionRecall {
     availableTokens: number,
     recentTurns: string[],
     turn: MemoryTraceTurn,
-    previous: MemoryTraceTurn | undefined,
+    turns: readonly MemoryTraceTurn[],
     state: SessionState,
     vectorMemo: QueryVectorMemo,
     changes: Changes,
@@ -519,16 +550,19 @@ export class SessionRecall {
       availableTokens,
       skipped,
       (card, reason, text) => {
-        if (delivered) changes.set(card.id, revision(card));
         const prior = delivered?.get(card.id)?.version;
         if (prior !== undefined) (result.invalidations ??= []).push({ id: card.id, text });
-        turn.entries.push(
-          entry(
-            card,
-            prior === undefined ? "injected" : "updated",
-            prior === undefined ? reason : `Replaces v${prior}`,
-          ),
+        const row = entry(
+          card,
+          prior === undefined ? "injected" : "updated",
+          prior === undefined ? reason : `Replaces v${prior}`,
         );
+        if (delivered) {
+          const receipt = revision(card);
+          changes.set(card.id, receipt);
+          this.traceDigests.set(row, receipt.digest);
+        }
+        turn.entries.push(row);
       },
       delivered,
     );
@@ -538,7 +572,18 @@ export class SessionRecall {
       if (!appendRevocation(text + "\n")) return;
       (result.invalidations ??= []).push({ id, text });
       changes.set(id, null);
-      const prior = previous?.entries.find((e) => e.cardId === id && e.version === version);
+      const digest = delivered?.get(id)?.digest;
+      let prior: MemoryTraceEntry | undefined;
+      for (const past of turns) {
+        prior = past.entries.find(
+          (e) =>
+            e.cardId === id &&
+            e.version === version &&
+            (e.action === "injected" || e.action === "updated") &&
+            this.traceDigests.get(e) === digest,
+        );
+        if (prior) break;
+      }
       turn.entries.push({
         cardId: id,
         version,
@@ -607,6 +652,7 @@ export class SessionRecall {
       if (parts.core) parts.core = parts.revoked + parts.core;
       else parts.relevant = parts.revoked + parts.relevant;
     }
+    const previous = turns[0];
     for (const prior of delivered || previous?.stateful ? [] : (previous?.entries ?? [])) {
       if (
         prior.action !== "injected" ||
