@@ -29,13 +29,6 @@ export const captures = {
       { op: "check", name: "third" },
     ],
   },
-  "basic-turn": {
-    description: "Pi streams thinking and text, then settles with usage and context.",
-    steps: [
-      { op: "send", text: "Compute 317 times 293 minus 784. Answer with the number only." },
-      { op: "check", name: "stats" },
-    ],
-  },
   "image-prompt": {
     description: "Pi reads a seeded, temporary 1×1 PNG through the workspace attachment envelope.",
     steps: [
@@ -63,14 +56,6 @@ export const captures = {
       { op: "send", text: "Calculate 313 times 291 minus 511 and reply with just the number." },
       { op: "check", name: "dialogOpen" },
       { op: "uiDialogResponse", requestId: "confirmation", confirmed: true },
-    ],
-  },
-  "interrupt-abort": {
-    description: "An interrupt sends abort alone and settles as interrupted.",
-    steps: [
-      { op: "send", text: "Start a reply." },
-      { op: "interrupt" },
-      { op: "check", name: "aborting" },
     ],
   },
 } satisfies Record<string, Fixture>;

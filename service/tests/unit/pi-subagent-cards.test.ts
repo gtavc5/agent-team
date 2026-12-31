@@ -220,7 +220,7 @@ describe("Pi child cards", () => {
     fs.writeFileSync(sessionFile, jsonl(...child));
     fs.writeFileSync(paths.metadataPath, JSON.stringify(meta));
     const rows = fs
-      .readFileSync(path.join(__dirname, "../snap/pi/pi-subagents-detached.jsonl"), "utf8")
+      .readFileSync(path.join(__dirname, "../snap/pi/pi-journey-collaboration.jsonl"), "utf8")
       .trim()
       .split("\n");
     const bus = rows
@@ -245,8 +245,18 @@ describe("Pi child cards", () => {
     const { owner, sessionFile } = ownedTranscript();
     fs.writeFileSync(sessionFile, jsonl(...incident.blocked));
     const { cards, events } = harness([], owner);
-    for (const frame of piFrames("pi-subagents-reject")) {
-      if (!frame.partialResult) continue;
+    const faultFrames = piFrames("pi-journey-abort-and-failures");
+    const rejectCall = faultFrames.find(
+      (frame) =>
+        frame.type === "tool_execution_start" &&
+        frame.toolName === "subagent" &&
+        Boolean(
+          (frame.args as { options?: { acceptance?: unknown } } | undefined)?.options?.acceptance,
+        ),
+    );
+    expect(rejectCall?.toolCallId).toBeTruthy();
+    for (const frame of faultFrames) {
+      if (frame.toolCallId !== rejectCall!.toolCallId || !frame.partialResult) continue;
       const { details } = frame.partialResult as {
         details: { workflowChildren: { children: { sessionFile: string }[] } };
       };

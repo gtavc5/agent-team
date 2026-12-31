@@ -52,7 +52,8 @@ it("uses only the current Pi recipient's authored submission before and after de
   const { ws, agent } = makeWorkspace(h.session, {
     onUserSubmission: ({ text }) => submitted.push(text),
   });
-  const frames = piFrames("basic-turn");
+  const collab = piFrames("pi-journey-collaboration");
+  const frames = collab.slice(0, collab.findIndex((f) => f.type === "agent_settled") + 1);
   const user = frames.find((f) => f.type === "message_end" && f.message?.role === "user")!;
   const [{ text }] = user.message!.content as { text: string }[];
   const authored = { text: text.slice(-8), timeZone: "UTC" };
@@ -173,8 +174,20 @@ it.each(["before write", "started"] as const)(
     const prompts = () => c.wire.filter((f) => f.type === "prompt");
     const written = receipt !== "before write";
     if (written) await vi.waitFor(() => expect(prompts()).toHaveLength(1));
-    const wake = piFrames("pi-subagents-async");
-    for (const frame of wake.slice(wake.map((f) => f.type).lastIndexOf("agent_start"))) {
+    const collab = piFrames("pi-journey-collaboration");
+    const notify = collab.findIndex(
+      (f) =>
+        f.type === "message_start" &&
+        f.message?.role === "custom" &&
+        typeof f.message.content === "string" &&
+        f.message.content.includes("Background task completed"),
+    );
+    const wakeStart = collab
+      .slice(0, notify)
+      .map((f) => f.type)
+      .lastIndexOf("agent_start");
+    const wakeEnd = collab.findIndex((f, i) => i > notify && f.type === "agent_settled");
+    for (const frame of collab.slice(wakeStart, wakeEnd + 1)) {
       if (frame.type === "response") continue;
       c.event(frame);
     }

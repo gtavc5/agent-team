@@ -24,8 +24,8 @@ export function validateTurn(name: string, frames: PiFrame[]) {
     if (!ok) throw new Error(`Incomplete ${name} capture: ${what}`);
   };
   require(settled.length === (name === "single-queue-order" ? 3 : 1), "settlement");
-  require(settled.every((f) => f.aborted === (name === "interrupt-abort")), "abort outcome");
-  if (name === "basic-turn" || name === "antigravity-acp-turn" || name === "extension-ui-dialog")
+  require(settled.every((f) => f.aborted === false), "abort outcome");
+  if (name === "antigravity-acp-turn" || name === "extension-ui-dialog")
     require(update("thinking_start") && update("thinking_end"), "thinking block");
   if (name === "extension-ui-dialog") require(has("extension_ui_request"), "dialog");
   if (name === "image-prompt")

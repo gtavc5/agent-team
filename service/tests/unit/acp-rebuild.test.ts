@@ -326,7 +326,7 @@ it("revokes on a full warm prompt and retries only the omitted hit", async () =>
 });
 
 it("keeps active work and the actual request intact when recall exceeds the remaining byte budget", () => {
-  const [message] = recordedMessages("basic-turn");
+  const [message] = recordedMessages("extension-ui-dialog");
   if (message.role !== "user") throw Error("Missing recorded input");
   const render = (memory?: string) =>
     buildPromptParts({ messages: [message] }, true, undefined, undefined, 0, "", {
@@ -369,7 +369,7 @@ it("recovers after Stop and sends once across restarts with and without a restor
   expect(first.tape.prompts.at(-1)).not.toContain(prime);
   expect(first.checkpoints()).toHaveLength(0);
   const latest = first.session.sessionManager.getLeafId()!;
-  for (const message of recordedMessages("basic-turn"))
+  for (const message of recordedMessages("extension-ui-dialog"))
     first.session.sessionManager.appendMessage(message);
   expect(await first.checkReplay("return from another provider")).toBe(true);
   first.session.sessionManager.branch(beforeNext);
@@ -498,7 +498,13 @@ it.each([142, 144, 146, 147])("replays the long tool turn through #%i", async (l
   expect(calls.size).toBe(0);
   expect(buildPromptParts({ messages }, true).truncatedToolResults).toBe(0);
   if (line === 147) {
-    const completion = recordedMessages("pi-subagents-async").find((m) => m.role === "custom")!;
+    const completion = recordedMessages("pi-journey-collaboration").find(
+      (m) =>
+        m.role === "custom" &&
+        typeof m.content === "string" &&
+        m.content.includes("Background task completed"),
+    );
+    if (completion?.role !== "custom") throw Error("Missing recorded async completion wake");
     await session.sendCustomMessage(completion, { triggerTurn: true });
   } else await session.agent.continue();
   expect(run.attempts.map((m) => m.stopReason)).toEqual(["stop"]);

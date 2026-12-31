@@ -42,9 +42,25 @@ it("records only terminal Pi responses, with catalog price and native identities
     price: { kind: "api-equivalent", usd: 0.0031680000000000007 },
     toolCalls: [{ id: "id-5", name: "edit" }],
   });
-  expect((await fixture("pi", "basic-turn")).usage[0].price).toEqual({
+  expect(
+    (
+      await fixture("pi", "extension-ui-dialog", (rec) => {
+        for (const entry of rec.entries) {
+          const msg =
+            "frame" in entry
+              ? (
+                  entry.frame as {
+                    message?: { role?: string; usage?: { cost?: Record<string, unknown> } };
+                  }
+                ).message
+              : undefined;
+          if (msg?.role === "assistant" && msg.usage?.cost) delete msg.usage.cost.totalFromProvider;
+        }
+      })
+    ).usage[0].price,
+  ).toEqual({
     kind: "api-equivalent",
-    usd: 0.004776,
+    usd: 0.004656,
   });
 });
 
@@ -63,7 +79,9 @@ it("counts completed Pi replies once across live delivery, abort and a torn entr
   session.appendMessage(users[1]);
   // Lose the native response ID on disk. Entry identity must still account for this reply.
   const missingId = session.appendMessage({ ...second, responseId: undefined });
-  const aborted = recordedMessages("interrupt-abort").at(-1)!;
+  const aborted = recordedMessages("pi-journey-abort-and-failures").find(
+    (message) => message.role === "assistant" && message.stopReason === "aborted",
+  )!;
   expect(aborted).toMatchObject({
     role: "assistant",
     stopReason: "aborted",

@@ -15,5 +15,6 @@ export default fixture({
       thinkingClosed: true,
       pendingDialogIds: ["confirmation"],
     });
+    expect(r.sessions[0].usage).toMatchObject({ input_tokens: 412, output_tokens: 34, turns: 1 });
   },
 });

@@ -57,7 +57,9 @@ export async function nativeTape(mode: "abort" | "complete" = "complete") {
     writer.fail(new Error("Interrupted"), true);
     tape.entries[types.indexOf("agent_settled")] = {
       t: tape.entries[end].t,
-      frame: piFrames("interrupt-abort").find((f) => f.type === "agent_settled")!,
+      frame: piFrames("pi-journey-abort-and-failures").find(
+        (f) => f.type === "agent_settled" && f.aborted === true,
+      )!,
     };
   } else {
     writer.text("After");

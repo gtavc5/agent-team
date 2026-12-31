@@ -15,11 +15,11 @@ export function piFrames(name: string): Frame[] {
     .flatMap((line) => (JSON.parse(line) as { frame?: Frame }).frame ?? []);
 }
 const frames = [
-  "basic-turn",
+  "pi-journey-collaboration",
+  "pi-journey-abort-and-failures",
   "tools-bash-edit",
   "messages/steer",
   "messages/startup",
-  "interrupt-abort",
   "extension-ui-dialog",
   "messages/retry-failed",
 ].flatMap(piFrames);

@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { writeJsonl } from "./capture-io.ts";
 import { sanitizer } from "./capture-pi.ts";
+import { createJourneySanitizer } from "./capture-pi-journeys.ts";
 
 void test("a private JSONL capture is owner-only and cannot overwrite an existing file", () => {
   using dir = mkdtempDisposableSync(join(tmpdir(), "yaat-capture-tooling-"));
@@ -36,4 +37,18 @@ void test("foreground timeout redaction preserves observed counters only at revi
     partialResult: { details: { results: [{ exitCode: 0, toolCalls: [{ field0: "sample" }] }] } },
     args: { field0: { field0: 0 }, field1: "sample" },
   });
+});
+
+void test("journey sanitizer scrubs dynamic object keys containing UUIDs or host paths", () => {
+  const san = createJourneySanitizer(["/Users/sentinel/tmp-capture"]);
+  const input = {
+    nested: {
+      "12345678-1234-4123-8123-123456789abc": {
+        "/Users/sentinel/private/file.ts": "value",
+      },
+    },
+  };
+  const out = JSON.stringify(san.walk(input));
+  assert.equal(out.includes("12345678-1234-4123-8123-123456789abc"), false);
+  assert.equal(out.includes("/Users/sentinel"), false);
 });

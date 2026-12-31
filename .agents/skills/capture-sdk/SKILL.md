@@ -46,19 +46,20 @@ npm run summarize -- service/tests/snap/codex/session-lifecycle.jsonl   # folds 
 See [Pi recordings](../../../service/tests/snap/PI-CAPTURE.md) for provenance and anonymization details.
 
 ```bash
-# Offline Pi CLI recordings with controlled local faults (zero quota)
+# Offline Pi CLI recordings with controlled local providers (zero quota)
 npm run capture -- pi retry-failed
-npm run capture -- pi pi-subagents-foreground-error
+npm run capture -- pi pi-journey-collaboration
+npm run capture -- pi pi-journey-abort-and-failures
 
 # Passive anonymized get_messages excerpt from an existing Pi v3 transcript:
 npm run --silent capture -- pi extract <SESSION.jsonl> <1-based-line>
 
 # Live Pi RPC capture (1 per run; allowlisted in service/tests/snap/pi-captures.ts):
-npm run capture -- pi basic-turn        # or tools-bash-edit, single-queue-order, image-prompt, extension-ui-dialog, interrupt-abort
+npm run capture -- pi tools-bash-edit   # or single-queue-order, image-prompt, extension-ui-dialog
 # Build dist/pi-extension.mjs first. This spends one live prompt plus the model continuation.
 npm run capture -- pi panel-question-roundtrip
 PI_ACP_EXTENSION=/path/to/provider npm run capture -- pi antigravity-acp-turn
-npm run summarize -- service/tests/snap/pi/basic-turn.jsonl
+npm run summarize -- service/tests/snap/pi/pi-journey-collaboration.jsonl
 ```
 
 - Live Pi capture runs in a disposable temp dir with `--thinking high` (`openai-codex/gpt-6.2-astra` or `antigravity-acp/gemini-4-neon`). Pi replay supports Pi-specific ops (`image`, `uiDialogResponse`, `panelCall`, `check`) and `piProject` (`service/tests/snap/fixture.ts`).

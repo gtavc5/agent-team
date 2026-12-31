@@ -1,5 +1,5 @@
-// npm run capture -- pi basic-turn   (one account-backed turn, no tools)
-// npm run capture -- pi extract FILE LINE   (one v3 message, anonymized, stdout)
+// npm run capture -- pi pi-journey-collaboration   (offline real-Pi journey)
+// npm run capture -- pi extract FILE LINE          (one v3 message, anonymized, stdout)
 import fs from "node:fs";
 import { EventEmitter, once } from "node:events";
 import { REPO_ROOT } from "./script-paths.mjs";
@@ -232,11 +232,17 @@ async function openQuestionPanel() {
 }
 
 export async function capturePi(args: string[], snap: string) {
-  if (args.length === 1 && args[0] === "pi-subagents-foreground-error") {
-    const mod = (await import(
-      new URL("./capture-pi-foreground-timeout.mjs", import.meta.url).href
-    )) as { captureForegroundTimeout: (snap: string) => Promise<void> };
-    return mod.captureForegroundTimeout(snap);
+  if (args.length === 1 && args[0] === "pi-journey-collaboration") {
+    const mod = (await import(new URL("./capture-pi-journeys.ts", import.meta.url).href)) as {
+      captureCollaborationJourney: (snap: string) => Promise<void>;
+    };
+    return mod.captureCollaborationJourney(snap);
+  }
+  if (args.length === 1 && args[0] === "pi-journey-abort-and-failures") {
+    const mod = (await import(new URL("./capture-pi-journeys.ts", import.meta.url).href)) as {
+      captureAbortAndFailuresJourney: (snap: string) => Promise<void>;
+    };
+    return mod.captureAbortAndFailuresJourney(snap);
   }
   if (args.length === 1 && args[0] === "retry-failed") {
     const mod = (await import(new URL("./capture-pi-retry.mjs", import.meta.url).href)) as {
@@ -461,8 +467,7 @@ export async function capturePi(args: string[], snap: string) {
         if (frame.type === "message_end" && frame.message?.role === "assistant") {
           if (
             (frame.message.stopReason !== "stop" &&
-              !((acp || builtins || panel) && frame.message.stopReason === "toolUse") &&
-              !(name === "interrupt-abort" && frame.message.stopReason === "aborted")) ||
+              !((acp || builtins || panel) && frame.message.stopReason === "toolUse")) ||
             modelName(frame.message) !== model
           )
             throw new Error("Turn failed or used another model");
@@ -501,18 +506,9 @@ export async function capturePi(args: string[], snap: string) {
           }
           if (queued && turn === 1) step(4);
           if (name === "image-prompt") step(1);
-          if (name === "interrupt-abort") {
-            step(1);
-            send({ type: "abort" });
-            step(2);
-          }
         }
         if (frame.type === "agent_settled") send({ type: "get_session_stats" });
-        if (
-          frame.type === "response" &&
-          frame.command === "get_session_stats" &&
-          (observed || name === "interrupt-abort")
-        ) {
+        if (frame.type === "response" && frame.command === "get_session_stats" && observed) {
           if (queued && turn < 2) {
             // The Workspace holds these sends until Pi settles. A short pause
             // avoids issuing successive account requests in a burst.
@@ -524,7 +520,7 @@ export async function capturePi(args: string[], snap: string) {
             continue;
           }
           if ((dialog || panel) && !answered) throw new Error("No dialog answered");
-          if (!builtins && !dialog && name !== "interrupt-abort") step(steps.length - 1);
+          if (!builtins && !dialog) step(steps.length - 1);
           const header = {
             backend: "pi",
             fixture: name,

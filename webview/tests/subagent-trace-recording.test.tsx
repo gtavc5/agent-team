@@ -8,7 +8,6 @@ import type { StreamEvent } from "../src/domain/client";
 
 it("keeps running Pi subagents on their launch reply after a status request", async () => {
   let tape: ReturnType<typeof asyncChildTape>;
-  const taskId = "pi:run-1/task-1";
   await pilotServer(
     (root) => {
       tape = asyncChildTape(root);
@@ -50,7 +49,7 @@ it("keeps running Pi subagents on their launch reply after a status request", as
               },
               childId,
             );
-          const starts = [childStart(taskId), childStart("pi:run-1/task-2")];
+          const starts = tape.taskIds.map((childId) => childStart(childId));
           const start = Promise.resolve().then(() => {
             fireEvent.change(input, { target: { value: tape.prompt } });
             fireEvent.keyDown(input, { key: "Enter" });

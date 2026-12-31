@@ -95,7 +95,7 @@ it("budgets restored Pi resources alongside panel instructions when leaving ACP"
 it("preserves six serialized prefixes, appends changes and resets work at compaction", () => {
   const root = testDirectory("work-replay-");
   let session = SessionManager.create(root, root);
-  const [user, reply] = recordedMessages("basic-turn");
+  const [user, reply] = recordedMessages("extension-ui-dialog");
   const { checkpoint } = htmlCompaction();
   const compact = (id: string) =>
     session.appendCompaction(checkpoint.summary, id, checkpoint.tokensBefore);
@@ -146,7 +146,7 @@ it("replans ephemeral memory after compaction and JSONL reopen without duplicati
   const model = runtime.getModels("openai").find((m) => m.api === "openai-responses")!;
   const root = testDirectory("memory-replay-");
   let session = SessionManager.create(root, root);
-  const [user, reply] = recordedMessages("basic-turn");
+  const [user, reply] = recordedMessages("extension-ui-dialog");
   const { checkpoint, followUp } = htmlCompaction();
   if (user.role !== "user") throw Error("Missing user prompt");
   session.appendCompaction(

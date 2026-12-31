@@ -205,18 +205,12 @@ const FIXTURES: Array<[Backend, string]> = [
   ["codex", "tools"],
   ["codex", "panel-refresh"],
   ["codex", "session-lifecycle"],
-  ["pi", "basic-turn"],
   ["pi", "antigravity-acp-turn"],
   ["pi", "acp-isolation-hold"],
   ["pi", "tools-bash-edit"],
   ["pi", "crash-and-restore"],
-  ["pi", "pi-subagents-detached"],
-  ["pi", "pi-subagents-reject"],
-  ["pi", "pi-subagents-abort"],
-  ["pi", "pi-subagents-foreground"],
-  ["pi", "pi-subagents-foreground-error"],
-  ["pi", "pi-subagents-async"],
-  ["pi", "pi-subagents-busy"],
+  ["pi", "pi-journey-collaboration"],
+  ["pi", "pi-journey-abort-and-failures"],
   ["pi", "panel-tools-roundtrip"],
   ["pi", "panel-question-roundtrip"],
 ];
@@ -423,7 +417,7 @@ describe("broadcast parity", () => {
   });
 
   it.each([
-    ["pi", "basic-turn"],
+    ["pi", "pi-journey-collaboration"],
     ["codex", "session-lifecycle"],
   ] as const)("%s/%s announces the reply before clearing dispatch", async (backend, name) => {
     const { frames, messages } = await replayBroadcast(backend, name);
@@ -447,7 +441,8 @@ describe("broadcast parity", () => {
   });
 
   it.each([
-    ["pi", "basic-turn", { tokens: 449, window: 272000, estimated: true }],
+    ["pi", "pi-journey-collaboration", { window: 100000, estimated: true }],
+    ["pi", "tools-bash-edit", { tokens: 1556, window: 272000, estimated: true }],
     ["pi", "antigravity-acp-turn", { tokens: 15444, window: 1000000, estimated: true }],
     ["codex", "session-lifecycle", { window: 258400, estimated: true }],
   ] as const)(
@@ -470,13 +465,20 @@ describe("broadcast parity", () => {
   );
 
   it("keeps detached child status off the still-running launch turn's clock", async () => {
-    const name = "pi-subagents-busy";
+    const name = "pi-journey-collaboration";
     const tape = readRecording(recordingPath("pi", name));
     const entries = tape.entries;
-    const { t } = entries.find((e) => "panel" in e && e.panel.kind === "status")!;
-    const launch = entries.findIndex(
-      (e) => "frame" in e && (e.frame as { type: string }).type === "tool_execution_end",
+    const busyStart = entries.findIndex(
+      (e) => "step" in e && e.step.op === "send" && e.step.text === "journey-step:busy",
     );
+    const launch = entries.findIndex(
+      (e, i) =>
+        i > busyStart &&
+        "frame" in e &&
+        (e.frame as { type: string; toolName?: string }).type === "tool_execution_end" &&
+        (e.frame as { toolName?: string }).toolName === "subagent",
+    );
+    const { t } = entries.find((e, i) => i > launch && "panel" in e && e.panel.kind === "status")!;
     const { frames } = await captureBroadcast("pi", tape, await loadFixture("pi", name));
     const base = Date.parse(tape.header.recordedAt) - entries.at(-1)!.t;
     const updates = frames.filter((f) => f.type === "agent_updated" && f.t === base + t);
@@ -495,16 +497,15 @@ describe("broadcast parity", () => {
         const deltas = frames.filter(
           (f) => f.type === "stream_event" && (f.event as StreamEvent).kind === "thinking_delta",
         );
-        const hasThinking =
-          !name.startsWith("pi-subagents-") &&
-          ![
-            "tools-bash-edit",
-            "crash-and-restore",
-            "panel-tools-roundtrip",
-            "panel-question-roundtrip",
-            "session-lifecycle",
-            "panel-refresh",
-          ].includes(name); // No reasoning block on these tapes.
+        const hasThinking = ![
+          "pi-journey-abort-and-failures",
+          "tools-bash-edit",
+          "crash-and-restore",
+          "panel-tools-roundtrip",
+          "panel-question-roundtrip",
+          "session-lifecycle",
+          "panel-refresh",
+        ].includes(name); // No reasoning block on these tapes.
         if (hasThinking) expect(deltas.length).toBeGreaterThan(0);
         else expect(deltas).toHaveLength(0);
         for (const m of messages) {
@@ -580,24 +581,32 @@ describe("broadcast parity", () => {
             expect(spans.every((span) => span.closedBy === "thinking_delta")).toBe(true);
           }
         }
-        if (name === "pi-subagents-busy")
-          expectLiveNotice(
-            frames,
-            summarizeMessages(messages).find((message) => message.kind === "agent")!,
-            mode,
-          );
-        if (name.startsWith("pi-subagents-")) {
+        if (name === "pi-journey-collaboration") {
+          const busyReply = summarizeMessages(messages).find(
+            (message) =>
+              message.kind === "agent" &&
+              message.content.includes("Busy launch reply still running"),
+          )!;
+          expectLiveNotice(frames, busyReply, mode);
+        }
+        if (name === "pi-journey-abort-and-failures") {
+          const reopened = clientFold(reconnectFrames(workspace), mode).msgs;
+          expect(clone(reopened)).toEqual(clone(msgs));
+          const interruptedReplies = msgs.filter((m) => m.kind === "agent").slice(0, 2);
+          for (const reply of interruptedReplies) {
+            expect(reply).toMatchObject({ status: "done", interrupted: true });
+            expect(isInterruptedMessage(reply)).toBe(true);
+            expect(isForkableAnchorReply(reply)).toBe(false);
+          }
+        }
+        if (name.startsWith("pi-journey-")) {
           const done = frames.filter(
             (f) => f.type === "stream_event" && (f.event as StreamEvent).kind === "subagent_done",
           );
           const previews =
-            name === "pi-subagents-detached"
-              ? [["contact_supervisor"]]
-              : name === "pi-subagents-foreground"
-                ? [["hold_fixture"], ["bash", "bash"]]
-                : name === "pi-subagents-foreground-error"
-                  ? [["hold_fixture"]]
-                  : [[], []];
+            name === "pi-journey-collaboration"
+              ? [["hold_fixture"], ["bash", "bash"], ["contact_supervisor"], [], [], [], []]
+              : [[], [], [], [], ["hold_fixture"]];
           expect(done).toHaveLength(previews.length);
           const registry = new HostRegistry();
           registry.register(new LocalHost("local", "Local"));
@@ -621,11 +630,16 @@ describe("broadcast parity", () => {
               hasMore: false,
               truncated: false,
             });
-            if (name === "pi-subagents-detached") expect(page.result).toBe("Probe finished.");
-            else if (name === "pi-subagents-reject")
+            if (name === "pi-journey-collaboration") {
+              if (child === 2) expect(page.result).toBe("Probe finished.");
+              else expect(page.result).toBeTruthy();
+            } else if (child < 2) {
+              expect(page.result).toContain("Stop");
+            } else if (child < 4) {
               expect(page.result).toContain("Acceptance rejected");
-            else if (name === "pi-subagents-abort") expect(page.result).toContain("Stop");
-            else expect(page.result).toMatch(/^x+$/);
+            } else {
+              expect(page.result).toContain("timed out");
+            }
             const restored = reopened.messages.find((m) => m.id === frame.messageId);
             expect(readTracePage(1, restored?.events, taskId, { limit: 2 })).toEqual(page);
             const cards = (events: ClientMessage["events"]) =>

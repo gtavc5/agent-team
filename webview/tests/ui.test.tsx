@@ -77,21 +77,27 @@ describe("BannerItem folding", () => {
   });
 
   it("shows a detached child’s question live and on reload, without exporting the question", async () => {
-    const name = "pi-subagents-detached";
+    const name = "pi-journey-collaboration";
     const tape = readRecording(recordingPath("pi", name));
-    let live!: Message;
+    let detachedPromptId: string | undefined;
+    let live: Message | undefined;
     const { messages } = await replay("pi", tape, await loadFixture("pi", name), {
       onNewMessage(_, msg) {
-        if (msg.kind === "agent") live ??= structuredClone(wireMessage(msg));
+        if (msg.kind === "user" && msg.content === "journey-step:detached") {
+          detachedPromptId = msg.id;
+        } else if (msg.kind === "agent" && msg.replyTo === detachedPromptId) {
+          live = structuredClone(wireMessage(msg));
+        }
       },
       onStreamEvent(_, msg, event) {
-        if (msg.id === live?.id && msg.status === "streaming")
+        if (live && msg.id === live.id && msg.status === "streaming")
           live = applyEventsToMessage(live, [toWireStreamEvent(event, msg)]);
       },
       onMessageDone() {},
     });
-    const launch = messages.find((m) => m.id === live.id)!;
-    for (const msg of [live, ...summarizeMessages([launch])]) {
+    expect(live).toBeDefined();
+    const launch = messages.find((m) => m.id === live!.id)!;
+    for (const msg of [live!, ...summarizeMessages([launch])]) {
       const view = render(viewMessage(msg, { onCancelSubagent: vi.fn() }));
       if (msg === live) {
         expect(view.getByRole("img", { name: "running" })).toBeTruthy();
@@ -256,11 +262,15 @@ it("keeps Pi thinking expandable through settlement and shows the reported conte
   onTestFinished(() => {
     vi.useRealTimers();
   });
-  const tape = readRecording(recordingPath("pi", "basic-turn"));
-  const { events, workspace } = await replay("pi", tape, captures["basic-turn"]);
+  const tape = readRecording(recordingPath("pi", "pi-journey-collaboration"));
+  const { events, workspace } = await replay(
+    "pi",
+    tape,
+    await loadFixture("pi", "pi-journey-collaboration"),
+  );
   const { agents, messages } = workspace.getInfo();
   const show = messageView(agents);
-  const reply = messages.at(-1)!;
+  const reply = messages.find((m) => m.kind === "agent")!;
   const [start, first, next, close, final] = events.filter(
     (e) => e.kind === "thinking_delta" || e.kind === "thinking",
   );
@@ -303,13 +313,13 @@ it("keeps Pi thinking expandable through settlement and shows the reported conte
     view.unmount();
   }
   const { container, rerender } = render(show(reply));
-  expect(container.textContent).toContain("0% / 272k");
+  expect(container.textContent).toContain("3% / 100k");
   expect(container.querySelector('[title^="Context estimate"]')?.getAttribute("title")).toContain(
-    "449",
+    "3,214",
   );
   rerender(show({ ...reply, context: null }));
   expect(container.textContent).toContain("ctx unknown");
-  expect(container.textContent).not.toContain("272k");
+  expect(container.textContent).not.toContain("100k");
 });
 
 it.each([

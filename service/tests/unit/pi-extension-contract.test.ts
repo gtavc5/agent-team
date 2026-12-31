@@ -751,7 +751,7 @@ it("compares consecutive SDK request payload bytes and reports recorded usage vi
   const state = {};
   const memory = new MemoryService(testDirectory("pi-memory-"), { sessionState: () => state });
   onTestFinished(() => memory.close());
-  const [user, reply] = recordedMessages("basic-turn");
+  const [user, reply] = recordedMessages("extension-ui-dialog");
   if (user.role !== "user" || reply.role !== "assistant") throw Error("Missing recorded exchange");
   vi.stubEnv("YAAT_MEMORY_EMBED_API_KEY", undefined);
   // The first vector lookup fails immediately. The next stalls beyond the panel deadline.
