@@ -153,9 +153,9 @@ const LOGIN_PAGE = `<!DOCTYPE html>
 <link rel="manifest" href="manifest.webmanifest">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-<meta name="apple-mobile-web-app-title" content="Agents">
+<meta name="apple-mobile-web-app-title" content="YaAT">
 <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
-<title>Login — Agent Team</title>
+<title>Login — YaAT</title>
 <style>
 *{box-sizing:border-box;margin:0;padding:0}
 body{background:#0d1117;color:#c9d1d9;font-family:-apple-system,system-ui,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh}
@@ -169,7 +169,7 @@ button:active{background:#2ea043}
 </style>
 </head><body>
 <form method="POST">
-<h2>Agent Team</h2>
+<h2>Yet another Agent Team</h2>
 <!--ERROR-->
 <label>Username</label><input name="username" autocomplete="username" required>
 <label>Password</label><input name="password" type="password" autocomplete="current-password" required>

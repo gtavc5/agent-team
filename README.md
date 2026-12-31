@@ -1,4 +1,4 @@
-# YAAT (Agent Team)
+# YaAT (Yet another Agent Team)
 
 A self-hosted web and mobile panel for running a team of coding agents: one long-lived **lead** per project and autonomous **workers** you can join in any browser or phone home-screen app. Runs Pi (including optional Antigravity ACP) and Codex (`codex app-server`).
 

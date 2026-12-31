@@ -1,5 +1,6 @@
 {
   "name": "agent-team-webview",
+  "version": "0.2.0",
   "private": true,
   "yaatPreviewVersion": 1,
   "type": "module",

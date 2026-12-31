@@ -587,7 +587,7 @@ export class Server {
       await once(this.httpServer, "listening");
       const bound = (this.httpServer.address() as AddressInfo).port;
       if (sharedPort && !this.runGate.isClosed) await this.startBridge();
-      console.log(`Agent Team server listening on http://${this.listenHost}:${bound}`);
+      console.log(`Yet another Agent Team server listening on http://${this.listenHost}:${bound}`);
       return bound;
     });
     this.controlReady = this.listening.then(() => this.deploy?.listen());
